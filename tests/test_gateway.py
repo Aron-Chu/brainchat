@@ -1,0 +1,866 @@
+"""Offline tests for ModelGateway recent-model selection, live health ranking, failover, and CLI wiring.
+
+All network calls use ``httpx.MockTransport`` and all data uses ``tmp_path`` made-up
+``fakechan01..03`` exports. Never touches real data or live endpoints.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from chatbrain import ask as ask_mod
+from chatbrain import cli, fake, gateway, ingest, narrator, paths
+from chatbrain import scheme as scheme_module
+from chatbrain.ask import model as ask_model
+from chatbrain.ask import query as q_mod
+from chatbrain.page import app as page_app
+from chatbrain.store import Store
+
+NOW = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+SECRET_KEY = "sk-secret-test-token-987654321"
+API_KEY_ENV = "MODELGATEWAY_API_KEY"
+
+
+def _status_payload(models: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    rows = [{"model_name": name, **entry} for name, entry in models.items()]
+    return {"data": {"windows": {"24h": {"models": rows}}}}
+
+
+def _health_entry(
+    *,
+    requests: int = 120,
+    success_rate: float = 99.5,
+    latency_ms: float = 850.0,
+    tps: float = 95.0,
+    recent_err: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    return {
+        "request_count": requests,
+        "success_rate": success_rate,
+        "avg_latency_ms": latency_ms,
+        "avg_tps": tps,
+        "recent_error_rates": list(recent_err),
+    }
+
+
+def _chat_completion(content: str) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
+def _models_response(
+    ids: list[str],
+    *,
+    pricing: dict[str, tuple[float, float, float | None]] | None = None,
+    low_effort: set[str] | None = None,
+) -> httpx.Response:
+    rows = []
+    for mid in ids:
+        row: dict[str, Any] = {"id": mid, "supported_endpoint_types": ["openai", "chat"]}
+        if pricing and mid in pricing:
+            pin, pout, pcch = pricing[mid]
+            pr: dict[str, str] = {"prompt": str(pin / 1_000_000.0), "completion": str(pout / 1_000_000.0)}
+            if pcch is not None:
+                pr["input_cache_read"] = str(pcch / 1_000_000.0)
+            row["pricing"] = pr
+        if low_effort and mid in low_effort:
+            row["reasoning"] = True
+            row["reasoning_options"] = [{"type": "effort", "values": ["none", "low", "medium", "high"]}]
+        rows.append(row)
+    return httpx.Response(200, json={"data": rows})
+
+
+def _valid_query_json(**overrides: Any) -> str:
+    q = q_mod.blank()
+    q["intent"] = "list_moments"
+    q.update(overrides)
+    return json.dumps(q)
+
+
+# --- 1. Recent vs legacy / heavy / superseded filtering --------------------------------------------
+
+
+def test_classify_and_filter_recent_vs_legacy_heavy_superseded() -> None:
+    catalog = [
+        "gpt-6.2-sol",
+        "gpt-6-sol",
+        "gemini-3.8-flash",
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "deepseek-v4-chat",
+        "qwen3-32b",
+        # Legacy
+        "gpt-4o",
+        "gpt-5-mini",
+        "claude-3-5-sonnet",
+        "claude-sonnet-4",
+        "gemini-2.5-flash",
+        "deepseek-v3",
+        "qwen2.5-7b",
+        "llama-3.1-8b",
+        # Heavy
+        "claude-opus-5-5",
+        "gpt-6-fable",
+        "gemini-4-astra",
+        "qwen3-120b",
+        "deepseek-r1",
+        "o3-mini",
+    ]
+    ranked = gateway.rank_models(catalog, {})
+    by_id = {r.model_id: r for r in ranked}
+
+    for recent in ("gpt-6.2-sol", "gemini-3.8-flash", "claude-haiku-5-5", "claude-sonnet-5-5", "deepseek-v4-chat", "qwen3-32b"):
+        assert by_id[recent].runnable, f"{recent} should be runnable"
+
+    for legacy in ("gpt-4o", "gpt-5-mini", "claude-3-5-sonnet", "claude-sonnet-4", "gemini-2.5-flash", "deepseek-v3", "qwen2.5-7b", "llama-3.1-8b"):
+        assert not by_id[legacy].runnable
+        assert by_id[legacy].reason == "legacy"
+
+    for heavy in ("claude-opus-5-5", "gpt-6-fable", "gemini-4-astra", "qwen3-120b", "deepseek-r1", "o3-mini"):
+        assert not by_id[heavy].runnable
+        assert by_id[heavy].reason == "heavy"
+
+    assert not by_id["gpt-6-sol"].runnable
+    assert by_id["gpt-6-sol"].reason == "superseded"
+    assert not by_id["claude-sonnet-5"].runnable
+    assert by_id["claude-sonnet-5"].reason == "superseded"
+
+
+# --- 2. Live health ranking + public metrics outage fallback ---------------------------------------
+
+
+def test_live_health_ranking_and_metrics_outage_fallback() -> None:
+    doc = _status_payload(
+        {
+            "gpt-6.2-sol": _health_entry(success_rate=99.8, latency_ms=1400.0, recent_err=(0.0, 0.0, 0.0)),
+            "gemini-3.8-flash": _health_entry(success_rate=99.9, latency_ms=650.0, recent_err=(0.0, 0.0, 0.0)),
+            "claude-haiku-5-5": _health_entry(success_rate=80.0, latency_ms=500.0, recent_err=(0.0, 30.0, 10.0)),
+            "deepseek-v4-chat": _health_entry(success_rate=40.0, latency_ms=400.0, recent_err=(60.0, 70.0, 80.0)),
+        }
+    )
+    health = gateway.parse_public_status(doc)
+    assert health["gemini-3.8-flash"].status == "healthy"
+    assert health["gemini-3.8-flash"].green_bars == 3
+    assert health["claude-haiku-5-5"].status == "degraded"
+    assert health["deepseek-v4-chat"].status == "down"
+
+    ranked = gateway.rank_models(list(health.keys()), health)
+    runnable = [r for r in ranked if r.runnable]
+    assert [r.model_id for r in runnable] == ["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"]
+    assert runnable[0].state == "selected"
+    assert runnable[2].state == "degraded"
+    by_id = {r.model_id: r for r in ranked}
+    assert not by_id["deepseek-v4-chat"].runnable
+    assert by_id["deepseek-v4-chat"].state == "down"
+
+    # Public metrics outage -> falls back to /v1/models + static Tier 1 ordering
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(503, text="metrics down")
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-4o", "gpt-6.2-sol", "gemini-3.8-flash"])
+        return httpx.Response(404)
+
+    ranked2, from_key, health_ok = gateway.inspect_gateway_models(
+        api_key=SECRET_KEY,
+        transport=httpx.MockTransport(handler),
+    )
+    assert from_key is True
+    assert health_ok is False
+    assert [r.model_id for r in ranked2 if r.runnable] == ["gpt-6.2-sol", "gemini-3.8-flash"]
+
+
+# --- 3. Automatic failover, cooldowns, fenced JSON, 401 fail-fast, --no-fallback, Stopped ----------
+
+
+def test_failover_cooldown_fenced_json_and_controls() -> None:
+    calls: list[str] = []
+    now_t = [100.0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gemini-3.8-flash": _health_entry(latency_ms=500.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=800.0),
+                        "claude-haiku-5-5": _health_entry(latency_ms=900.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"])
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content.decode("utf-8"))
+            mid = body["model"]
+            calls.append(mid)
+            if mid == "gemini-3.8-flash":
+                return httpx.Response(503, json={"error": "overloaded"})
+            if mid == "gpt-6.2-sol":
+                return _chat_completion(f"```json\n{_valid_query_json()}\n```")
+        return httpx.Response(404)
+
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY,
+        model="auto",
+        transport=httpx.MockTransport(handler),
+        cooldown_s=60.0,
+        clock=lambda: now_t[0],
+    )
+    try:
+        scheme = scheme_module.load()
+        schema = {"channels": ["fakechan01"], "emotes": []}
+        res1 = nr.interpret("show moments", schema=schema, previous=None, previous_rows=[], scheme=scheme)
+        assert res1["intent"] == "list_moments"
+        assert calls == ["gemini-3.8-flash", "gpt-6.2-sol"]
+        assert nr.model == "gpt-6.2-sol"
+        assert nr.stats_summary()["failovers"] == 1
+
+        # Second call during cooldown skips gemini-3.8-flash directly!
+        calls.clear()
+        now_t[0] += 10.0
+        res2 = nr.interpret("show moments", schema=schema, previous=None, previous_rows=[], scheme=scheme)
+        assert res2["intent"] == "list_moments"
+        assert calls == ["gpt-6.2-sol"]
+
+        # Stopped event aborts immediately before HTTP
+        calls.clear()
+        stop = threading.Event()
+        stop.set()
+        with pytest.raises(narrator.Stopped):
+            nr.interpret("show moments", schema=schema, previous=None, previous_rows=[], scheme=scheme, stop=stop)
+        assert calls == []
+    finally:
+        nr.close()
+
+
+def test_failover_on_429_timeout_bad_json_and_401_fail_fast_and_no_fallback() -> None:
+    # 429 + timeout + bad_json -> failover chain
+    attempts: list[str] = []
+
+    def chain_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gemini-3.8-flash": _health_entry(latency_ms=400.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=600.0),
+                        "claude-haiku-5-5": _health_entry(latency_ms=800.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"])
+        body = json.loads(req.content.decode("utf-8"))
+        mid = body["model"]
+        attempts.append(mid)
+        if mid == "gemini-3.8-flash":
+            return httpx.Response(429, json={"error": "rate limit"})
+        if mid == "gpt-6.2-sol":
+            raise httpx.ReadTimeout("timed out")
+        return _chat_completion(_valid_query_json())
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(chain_handler))
+    try:
+        out = nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert out["intent"] == "list_moments"
+        assert attempts == ["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"]
+    finally:
+        nr.close()
+
+    # 401 on /v1/models fails fast without calling /chat/completions
+    bad_key_chat_calls: list[str] = []
+
+    def bad_key_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gpt-6.1-terra": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return httpx.Response(401, json={"error": "invalid api key"})
+        bad_key_chat_calls.append(req.url.path)
+        return httpx.Response(200)
+
+    nr_bad = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(bad_key_handler))
+    try:
+        with pytest.raises(gateway.GatewayError, match="401"):
+            nr_bad.check()
+        assert bad_key_chat_calls == []
+    finally:
+        nr_bad.close()
+
+    # Single-model upstream 401/402 on /chat/completions (after /v1/models succeeded) fails over cleanly
+    upstream_attempts: list[str] = []
+
+    def upstream_401_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gpt-6.1-terra": _health_entry(latency_ms=500.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=600.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(
+                ["gpt-6.1-terra", "gpt-6.2-sol"],
+                pricing={"gpt-6.1-terra": (1.0, 5.0, 0.05), "gpt-6.2-sol": (2.0, 10.0, 0.10)},
+            )
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        upstream_attempts.append(mid)
+        if mid == "gpt-6.1-terra":
+            return httpx.Response(401, json={"error": "upstream seller key expired"})
+        return _chat_completion(_valid_query_json())
+
+    nr_up = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(upstream_401_handler))
+    try:
+        out_up = nr_up.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert out_up["intent"] == "list_moments"
+        assert upstream_attempts == ["gpt-6.1-terra", "gpt-6.2-sol"]
+        assert nr_up.model == "gpt-6.2-sol"
+    finally:
+        nr_up.close()
+
+    # --no-fallback (allow_fallback=False) never tries a second model
+    pin_attempts: list[str] = []
+
+    def pin_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gemini-3.8-flash": _health_entry(), "gpt-6.2-sol": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash", "gpt-6.2-sol"])
+        pin_attempts.append(json.loads(req.content.decode("utf-8"))["model"])
+        return _chat_completion("not valid json at all")
+
+    nr_pin = gateway.GatewayNarrator(
+        SECRET_KEY,
+        model="gpt-6.2-sol",
+        allow_fallback=False,
+        transport=httpx.MockTransport(pin_handler),
+    )
+    try:
+        with pytest.raises(narrator.StepFailed) as exc_info:
+            nr_pin.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert exc_info.value.code == "bad_json"
+        assert pin_attempts == ["gpt-6.2-sol"]
+    finally:
+        nr_pin.close()
+
+
+# --- 4. gateway-models CLI (default, --all, --probe, no CHATBRAIN_DATA) ----------------------------
+
+
+def test_cli_gateway_models_and_probe(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+
+    entries = json.loads(cli.ASK_QUESTIONS.read_text(encoding="utf-8"))
+    sample_expect = entries[14]["expect"]
+    good_q = q_mod.blank()
+    good_q.update(sample_expect)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gemini-3.8-flash": _health_entry(latency_ms=500.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=700.0),
+                        "claude-haiku-5-5": _health_entry(latency_ms=900.0),
+                        "deepseek-v4-chat": _health_entry(latency_ms=1100.0),
+                        "gpt-4o": _health_entry(latency_ms=400.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5", "deepseek-v4-chat", "gpt-4o"])
+        if req.url.path.endswith("/chat/completions"):
+            mid = json.loads(req.content.decode("utf-8"))["model"]
+            if mid == "gemini-3.8-flash":
+                return _chat_completion(json.dumps(good_q))
+            if mid == "gpt-6.2-sol":
+                wrong = q_mod.blank()
+                wrong["intent"] = "count" if sample_expect["intent"] != "count" else "list_moments"
+                return _chat_completion(json.dumps(wrong))
+            if mid == "claude-haiku-5-5":
+                return httpx.Response(503, json={"error": "down"})
+            if mid == "deepseek-v4-chat":
+                raise httpx.ReadTimeout("timeout")
+        return httpx.Response(404)
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+
+    # Default (no key, no CHATBRAIN_DATA) -> public status only, hides gpt-4o
+    rc = cli.main(["gateway-models"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "public-status-only" in out
+    assert "gemini-3.8-flash" in out
+    assert "gpt-4o" not in out
+
+    # --all includes excluded legacy model
+    rc = cli.main(["gateway-models", "--all"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "gpt-4o" in out
+    assert "excluded:legacy" in out
+
+    # --probe with key tests top 4 runnable models
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    rc = cli.main(["gateway-models", "--probe", "--limit", "4"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "gemini-3.8-flash" in out and "OK" in out
+    assert "FAIL (wrong_intent)" in out
+    assert "FAIL (http_503)" in out
+    assert "FAIL (timeout)" in out
+    assert SECRET_KEY not in out
+
+
+# --- 5. ask-eval --provider modelgateway --limit 6 with mid-run failover ---------------------------
+
+
+def test_cli_ask_eval_modelgateway_failover(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    entries = json.loads(cli.ASK_QUESTIONS.read_text(encoding="utf-8"))[:6]
+    idx = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gemini-3.8-flash": _health_entry(latency_ms=500.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=700.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash", "gpt-6.2-sol"])
+        if req.url.path.endswith("/chat/completions"):
+            mid = json.loads(req.content.decode("utf-8"))["model"]
+            # Fail primary on question 3 to trigger mid-run failover
+            if mid == "gemini-3.8-flash" and idx[0] >= 2:
+                return httpx.Response(503, json={"error": "upstream down"})
+            q = q_mod.blank()
+            q.update(entries[idx[0]]["expect"])
+            idx[0] += 1
+            return _chat_completion(json.dumps(q))
+        return httpx.Response(404)
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+
+    rc = cli.main(["ask-eval", "--provider", "modelgateway", "--limit", "6"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "gateway model (auto): exact intent 6/6 = 100%, exact filters 6/6 = 100%" in out
+    assert "models:" in out
+    assert "gemini-3.8-flash" in out
+    assert "gpt-6.2-sol" in out
+    assert "failovers 1" in out
+    assert SECRET_KEY not in out
+
+
+# --- 6. page + ask.model.advance with GatewayNarrator (read, caption, no_key, fallback) ------------
+
+
+def _build_page_world(tmp_path: Path) -> tuple[Store, Path]:
+    export_path = tmp_path / "e1.json"
+    export_path.write_bytes(fake.make_export(1, 8, 8, NOW, channels=2))
+    store = Store(tmp_path / "cb.db")
+    ingest.import_export(store, export_path, tmp_path / "imported", NOW)
+    return store, tmp_path
+
+
+def test_page_and_ask_model_with_gateway_narrator(tmp_path: Path) -> None:
+    store, root = _build_page_world(tmp_path)
+    try:
+        scheme = scheme_module.load()
+
+        # 6a. Missing API key -> dock shows no_key banner with fix
+        nr_nokey = gateway.GatewayNarrator(None)
+        try:
+            app_nokey = page_app.create_app(
+                store, scheme, root / "models", imported_dir=root / "imported", narrator=nr_nokey, clock=lambda: NOW
+            )
+            dock_info = ask_model.dock(app_nokey.state.page)
+            assert dock_info["banner"] is True
+            assert dock_info["fix"] is not None
+            assert "MODELGATEWAY_API_KEY" in (dock_info["fix"][1] or "")
+        finally:
+            nr_nokey.close()
+
+        # 6b. Working gateway -> Step 1 read + Step 2 caption
+        wid = store.window_ids(anchor_kind="moment")[0]
+
+        def ok_handler(req: httpx.Request) -> httpx.Response:
+            if "perf-metrics" in str(req.url):
+                return httpx.Response(200, json=_status_payload({"gemini-3.8-flash": _health_entry()}))
+            if req.url.path.endswith("/models"):
+                return _models_response(["gemini-3.8-flash"])
+            body = json.loads(req.content.decode("utf-8"))
+            if body.get("response_format"):
+                q = q_mod.blank()
+                q["intent"] = "explain_moment"
+                return _chat_completion(json.dumps(q))
+            return _chat_completion("Chat reacted at {F1}.")
+
+        nr_ok = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(ok_handler))
+        try:
+            app_ok = page_app.create_app(
+                store, scheme, root / "models", imported_dir=root / "imported", narrator=nr_ok, clock=lambda: NOW
+            )
+            page = app_ok.state.page
+            assert ask_model.dock(page)["banner"] is False
+            _, ask_id = ask_mod.submit(page, "what happened here", window_id=wid)
+            # Step 1: read
+            ask_model.advance(page, ask_id)
+            row = store.ask(ask_id, NOW)
+            assert row is not None
+            notes = json.loads(row["query_json"]).get("notes", {})
+            assert notes.get("model", {}).get("stage") == "caption"
+            # Step 2: caption
+            ask_model.advance(page, ask_id)
+            row_final = store.ask(ask_id, NOW)
+            assert row_final is not None
+            assert row_final["summary"]
+            assert json.loads(row_final["query_json"])["notes"]["model"]["stage"] == "done"
+        finally:
+            nr_ok.close()
+
+        # 6c. All gateway models fail -> keyword fallback answer stays intact
+        def fail_handler(req: httpx.Request) -> httpx.Response:
+            if "perf-metrics" in str(req.url):
+                return httpx.Response(200, json=_status_payload({"gemini-3.8-flash": _health_entry()}))
+            if req.url.path.endswith("/models"):
+                return _models_response(["gemini-3.8-flash"])
+            return httpx.Response(503, json={"error": "down"})
+
+        nr_fail = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(fail_handler))
+        try:
+            app_fail = page_app.create_app(
+                store, scheme, root / "models", imported_dir=root / "imported", narrator=nr_fail, clock=lambda: NOW
+            )
+            page_fail = app_fail.state.page
+            _, ask_id2 = ask_mod.submit(page_fail, "show moments")
+            ask_model.advance(page_fail, ask_id2)
+            row2 = store.ask(ask_id2, NOW)
+            assert row2 is not None
+            m2 = json.loads(row2["query_json"])["notes"]["model"]
+            assert m2["stage"] == "done"
+            assert m2["read"] in ask_model.FALLBACK
+        finally:
+            nr_fail.close()
+    finally:
+        store.close()
+
+
+# --- 7. Security invariants (allowlisted hosts + no key leakage) -----------------------------------
+
+
+def test_security_host_allowlist_and_no_key_leak(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(gateway.GatewayError):
+        gateway.require_gateway_url("https://evil.example.com/v1")
+    with pytest.raises(gateway.GatewayError):
+        gateway.require_gateway_url("http://www.modelgateway.co/v1")
+
+    def bad_auth(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gemini-3.8-flash": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response(["gemini-3.8-flash"])
+        return httpx.Response(401, text=f"unauthorized for {req.headers.get('Authorization', '')}")
+
+    with caplog.at_level(logging.DEBUG, logger="chatbrain.gateway"):
+        nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(bad_auth))
+        try:
+            with pytest.raises(gateway.GatewayError) as exc_info:
+                nr.interpret("secret question", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+            assert SECRET_KEY not in str(exc_info.value)
+        finally:
+            nr.close()
+
+    captured = capsys.readouterr()
+    assert SECRET_KEY not in captured.out
+    assert SECRET_KEY not in captured.err
+    assert SECRET_KEY not in caplog.text
+    assert "secret question" not in caplog.text
+
+
+# --- 8. Pareto pricing, cost ceiling, superseded-when-down, and reasoning_effort=low ---------------
+
+
+def test_pareto_pricing_cost_ceiling_superseded_and_low_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sent_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gpt-6.1-terra": _health_entry(latency_ms=2900.0, success_rate=96.5),
+                        "gpt-6.2-sol": _health_entry(latency_ms=2000.0, success_rate=100.0),
+                        "gpt-6-sol": _health_entry(latency_ms=1500.0, success_rate=99.0),
+                        "claude-sonnet-5": _health_entry(latency_ms=3500.0, success_rate=100.0),
+                        "claude-sonnet-5-5": _health_entry(latency_ms=9000.0, success_rate=17.0, recent_err=(100.0, 100.0, 100.0)),
+                        "qwen3-32b": _health_entry(latency_ms=1800.0, success_rate=99.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(
+                ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-sol", "claude-sonnet-5", "claude-sonnet-5-5", "qwen3-32b"],
+                pricing={
+                    "gpt-6.1-terra": (1.0, 5.0, 0.05),
+                    "gpt-6.2-sol": (2.0, 10.0, 0.10),
+                    "gpt-6-sol": (5.0, 30.0, 0.50),
+                    "claude-sonnet-5": (2.0, 10.0, 0.20),
+                    "claude-sonnet-5-5": (2.0, 10.0, 0.20),
+                    "qwen3-32b": (4.0, 20.0, None),
+                },
+                low_effort={"gpt-6.1-terra", "gpt-6.2-sol"},
+            )
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content.decode("utf-8"))
+            sent_bodies.append(body)
+            return _chat_completion(_valid_query_json())
+        return httpx.Response(404)
+
+    ranked, from_key, health_ok = gateway.inspect_gateway_models(
+        api_key=SECRET_KEY,
+        transport=httpx.MockTransport(handler),
+    )
+    assert from_key and health_ok
+    by_id = {r.model_id: r for r in ranked}
+    runnable = [r.model_id for r in ranked if r.runnable]
+
+    # gpt-6.1-terra ($0.94/1k cached) beats faster gpt-6.2-sol ($1.99/1k cached) on Pareto cost
+    assert runnable[0] == "gpt-6.1-terra"
+    assert runnable[1] == "gpt-6.2-sol"
+    # claude-sonnet-5 stays runnable because claude-sonnet-5-5 is DOWN
+    assert "claude-sonnet-5" in runnable
+    assert by_id["claude-sonnet-5-5"].state == "down"
+    # qwen3-32b ($4/$20) exceeds cost ceiling -> excluded:expensive
+    assert not by_id["qwen3-32b"].runnable
+    assert by_id["qwen3-32b"].reason == "expensive"
+    # gpt-6-sol ($5/$30) is superseded (and expensive)
+    assert not by_id["gpt-6-sol"].runnable
+
+    # reasoning_effort="low" is sent for models advertising it, omitted for models that don't
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+    finally:
+        nr.close()
+    assert sent_bodies[0]["model"] == "gpt-6.1-terra"
+    assert sent_bodies[0]["reasoning_effort"] == "low"
+
+    nr_sonnet = gateway.GatewayNarrator(
+        SECRET_KEY,
+        model="claude-sonnet-5",
+        allow_fallback=False,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        nr_sonnet.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+    finally:
+        nr_sonnet.close()
+    assert sent_bodies[1]["model"] == "claude-sonnet-5"
+    assert "reasoning_effort" not in sent_bodies[1]
+
+    # CLI gateway-models prints cached $/1k pricing
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+    rc = cli.main(["gateway-models", "--all"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "cch=$0.96/1k ($1/$5)" in out
+    assert "excluded:expensive" in out
+
+
+# --- 9. Noisy single-bucket degraded, cooldown starvation release, and per-attempt timeout cap -----
+
+
+def test_noisy_bucket_degraded_cooldown_release_and_timeout_budget() -> None:
+    # Single noisy recent bucket (2/3 green, 92.7% 24h) -> degraded (still runnable as fallback),
+    # while two consecutive >=50% buckets or 0/3 green -> down.
+    doc = _status_payload(
+        {
+            "gpt-6.1-sol": _health_entry(success_rate=92.7, latency_ms=3100.0, recent_err=(0.0, 0.0, 86.0)),
+            "claude-sonnet-5-5": _health_entry(success_rate=80.0, latency_ms=5000.0, recent_err=(0.0, 60.0, 80.0)),
+            "gpt-6-luna": _health_entry(success_rate=80.0, latency_ms=2000.0, recent_err=(30.0, 35.0, 40.0)),
+        }
+    )
+    h = gateway.parse_public_status(doc)
+    assert h["gpt-6.1-sol"].status == "degraded"
+    assert h["claude-sonnet-5-5"].status == "down"
+    assert h["gpt-6-luna"].status == "down"
+
+    # Cooldown starvation release: when the ONLY runnable model times out, the next request
+    # still retries it (soonest-expiring cooldown) instead of raising GatewayError.
+    solo_calls = [0]
+
+    def solo_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gpt-6.1-terra": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.1-terra"])
+        solo_calls[0] += 1
+        if solo_calls[0] == 1:
+            raise httpx.ReadTimeout("transient")
+        return _chat_completion(_valid_query_json())
+
+    now_t = [100.0]
+    nr_solo = gateway.GatewayNarrator(
+        SECRET_KEY,
+        transport=httpx.MockTransport(solo_handler),
+        cooldown_s=60.0,
+        clock=lambda: now_t[0],
+    )
+    try:
+        with pytest.raises(narrator.StepTimeout):
+            nr_solo.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        now_t[0] += 1.0  # still inside cooldown!
+        out = nr_solo.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert out["intent"] == "list_moments"
+        assert solo_calls[0] == 2
+    finally:
+        nr_solo.close()
+
+    # Per-attempt timeout cap: with 2 candidates and timeout_s=20.0, 1st attempt is capped <= 12.0s
+    # so the 2nd candidate still runs within the step deadline.
+    seen_timeouts: list[float] = []
+
+    def budget_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gpt-6.1-terra": _health_entry(latency_ms=1000.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=2000.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.1-terra", "gpt-6.2-sol"])
+        t = req.extensions.get("timeout", {}).get("read")
+        if t is not None:
+            seen_timeouts.append(float(t))
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        if mid == "gpt-6.1-terra":
+            raise httpx.ReadTimeout("slow primary")
+        return _chat_completion(_valid_query_json())
+
+    nr_budget = gateway.GatewayNarrator(
+        SECRET_KEY,
+        timeout_s=20.0,
+        transport=httpx.MockTransport(budget_handler),
+    )
+    try:
+        out_b = nr_budget.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert out_b["intent"] == "list_moments"
+        assert len(seen_timeouts) == 2
+        assert seen_timeouts[0] <= 12.0
+    finally:
+        nr_budget.close()
+
+
+# --- 10. Teacher ModelGateway auto-labeling (suggest_gateway, run_gateway, cli suggest) ------------
+
+
+def _valid_teacher_reply() -> str:
+    return json.dumps({
+        "doing": {"value": ["laughing"], "not_sure": []},
+        "aimed_at": {"value": "game_content", "not_sure": []},
+        "feeling": {"value": "supportive", "not_sure": []},
+        "tone": {"value": "no_clear_tone", "not_sure": []},
+    })
+
+
+def test_teacher_suggest_gateway_failover_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from chatbrain import assign
+
+    now = datetime.now(timezone.utc)
+    data = tmp_path / "data"
+    inbox = data / "inbox"
+    inbox.mkdir(parents=True)
+    export_bytes = fake.make_export(1, 12, 8, now, channels=1)
+    (inbox / "e1.json").write_bytes(export_bytes)
+
+    # Import (sets freshness gate at now) and assign suggested windows
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    with Store(data / cli.DB_NAME) as store:
+        ingest.import_export(store, inbox / "e1.json", data / "imported", now)
+    assert cli.main(["--data-dir", str(data), "assign", "--seed", "s1"]) == 0
+    capsys.readouterr()
+
+    call_n = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {
+                        "gpt-6.1-terra": _health_entry(latency_ms=1000.0),
+                        "gpt-6.2-sol": _health_entry(latency_ms=1500.0),
+                    }
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(
+                ["gpt-6.1-terra", "gpt-6.2-sol"],
+                pricing={"gpt-6.1-terra": (1.0, 5.0, 0.05), "gpt-6.2-sol": (2.0, 10.0, 0.10)},
+                low_effort={"gpt-6.1-terra", "gpt-6.2-sol"},
+            )
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content.decode("utf-8"))
+            mid = body["model"]
+            call_n[0] += 1
+            # 1st call fails on gpt-6.1-terra -> fails over to gpt-6.2-sol!
+            if call_n[0] == 1 and mid == "gpt-6.1-terra":
+                return httpx.Response(503, json={"error": "busy"})
+            # 3rd window returns invalid schema -> recorded as error='schema', batch continues!
+            if call_n[0] == 3:
+                return _chat_completion(json.dumps({"doing": {"value": ["not_a_real_label"], "not_sure": []}}))
+            return _chat_completion(_valid_teacher_reply())
+        return httpx.Response(404)
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+    rc = cli.main(["--data-dir", str(data), "suggest", "--provider", "modelgateway", "--limit", "3"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "recorded 3 suggestion(s)" in out
+    assert "models:" in out
+    assert "suggestions now: 2 with answers; errors: schema 1" in out
+    assert SECRET_KEY not in out
+
+
+

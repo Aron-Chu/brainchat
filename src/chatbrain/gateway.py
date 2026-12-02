@@ -1,0 +1,1194 @@
+"""ModelGateway recent-model selector, availability probe, and failover narrator.
+
+Selects recent, efficient chat models from ``https://www.modelgateway.co/v1/models``
+using live 24h health/latency/error-rate metrics from
+``https://www.modelgateway.co/api/perf-metrics/summary``, automatically skips old or
+heavy models and unhealthy endpoints, and fails over cleanly across healthy recent
+candidates when a model returns 404/429/5xx, times out, or emits invalid JSON.
+
+Security and privacy invariants:
+- Only ``https://modelgateway.co`` and ``https://www.modelgateway.co`` are permitted.
+- ``trust_env=False`` and ``follow_redirects=False`` on all HTTP clients.
+- API keys, user questions, prompts, chat text, and raw response bodies are never logged
+  or included in exception messages.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import tempfile
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import fake, ingest, narrator
+from .scheme import Scheme
+from .store import Store
+
+BASE_URL = "https://www.modelgateway.co/v1/"
+STATUS_URL = "https://www.modelgateway.co/api/perf-metrics/summary"
+ALLOWED_HOSTS = frozenset({"modelgateway.co", "www.modelgateway.co"})
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}\Z")
+_FENCE = re.compile(r"```(?:json)?\s*([\s\S]+?)\s*```")
+
+DEFAULT_TIMEOUT_S = 20.0
+PROBE_TIMEOUT_S = 5.0
+PROBE_CALL_TIMEOUT_S = 12.0
+CATALOG_TTL_S = 60.0
+COOLDOWN_S = 60.0
+MAX_FAILOVER_ATTEMPTS = 3
+MAX_PROMPT_PER_M = 3.0
+MAX_COMPLETION_PER_M = 15.0
+
+HealthStatus = Literal["healthy", "degraded", "down", "unknown"]
+RankState = Literal["selected", "fallback", "degraded", "down", "cooldown", "excluded"]
+
+log = logging.getLogger("chatbrain.gateway")
+
+# Tier 1: empirically proven recent, fast, Pareto-optimal workhorses (normalized with "-" for ".")
+_TIER1_ORDER: tuple[str, ...] = (
+    "gpt-6-1-terra",
+    "gpt-6-2-sol",
+    "gpt-6-1-sol",
+    "gemini-3-8-flash",
+    "deepseek-v4-pro",
+    "gemini-4-hydrogen",
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+)
+_TIER1_INDEX: dict[str, int] = {name: i for i, name in enumerate(_TIER1_ORDER)}
+
+# General Step 1 clarifications for hosted OpenAI-compatible models that don't use Ollama's
+# grammar-constrained `format=schema` decoding (zero overlap with eval questions).
+_GATEWAY_READ_ADDENDUM = "\n".join((
+    "",
+    "Hosted-model clarifications:",
+    "- Output ALL 21 keys from the blank query object; never omit unused keys.",
+    "- Asking why BrainChat predicted or labeled something, or how accurate/consistent BrainChat's"
+    " model is on a label or question, uses intent `explain_answer` (NOT `cant_answer`).",
+    "- `cant_answer` with reason `on_stream` is ONLY for off-chat livestream events (gameplay/bosses,"
+    " sponsors, streamer mood, mod actions/timeouts, viewer counts, or clip/short ideas).",
+    "- Asking which moments were biggest, best, funniest, or made chat laugh the most uses"
+    " `top_moments` with `sort: \"posters\"`, NOT `cant_answer`.",
+    "- Leave `spread` empty `[]` unless the user explicitly asks about everyone repeating the exact"
+    " same message/chant or a spread pattern; ordinary emote-spam questions filter by `emote` only.",
+    "- Default `time` is `last_stream`, EXCEPT use `all` for model-quality, label-disagreement,"
+    " `needs_review`, text-expiry, and `emote_meaning` questions unless a narrower window (`24h`,"
+    " `7d`, `14d`, `last_stream`) is named.",
+))
+
+_GATEWAY_SUGGEST_ADDENDUM = "\n".join((
+    "",
+    "Hosted-model JSON format reminder:",
+    "- Reply with strict JSON only (no prose or markdown outside the JSON object).",
+    '- Top-level keys must be exact question keys ("doing", "aimed_at", "feeling", "tone").',
+    '- Each key maps to {"value": <value_or_null>, "not_sure": [<reasons>]}.',
+    '- "doing".value is a non-empty list of allowed strings or null; every other question\'s'
+    " value is one allowed string or null. Never set both value and not_sure on the same question.",
+))
+
+_LEGACY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^gpt-(?:3|4o?|5)(?:$|[.-])"),
+    re.compile(r"^claude-(?:3|.*-4)(?:$|[.-])"),
+    re.compile(r"^gemini-(?:1|2|3-5|3-6)(?:$|[.-])"),
+    re.compile(r"^deepseek-v(?:2|3)(?:$|[.-])"),
+    re.compile(r"^qwen-?2(?:$|[.-])"),
+    re.compile(r"^llama-?3(?:$|[.-])"),
+)
+
+_HEAVY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|-)opus(?:$|\b|-)"),
+    re.compile(r"(?:^|-)fable(?:$|\b|-)"),
+    re.compile(r"(?:^|-)astra(?:$|\b|-)"),
+    re.compile(r"(?:^|-)(?:120b|405b)(?:$|\b|-)"),
+    re.compile(r"(?:^|-)(?:r1|o1|o3)(?:$|\b|-)"),
+)
+
+_RECENT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^gpt-(?:6|7|8)(?:$|[.-])"),
+    re.compile(r"^gemini-(?:3-[89]|4|5)(?:$|[.-])"),
+    re.compile(r"^claude-(?:haiku|sonnet)-(?:5-[5-9]|[6-9])(?:$|[.-])"),
+    re.compile(r"^claude-(?:haiku|sonnet)-5$"),
+    re.compile(r"^deepseek-v(?:4|5)(?:$|[.-])"),
+    re.compile(r"^qwen-?(?:3|4)(?:$|[.-])"),
+)
+
+
+class GatewayError(RuntimeError):
+    """ModelGateway cannot serve a request (auth, unreachable, bad host, or no candidates)."""
+
+
+@dataclass(frozen=True)
+class ModelHealth:
+    requests: int
+    success_pct: float | None
+    latency_ms: float | None
+    tokens_per_second: float | None
+    recent_error_pct: tuple[float | None, float | None, float | None]
+    status: HealthStatus
+    green_bars: int
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    prompt_per_m: float
+    completion_per_m: float
+    cache_read_per_m: float | None = None
+
+    def est_usd_per_1k_asks(
+        self,
+        *,
+        cached: bool = True,
+        prompt_tokens: int = 1800,
+        uncached_tokens: int = 180,
+        completion_tokens: int = 140,
+    ) -> float:
+        if cached and self.cache_read_per_m is not None:
+            in_cost = (
+                max(0, prompt_tokens - uncached_tokens) * self.cache_read_per_m
+                + min(prompt_tokens, uncached_tokens) * self.prompt_per_m
+            ) / 1_000_000.0
+        else:
+            in_cost = (prompt_tokens * self.prompt_per_m) / 1_000_000.0
+        out_cost = (completion_tokens * self.completion_per_m) / 1_000_000.0
+        return round((in_cost + out_cost) * 1000.0, 2)
+
+
+@dataclass(frozen=True)
+class CatalogModel:
+    model_id: str
+    pricing: ModelPricing | None = None
+    supports_low_effort: bool = False
+
+
+@dataclass(frozen=True)
+class RankedModel:
+    model_id: str
+    tier: int
+    runnable: bool
+    state: RankState
+    reason: str
+    health: ModelHealth | None
+    pricing: ModelPricing | None = None
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    model_id: str
+    status: str
+    ok: bool
+    exact_intent: bool
+    exact_filters: bool
+    latency_ms: int
+    health_status: str
+    detail: str = ""
+
+
+@dataclass
+class _ModelStats:
+    ok: int = 0
+    failed: Counter[str] = field(default_factory=Counter)
+    latencies_ms: list[int] = field(default_factory=list)
+
+
+# --- URL & key helpers -------------------------------------------------------------------------
+
+
+def require_gateway_url(url: str) -> str:
+    """Validate that ``url`` is an HTTPS ModelGateway URL with no credentials, query, or fragment."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme != "https"
+        or host not in ALLOWED_HOSTS
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise GatewayError("ModelGateway URL must use https on modelgateway.co with no query or credentials")
+    return url
+
+
+def api_key_from_env() -> str | None:
+    """Return the ModelGateway API key from environment variables, or None."""
+    raw = os.environ.get("MODELGATEWAY_API_KEY") or os.environ.get("MODEL_GATEWAY_API_KEY") or ""
+    key = raw.strip()
+    return key or None
+
+
+def make_client(
+    api_key: str | None = None,
+    *,
+    base_url: str = BASE_URL,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """Build a hardened sync httpx.Client for ModelGateway."""
+    url = require_gateway_url(base_url)
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return httpx.Client(
+        base_url=url,
+        headers=headers,
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
+# --- Public health metrics ---------------------------------------------------------------------
+
+
+def _valid_metric(value: Any, *, percentage: bool = False) -> float | None:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    val = float(value)
+    if percentage:
+        return val if 0.0 <= val <= 100.0 else None
+    return val if val > 0.0 else None
+
+
+def _recent_errors(row: Mapping[str, Any]) -> tuple[float | None, float | None, float | None]:
+    rates = row.get("recent_error_rates")
+    samples: list[float | None] = []
+    if isinstance(rates, list) and rates:
+        samples = [_valid_metric(r, percentage=True) for r in rates[-3:]]
+    else:
+        succ = row.get("recent_success_rates")
+        if isinstance(succ, list):
+            for r in succ[-3:]:
+                s = _valid_metric(r, percentage=True)
+                samples.append(None if s is None else round(100.0 - s, 2))
+    padded: list[float | None] = [None] * max(0, 3 - len(samples)) + samples[-3:]
+    return (padded[0], padded[1], padded[2])
+
+
+def parse_public_status(payload: Any) -> dict[str, ModelHealth]:
+    """Parse ``https://www.modelgateway.co/api/perf-metrics/summary`` into a model -> ModelHealth map."""
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    windows = data.get("windows") if isinstance(data, dict) else None
+    w24 = windows.get("24h") if isinstance(windows, dict) else None
+    rows = w24.get("models") if isinstance(w24, dict) else None
+    if not isinstance(rows, list):
+        return {}
+
+    out: dict[str, ModelHealth] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("model_name")
+        reqs = row.get("request_count")
+        if not isinstance(name, str) or not MODEL_ID.fullmatch(name):
+            continue
+        if type(reqs) is not int or reqs <= 0:
+            continue
+        success_pct = _valid_metric(row.get("success_rate"), percentage=True)
+        latency_ms = _valid_metric(row.get("avg_latency_ms"))
+        tps = _valid_metric(row.get("avg_tps"))
+        recent = _recent_errors(row)
+        non_null = [r for r in recent if r is not None]
+        green_bars = sum(1 for r in non_null if r < 25.0)
+        latest_err = non_null[-1] if non_null else None
+
+        status: HealthStatus
+        two_recent_bad = len(non_null) >= 2 and non_null[-1] >= 50.0 and non_null[-2] >= 50.0
+        single_recent_dead = len(non_null) == 1 and non_null[0] >= 80.0
+        if (
+            (success_pct is not None and success_pct < 60.0)
+            or (bool(non_null) and green_bars == 0)
+            or two_recent_bad
+            or single_recent_dead
+        ):
+            status = "down"
+        elif any(r >= 25.0 for r in non_null) or (success_pct is not None and success_pct < 85.0):
+            status = "degraded"
+        elif success_pct is not None or non_null:
+            status = "healthy"
+        else:
+            status = "unknown"
+
+        out[name] = ModelHealth(
+            requests=reqs,
+            success_pct=success_pct,
+            latency_ms=latency_ms,
+            tokens_per_second=tps,
+            recent_error_pct=recent,
+            status=status,
+            green_bars=green_bars,
+        )
+    return out
+
+
+# --- Recent & efficient model classification & ranking -----------------------------------------
+
+
+def _norm_id(model_id: str) -> str:
+    base = model_id.strip().lower()
+    if "/" in base:
+        base = base.rsplit("/", 1)[-1]
+    return base.replace(".", "-")
+
+
+def classify_model(model_id: str) -> tuple[bool, int, str]:
+    """Return ``(eligible_for_auto, tier, reason)`` for a ModelGateway model ID."""
+    norm = _norm_id(model_id)
+    for pat in _LEGACY_PATTERNS:
+        if pat.search(norm):
+            return False, 9, "legacy"
+    for pat in _HEAVY_PATTERNS:
+        if pat.search(norm):
+            return False, 9, "heavy"
+    if norm in _TIER1_INDEX:
+        return True, 1, "recent_fast"
+    for pat in _RECENT_PATTERNS:
+        if pat.search(norm):
+            return True, 2, "recent"
+    return False, 9, "unlisted"
+
+
+def _superseded_ids(
+    catalog: Sequence[str],
+    health_map: Mapping[str, ModelHealth] | None = None,
+) -> set[str]:
+    hmap = health_map or {}
+    healthy_norms = {
+        _norm_id(m)
+        for m in catalog
+        if hmap.get(m) is None or hmap[m].status != "down"
+    }
+    norms = {_norm_id(m) for m in catalog}
+    out: set[str] = set()
+    if "gpt-6-sol" in norms and ({"gpt-6-1-sol", "gpt-6-2-sol"} & healthy_norms):
+        out.add("gpt-6-sol")
+    if "claude-sonnet-5" in norms and "claude-sonnet-5-5" in healthy_norms:
+        out.add("claude-sonnet-5")
+    return out
+
+
+def _health_rank(h: ModelHealth | None) -> int:
+    if h is None or h.status == "unknown":
+        return 2
+    if h.status == "healthy":
+        return 0 if h.green_bars >= 3 else 1
+    if h.status == "degraded":
+        return 3
+    return 4
+
+
+def rank_models(
+    catalog: Sequence[str],
+    health_map: Mapping[str, ModelHealth],
+    *,
+    pricing_map: Mapping[str, ModelPricing] | None = None,
+    cooldowns: Mapping[str, float] | None = None,
+    now_mono: float = 0.0,
+    preferred: str | None = None,
+    allow_fallback: bool = True,
+) -> list[RankedModel]:
+    """Rank ModelGateway models by recency, Pareto value, efficiency, and live health."""
+    cleaned = sorted({m for m in catalog if isinstance(m, str) and MODEL_ID.fullmatch(m)})
+    superseded = _superseded_ids(cleaned, health_map)
+    cd = cooldowns or {}
+    pmap = pricing_map or {}
+    pin = preferred if preferred and preferred != "auto" else None
+
+    runnable_items: list[tuple[tuple[Any, ...], str, int, str, ModelHealth | None, ModelPricing | None]] = []
+    non_runnable: list[RankedModel] = []
+
+    for mid in cleaned:
+        h = health_map.get(mid)
+        pr = pmap.get(mid)
+        norm = _norm_id(mid)
+        eligible, tier, reason = classify_model(mid)
+        if eligible and norm in superseded:
+            eligible, tier, reason = False, 9, "superseded"
+        if (
+            eligible
+            and pr is not None
+            and (pr.prompt_per_m > MAX_PROMPT_PER_M or pr.completion_per_m > MAX_COMPLETION_PER_M)
+        ):
+            eligible, tier, reason = False, 9, "expensive"
+
+        is_pin = mid == pin
+        in_cooldown = cd.get(mid, 0.0) > now_mono
+
+        if pin is not None and not allow_fallback and not is_pin:
+            non_runnable.append(RankedModel(mid, tier, False, "excluded", "not_pinned", h, pr))
+            continue
+
+        if in_cooldown:
+            non_runnable.append(RankedModel(mid, tier, False, "cooldown", "cooldown", h, pr))
+            continue
+
+        if h is not None and h.status == "down":
+            non_runnable.append(RankedModel(mid, tier, False, "down", "down", h, pr))
+            continue
+
+        if not eligible and not is_pin:
+            non_runnable.append(RankedModel(mid, tier, False, "excluded", reason, h, pr))
+            continue
+
+        effective_tier = tier if eligible else 3
+        hrank = _health_rank(h)
+        cost_band = round(pr.est_usd_per_1k_asks(cached=True), 2) if pr is not None else 99.0
+        latency = h.latency_ms if (h is not None and h.latency_ms is not None) else 5000.0
+        success = h.success_pct if (h is not None and h.success_pct is not None) else 0.0
+        pref_idx = _TIER1_INDEX.get(norm, 999)
+        sort_key = (
+            0 if is_pin else 1,
+            hrank,
+            effective_tier,
+            cost_band,
+            round(latency, 1),
+            -round(success, 2),
+            pref_idx,
+            mid,
+        )
+        runnable_items.append((sort_key, mid, effective_tier, "pinned" if is_pin and not eligible else reason, h, pr))
+
+    runnable_items.sort(key=lambda item: item[0])
+    ranked: list[RankedModel] = []
+    for idx, (_, mid, tier, reason, h, pr) in enumerate(runnable_items):
+        state: RankState
+        if idx == 0:
+            state = "selected"
+        elif h is not None and h.status == "degraded":
+            state = "degraded"
+        else:
+            state = "fallback"
+        ranked.append(RankedModel(mid, tier, True, state, reason, h, pr))
+
+    state_order = {"cooldown": 0, "down": 1, "excluded": 2}
+    non_runnable.sort(key=lambda r: (state_order.get(r.state, 9), r.reason, r.model_id))
+    ranked.extend(non_runnable)
+    return ranked
+
+
+# --- Catalog & status fetching -----------------------------------------------------------------
+
+
+def _parse_price_per_m(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return round(num * 1_000_000.0, 4)
+
+
+def _parse_catalog_pricing(row: Mapping[str, Any]) -> ModelPricing | None:
+    pr = row.get("pricing")
+    if not isinstance(pr, Mapping):
+        return None
+    pin = _parse_price_per_m(pr.get("prompt"))
+    pout = _parse_price_per_m(pr.get("completion"))
+    if pin is None or pout is None:
+        return None
+    pcch = _parse_price_per_m(pr.get("input_cache_read"))
+    return ModelPricing(prompt_per_m=pin, completion_per_m=pout, cache_read_per_m=pcch)
+
+
+def _supports_low_effort(row: Mapping[str, Any]) -> bool:
+    opts = row.get("reasoning_options")
+    if not isinstance(opts, list):
+        return False
+    for opt in opts:
+        if isinstance(opt, Mapping) and opt.get("type") == "effort":
+            vals = opt.get("values")
+            if isinstance(vals, list) and "low" in vals:
+                return True
+    return False
+
+
+def fetch_catalog_details(
+    client: httpx.Client,
+    *,
+    timeout_s: float = PROBE_TIMEOUT_S,
+) -> dict[str, CatalogModel]:
+    """Fetch available OpenAI/chat-compatible models with pricing & reasoning options from ``GET models``."""
+    try:
+        r = client.get("models", timeout=timeout_s)
+    except httpx.HTTPError as exc:
+        raise GatewayError(f"ModelGateway is not reachable ({type(exc).__name__})") from None
+    if r.status_code in (401, 403):
+        raise GatewayError(f"ModelGateway rejected the API key (HTTP {r.status_code})")
+    if r.status_code != 200:
+        raise GatewayError(f"ModelGateway /models answered HTTP {r.status_code}")
+    try:
+        doc = r.json()
+    except ValueError:
+        raise GatewayError("ModelGateway /models returned invalid JSON") from None
+    rows = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(rows, list):
+        raise GatewayError("ModelGateway /models returned an unexpected shape")
+    out: dict[str, CatalogModel] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mid = row.get("id")
+        if not isinstance(mid, str) or not MODEL_ID.fullmatch(mid):
+            continue
+        types = row.get("supported_endpoint_types")
+        if types and isinstance(types, list) and not ({"chat", "openai"} & set(types)):
+            continue
+        out[mid] = CatalogModel(
+            model_id=mid,
+            pricing=_parse_catalog_pricing(row),
+            supports_low_effort=_supports_low_effort(row),
+        )
+    return out
+
+
+def fetch_catalog(client: httpx.Client, *, timeout_s: float = PROBE_TIMEOUT_S) -> list[str]:
+    """Fetch available OpenAI/chat-compatible model IDs from ``GET models``."""
+    return sorted(fetch_catalog_details(client, timeout_s=timeout_s).keys())
+
+
+def fetch_public_status(
+    client: httpx.Client,
+    *,
+    status_url: str = STATUS_URL,
+    timeout_s: float = PROBE_TIMEOUT_S,
+) -> dict[str, ModelHealth]:
+    """Fetch public 24h gateway health metrics (no API key required)."""
+    url = require_gateway_url(status_url)
+    try:
+        r = client.get(url, timeout=timeout_s, headers={})
+    except httpx.HTTPError as exc:
+        raise GatewayError(f"ModelGateway public metrics unreachable ({type(exc).__name__})") from None
+    if r.status_code != 200:
+        raise GatewayError(f"ModelGateway public metrics answered HTTP {r.status_code}")
+    try:
+        doc = r.json()
+    except ValueError:
+        raise GatewayError("ModelGateway public metrics returned invalid JSON") from None
+    return parse_public_status(doc)
+
+
+def inspect_gateway_models(
+    *,
+    api_key: str | None = None,
+    preferred: str | None = None,
+    allow_fallback: bool = True,
+    base_url: str = BASE_URL,
+    status_url: str = STATUS_URL,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[list[RankedModel], bool, bool]:
+    """Return ``(ranked_models, catalog_from_key, health_ok)``.
+
+    When ``api_key`` is absent, falls back to the model names present in the public
+    24h status feed so operators can still inspect recent model health without a key.
+    """
+    require_gateway_url(base_url)
+    require_gateway_url(status_url)
+    with make_client(api_key, base_url=base_url, transport=transport) as client:
+        health: dict[str, ModelHealth] = {}
+        health_ok = False
+        try:
+            health = fetch_public_status(client, status_url=status_url)
+            health_ok = True
+        except GatewayError:
+            health = {}
+
+        catalog_from_key = False
+        pricing_map: dict[str, ModelPricing] = {}
+        if api_key:
+            details = fetch_catalog_details(client)
+            catalog = sorted(details.keys())
+            pricing_map = {k: v.pricing for k, v in details.items() if v.pricing is not None}
+            catalog_from_key = True
+        else:
+            if not health_ok:
+                raise GatewayError("ModelGateway public metrics are unreachable and no API key is set")
+            catalog = sorted(health.keys())
+
+    ranked = rank_models(
+        catalog,
+        health,
+        pricing_map=pricing_map,
+        preferred=preferred,
+        allow_fallback=allow_fallback,
+    )
+    return ranked, catalog_from_key, health_ok
+
+
+# --- GatewayNarrator ---------------------------------------------------------------------------
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    stripped = raw.strip()
+    m = _FENCE.fullmatch(stripped)
+    text = m.group(1).strip() if m else stripped
+    doc = narrator._strict_json(text)
+    if not isinstance(doc, dict):
+        raise ValueError("not a JSON object")
+    return doc
+
+
+class GatewayNarrator:
+    """OpenAI-compatible ModelGateway narrator with live recent-model selection and failover."""
+
+    def __init__(
+        self,
+        api_key: str | None,
+        *,
+        model: str = "auto",
+        allow_fallback: bool = True,
+        base_url: str = BASE_URL,
+        status_url: str = STATUS_URL,
+        transport: httpx.BaseTransport | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_attempts: int = MAX_FAILOVER_ATTEMPTS,
+        cooldown_s: float = COOLDOWN_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._base_url = require_gateway_url(base_url)
+        self._status_url = require_gateway_url(status_url)
+        self._api_key = (api_key or "").strip() or None
+        self._preferred = None if not model or model == "auto" else model
+        self._allow_fallback = allow_fallback
+        self._timeout_s = timeout_s
+        self._max_attempts = max(1, max_attempts)
+        self._cooldown_s = cooldown_s
+        self._clock = clock
+        self._client = make_client(self._api_key, base_url=self._base_url, transport=transport)
+
+        self._lock = threading.Lock()
+        self._catalog: list[str] = []
+        self._catalog_meta: dict[str, CatalogModel] = {}
+        self._key_verified = False
+        self._health: dict[str, ModelHealth] = {}
+        self._catalog_until = 0.0
+        self._state: narrator.State | None = None
+        self._state_until = 0.0
+        self._cooldowns: dict[str, float] = {}
+        self._last_model: str | None = None
+        self._last_attempted: str | None = None
+        self._stats: dict[str, _ModelStats] = {}
+        self._failovers = 0
+
+    @property
+    def model(self) -> str:
+        with self._lock:
+            return self._last_model or self._preferred or "auto"
+
+    @property
+    def spec(self) -> str:
+        return self._preferred or "auto"
+
+    def close(self) -> None:
+        self._client.close()
+
+    def timeout_s(self) -> float:
+        return self._timeout_s
+
+    def _pricing_map_locked(self) -> dict[str, ModelPricing]:
+        return {k: v.pricing for k, v in self._catalog_meta.items() if v.pricing is not None}
+
+    def _refresh_catalog_locked(self, *, fresh: bool) -> bool:
+        now = self._clock()
+        if not fresh and self._catalog and now < self._catalog_until:
+            return True
+        if not self._api_key:
+            return False
+        try:
+            details = fetch_catalog_details(self._client)
+        except GatewayError:
+            return False
+        health = self._health
+        try:
+            health = fetch_public_status(self._client, status_url=self._status_url)
+        except GatewayError:
+            health = {}
+        self._catalog_meta = details
+        self._catalog = sorted(details.keys())
+        self._key_verified = True
+        self._health = health
+        self._catalog_until = self._clock() + CATALOG_TTL_S
+        return True
+
+    def ranked_models(self, *, fresh: bool = False) -> list[RankedModel]:
+        with self._lock:
+            if not self._refresh_catalog_locked(fresh=fresh):
+                return []
+            return rank_models(
+                self._catalog,
+                self._health,
+                pricing_map=self._pricing_map_locked(),
+                cooldowns=self._cooldowns,
+                now_mono=self._clock(),
+                preferred=self._preferred,
+                allow_fallback=self._allow_fallback,
+            )
+
+    def _runnable_candidates(self, *, fresh: bool = False) -> list[str]:
+        return [r.model_id for r in self.ranked_models(fresh=fresh) if r.runnable]
+
+    def _cooldown_fallback_candidates(self) -> list[str]:
+        ranked = self.ranked_models(fresh=False)
+        cooled = [r.model_id for r in ranked if r.state == "cooldown"]
+        with self._lock:
+            cooled.sort(key=lambda mid: self._cooldowns.get(mid, 0.0))
+        return cooled
+
+    def check(self) -> None:
+        """Raise ``GatewayError`` if key is missing, gateway is unreachable, or no recent models can run."""
+        require_gateway_url(self._base_url)
+        if not self._api_key:
+            raise GatewayError("MODELGATEWAY_API_KEY is not set")
+        details = fetch_catalog_details(self._client)
+        try:
+            health = fetch_public_status(self._client, status_url=self._status_url)
+        except GatewayError:
+            health = {}
+        with self._lock:
+            self._catalog_meta = details
+            self._catalog = sorted(details.keys())
+            self._key_verified = True
+            self._health = health
+            self._catalog_until = self._clock() + CATALOG_TTL_S
+            ranked = rank_models(
+                self._catalog,
+                self._health,
+                pricing_map=self._pricing_map_locked(),
+                cooldowns=self._cooldowns,
+                now_mono=self._clock(),
+                preferred=self._preferred,
+                allow_fallback=self._allow_fallback,
+            )
+        if not any(r.runnable for r in ranked):
+            if self._preferred:
+                raise GatewayError(f"ModelGateway has no runnable model for {self._preferred!r}")
+            raise GatewayError("ModelGateway has no healthy recent models available")
+
+    def state(self, *, fresh: bool = False) -> narrator.State:
+        with self._lock:
+            now = self._clock()
+            if not fresh and self._state is not None and now < self._state_until:
+                return self._state
+        st = self._probe(fresh=fresh)
+        with self._lock:
+            self._state = st
+            self._state_until = self._clock() + narrator.STATE_TTL_S
+        return st
+
+    def _probe(self, *, fresh: bool) -> narrator.State:
+        if not self._api_key:
+            return narrator.State("no_key")
+        with self._lock:
+            ok = self._refresh_catalog_locked(fresh=fresh)
+            if not ok:
+                return narrator.State("off")
+            ranked = rank_models(
+                self._catalog,
+                self._health,
+                pricing_map=self._pricing_map_locked(),
+                cooldowns=self._cooldowns,
+                now_mono=self._clock(),
+                preferred=self._preferred,
+                allow_fallback=self._allow_fallback,
+            )
+        if any(r.runnable for r in ranked):
+            return narrator.State(None, cpu=False, loaded=True)
+        if any(r.state == "cooldown" for r in ranked):
+            return narrator.State("timeout", cpu=False, loaded=True)
+        return narrator.State("missing")
+
+    def note_timeout(self) -> None:
+        with self._lock:
+            if self._last_attempted:
+                self._cooldowns[self._last_attempted] = self._clock() + self._cooldown_s
+            self._state = None
+            self._state_until = 0.0
+
+    def preload(self) -> bool:
+        return self.state(fresh=True).ok
+
+    def _record_ok(self, model_id: str, ms: int) -> None:
+        with self._lock:
+            st = self._stats.setdefault(model_id, _ModelStats())
+            st.ok += 1
+            st.latencies_ms.append(ms)
+            self._last_model = model_id
+
+    def _record_fail(self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None) -> None:
+        with self._lock:
+            st = self._stats.setdefault(model_id, _ModelStats())
+            st.failed[code] += 1
+            if cooldown:
+                dur = self._cooldown_s if cooldown_s is None else cooldown_s
+                self._cooldowns[model_id] = self._clock() + dur
+                self._state = None
+                self._state_until = 0.0
+
+    def stats_summary(self) -> dict[str, Any]:
+        with self._lock:
+            models = {
+                mid: {
+                    "ok": st.ok,
+                    "failed": dict(st.failed),
+                    "latencies_ms": list(st.latencies_ms),
+                }
+                for mid, st in self._stats.items()
+            }
+            return {"models": models, "failovers": self._failovers}
+
+    def _complete_once(
+        self,
+        model_id: str,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        json_mode: bool,
+        timeout_s: float,
+    ) -> tuple[str, int]:
+        body: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        with self._lock:
+            meta = self._catalog_meta.get(model_id)
+            key_verified = self._key_verified
+        if meta is not None and meta.supports_low_effort:
+            body["reasoning_effort"] = "low"
+        started = self._clock()
+        try:
+            r = self._client.post("chat/completions", json=body, timeout=httpx.Timeout(timeout_s))
+        except httpx.TimeoutException:
+            raise narrator.StepTimeout from None
+        except httpx.HTTPError as exc:
+            raise GatewayError(f"ModelGateway request failed ({type(exc).__name__})") from None
+        ms = round((self._clock() - started) * 1000)
+        if r.status_code in (401, 402, 403):
+            if key_verified:
+                raise narrator.StepFailed(f"http_{r.status_code}")
+            raise GatewayError(f"ModelGateway rejected the API key (HTTP {r.status_code})")
+        if r.status_code != 200:
+            raise narrator.StepFailed(f"http_{r.status_code}")
+        try:
+            doc = r.json()
+            choices = doc["choices"]
+            content = choices[0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise narrator.StepFailed("bad_response") from None
+        if not isinstance(content, str) or not content.strip():
+            raise narrator.StepFailed("empty")
+        return content, ms
+
+    def _run_with_failover(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        step: str,
+        max_tokens: int,
+        json_mode: bool,
+        stop: threading.Event | None,
+        timeout_s: float | None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not self._api_key:
+            raise GatewayError("MODELGATEWAY_API_KEY is not set")
+        if stop is not None and stop.is_set():
+            log.info("%s stopped ms=0", step)
+            raise narrator.Stopped
+
+        limit = timeout_s if timeout_s is not None else self._timeout_s
+        deadline = self._clock() + limit
+        candidates = self._runnable_candidates(fresh=False)
+        if not candidates:
+            candidates = self._runnable_candidates(fresh=True)
+        if not candidates:
+            candidates = self._cooldown_fallback_candidates()
+        if not candidates:
+            raise GatewayError("No healthy recent ModelGateway models are available")
+
+        attempt_limit = 1 if not self._allow_fallback else min(self._max_attempts, len(candidates))
+        tried = 0
+        all_timeouts = True
+        all_auth_errors = True
+        last_code = "failed"
+        last_gateway_err: GatewayError | None = None
+
+        for cand in candidates[:attempt_limit]:
+            if stop is not None and stop.is_set():
+                log.info("%s stopped", step)
+                raise narrator.Stopped
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise narrator.StepTimeout
+            with self._lock:
+                self._last_attempted = cand
+            if tried > 0:
+                with self._lock:
+                    self._failovers += 1
+            tried += 1
+            # Reserve time for backup candidates when multiple candidates are available.
+            attempt_timeout = (
+                min(remaining, max(8.0, limit * 0.6))
+                if (attempt_limit > 1 and tried < attempt_limit)
+                else remaining
+            )
+            started = self._clock()
+            try:
+                content, ms = self._complete_once(
+                    cand,
+                    messages,
+                    max_tokens=max_tokens,
+                    json_mode=json_mode,
+                    timeout_s=attempt_timeout,
+                )
+                if step == "caption" and len(content) > narrator.CAPTION_CHARS:
+                    raise narrator.StepFailed("too_long")
+                parsed: dict[str, Any] | None = None
+                if json_mode:
+                    try:
+                        parsed = _extract_json_object(content)
+                    except ValueError:
+                        raise narrator.StepFailed("bad_json") from None
+            except narrator.StepTimeout:
+                ms = round((self._clock() - started) * 1000)
+                all_auth_errors = False
+                self._record_fail(cand, "timeout", cooldown=True, cooldown_s=min(self._cooldown_s, 15.0))
+                log.info("%s model=%s code=timeout ms=%d", step, cand, ms)
+                last_code = "timeout"
+                continue
+            except GatewayError as exc:
+                ms = round((self._clock() - started) * 1000)
+                if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                    self._record_fail(cand, "auth", cooldown=False)
+                    log.info("%s model=%s code=auth ms=%d", step, cand, ms)
+                    raise
+                all_timeouts = False
+                all_auth_errors = False
+                self._record_fail(cand, "unreachable", cooldown=True)
+                log.info("%s model=%s code=unreachable ms=%d", step, cand, ms)
+                last_code = "unreachable"
+                last_gateway_err = exc
+                continue
+            except narrator.StepFailed as exc:
+                ms = round((self._clock() - started) * 1000)
+                all_timeouts = False
+                if exc.code not in ("http_401", "http_403"):
+                    all_auth_errors = False
+                self._record_fail(cand, exc.code, cooldown=True)
+                log.info("%s model=%s code=%s ms=%d", step, cand, exc.code, ms)
+                last_code = exc.code
+                continue
+
+            self._record_ok(cand, ms)
+            log.info("%s model=%s code=ok ms=%d", step, cand, ms)
+            return content, parsed
+
+        if tried > 0 and all_timeouts:
+            raise narrator.StepTimeout
+        if tried > 0 and all_auth_errors:
+            raise GatewayError(f"ModelGateway rejected all attempted models ({last_code})")
+        if last_code == "bad_json":
+            raise narrator.StepFailed("bad_json")
+        if last_gateway_err is not None and last_code == "unreachable":
+            raise last_gateway_err
+        raise narrator.StepFailed(last_code)
+
+    def interpret(
+        self,
+        question: str,
+        *,
+        schema: dict[str, Any],
+        previous: dict[str, Any] | None,
+        previous_rows: list[str],
+        scheme: Any = None,
+        stop: threading.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Step 1: turn one question into BrainChat's query object (unchecked: run ``query.check``)."""
+        messages = [
+            {"role": "system", "content": narrator.read_system(schema, scheme) + _GATEWAY_READ_ADDENDUM},
+            {"role": "user", "content": narrator.read_user(question, previous, previous_rows)},
+        ]
+        _, parsed = self._run_with_failover(
+            messages,
+            step="read",
+            max_tokens=narrator.READ_PREDICT,
+            json_mode=True,
+            stop=stop,
+            timeout_s=timeout_s,
+        )
+        assert parsed is not None
+        return parsed
+
+    def summarize(
+        self,
+        *,
+        chips_in_words: str,
+        facts: Mapping[str, str],
+        not_sure: Mapping[str, list[str]],
+        cause_note: str | None,
+        evidence: list[str],
+        asks_cause: bool = False,
+        cites: int = 0,
+        stop: threading.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> str | None:
+        """Step 2: write a checked caption, or None (keep template line)."""
+        messages = [
+            {"role": "system", "content": narrator.CAPTION_SYSTEM},
+            {"role": "user", "content": narrator.caption_user(chips_in_words, facts, not_sure, cause_note, evidence)},
+        ]
+        try:
+            text, _ = self._run_with_failover(
+                messages,
+                step="caption",
+                max_tokens=narrator.CAPTION_PREDICT,
+                json_mode=False,
+                stop=stop,
+                timeout_s=timeout_s,
+            )
+        except narrator.StepFailed:
+            return None
+        problem = narrator.check_caption(text, facts=facts, cause_note=cause_note, cites=cites)
+        if problem is not None:
+            log.info("caption refused code=%s", problem)
+            return None
+        return narrator.finish(text, facts=facts, not_sure=not_sure, cause_note=cause_note, asks_cause=asks_cause)
+
+    def suggest_window(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Teacher step: classify one 2-minute chat window into strict JSON and return ``(doc, model_id)``."""
+        out_messages: list[dict[str, str]] = []
+        appended = False
+        for m in messages:
+            if not appended and m.get("role") == "system":
+                out_messages.append({"role": "system", "content": m["content"] + _GATEWAY_SUGGEST_ADDENDUM})
+                appended = True
+            else:
+                out_messages.append(dict(m))
+        _, parsed = self._run_with_failover(
+            out_messages,
+            step="suggest",
+            max_tokens=512,
+            json_mode=True,
+            stop=None,
+            timeout_s=timeout_s,
+        )
+        assert parsed is not None
+        return parsed, self.model
+
+
+# --- Live made-up 1-question probe -------------------------------------------------------------
+
+
+def probe_recent_models(
+    *,
+    api_key: str | None,
+    scheme: Scheme,
+    questions_path: Path,
+    now: datetime | None = None,
+    limit: int = 3,
+    timeout_s: float = PROBE_CALL_TIMEOUT_S,
+    base_url: str = BASE_URL,
+    status_url: str = STATUS_URL,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ProbeResult]:
+    """Run a 1-question made-up BrainChat JSON-schema check against the top ``limit`` recent models."""
+    from .ask import evaluate as eval_mod
+    from .ask import query as q_mod
+
+    if not api_key:
+        raise GatewayError("MODELGATEWAY_API_KEY is not set")
+    entries = json.loads(Path(questions_path).read_text(encoding="utf-8"))
+    sample = entries[14] if len(entries) > 14 else entries[0]
+    question = sample["q"]
+    expect = sample["expect"]
+    ts = now if now is not None else datetime.now(timezone.utc)
+
+    ranked, _, _ = inspect_gateway_models(
+        api_key=api_key,
+        base_url=base_url,
+        status_url=status_url,
+        transport=transport,
+    )
+    targets = [r for r in ranked if r.runnable][: max(1, limit)]
+    results: list[ProbeResult] = []
+    if not targets:
+        return results
+
+    with tempfile.TemporaryDirectory(prefix="chatbrain-gw-probe-") as tmp:
+        folder = Path(tmp)
+        export_file = folder / "probe.json"
+        export_file.write_bytes(fake.make_export(3, 12, 16, ts, channels=3))
+        with Store(folder / "cb.db") as store:
+            ingest.import_export(store, export_file, folder / "imported", ts)
+            held = q_mod.held(store)
+            schema = q_mod.schema(store, scheme, held)
+
+    for item in targets:
+        health_status = item.health.status if item.health is not None else "unknown"
+        nr = GatewayNarrator(
+            api_key,
+            model=item.model_id,
+            allow_fallback=False,
+            base_url=base_url,
+            status_url=status_url,
+            transport=transport,
+            timeout_s=timeout_s,
+            max_attempts=1,
+        )
+        started = time.monotonic()
+        try:
+            raw = nr.interpret(question, schema=schema, previous=None, previous_rows=[], scheme=scheme)
+        except narrator.StepTimeout:
+            ms = round((time.monotonic() - started) * 1000)
+            results.append(ProbeResult(item.model_id, "timeout", False, False, False, ms, health_status))
+            continue
+        except narrator.StepFailed as exc:
+            ms = round((time.monotonic() - started) * 1000)
+            results.append(ProbeResult(item.model_id, exc.code, False, False, False, ms, health_status))
+            continue
+        except GatewayError as exc:
+            ms = round((time.monotonic() - started) * 1000)
+            results.append(ProbeResult(item.model_id, "error", False, False, False, ms, health_status, str(exc)))
+            continue
+        finally:
+            nr.close()
+
+        ms = round((time.monotonic() - started) * 1000)
+        checked = q_mod.check(raw, scheme, held, question=question)
+        if "unusable" in checked.codes:
+            results.append(ProbeResult(item.model_id, "unusable", False, False, False, ms, health_status))
+            continue
+        q = checked.query
+        exact_intent = q["intent"] == expect["intent"]
+        exact_filters = exact_intent and eval_mod.same(q, expect) == []
+        if exact_filters:
+            status = "ok"
+        elif exact_intent:
+            status = "wrong_filters"
+        else:
+            status = "wrong_intent"
+        results.append(ProbeResult(item.model_id, status, exact_intent, exact_intent, exact_filters, ms, health_status))
+    return results

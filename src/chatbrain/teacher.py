@@ -54,15 +54,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 
-from . import ollama, spread
-from .export_format import Window, iso
+from . import gateway, narrator, ollama, spread
+from .export_format import Message, Window, iso
 from .ingest import require_fresh_deletion_check
 from .lstudio.tasks import counts_text
 from .scheme import Question, Scheme, validate_answers
@@ -73,6 +73,7 @@ PROMPT_VERSION = "cb_teacher_2026_11_06_v1"
 DEFAULT_MODEL = "qwen3:8b"
 NUM_CTX = 8192
 TIMEOUT_S = 120.0
+MAX_PROMPT_LINES = 200
 
 # A window the teacher may see: assigned suggested, text alive, never suggested, no
 # repeat, no owner label. Used with the windows (w) and assignments (a) tables joined.
@@ -81,6 +82,15 @@ _ELIGIBLE = (
     "a.exposure = 'suggested' AND w.text_state = 'present' AND w.text_expires_at > :now"
     " AND NOT EXISTS (SELECT 1 FROM suggestions s WHERE s.window_id = w.window_id)"
     " AND NOT EXISTS (SELECT 1 FROM repeats r WHERE r.window_id = w.window_id)"
+    " AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.window_id = w.window_id AND l.origin = 'aron'"
+    " AND (l.answers_json <> '{}' OR l.not_sure_json <> '{}'))"
+)
+
+# Opt-in all-moments mode for ModelGateway: every Moment window with live text and no
+# error-free suggestion or owner label yet (no ``assign`` step required).
+_ELIGIBLE_ALL_MOMENTS = (
+    "w.anchor_kind = 'moment' AND w.text_state = 'present' AND w.text_expires_at > :now"
+    " AND NOT EXISTS (SELECT 1 FROM suggestions s WHERE s.window_id = w.window_id AND s.error IS NULL)"
     " AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.window_id = w.window_id AND l.origin = 'aron'"
     " AND (l.answers_json <> '{}' OR l.not_sure_json <> '{}'))"
 )
@@ -137,14 +147,38 @@ def response_schema(scheme: Scheme) -> dict:
     }
 
 
-def build_messages(w: Window, c: Counts, scheme: Scheme) -> list[dict]:
+def _sample_messages(messages: Sequence[Message], max_lines: int = MAX_PROMPT_LINES) -> tuple[list[Message], int]:
+    """Deterministically cap a busy window's chat lines while preserving chronological order and endpoints."""
+    total = len(messages)
+    if total <= max_lines or max_lines <= 0:
+        return list(messages), total
+    if max_lines == 1:
+        return [messages[0]], total
+    seen: set[int] = set()
+    kept: list[Message] = []
+    for i in range(max_lines):
+        idx = round(i * (total - 1) / (max_lines - 1))
+        if idx not in seen:
+            seen.add(idx)
+            kept.append(messages[idx])
+    return kept, total
+
+
+def build_messages(w: Window, c: Counts, scheme: Scheme, *, max_lines: int = MAX_PROMPT_LINES) -> list[dict]:
     """The system prompt (rules and definitions) and the user prompt (counts and ``s3: text`` lines)."""
-    lines = [f"{m.speaker}: {' '.join(m.text.split())}" for m in w.messages]
+    kept, total = _sample_messages(w.messages, max_lines=max_lines)
+    lines = [f"{m.speaker}: {' '.join(m.text.split())}" for m in kept]
+    if not lines:
+        header = "Chat lines: none (no chat in this window)."
+    elif len(kept) < total:
+        header = f"Chat lines, in time order (sampled {len(kept)} of {total} messages):"
+    else:
+        header = "Chat lines, in time order:"
     user = "\n".join(
         [
             f"Counts (counted from the window, never words): {counts_text(c)}",
             "",
-            "Chat lines, in time order:" if lines else "Chat lines: none (no chat in this window).",
+            header,
             *lines,
         ]
     )
@@ -236,6 +270,28 @@ def suggest(
     except ValueError:
         return Suggestion(None, "schema", model)
     return Suggestion(answers, None, model, not_sure=not_sure)
+
+
+def suggest_gateway(
+    w: Window,
+    c: Counts,
+    scheme: Scheme,
+    *,
+    gw: gateway.GatewayNarrator,
+    timeout_s: float = TIMEOUT_S,
+) -> Suggestion:
+    """Ask ModelGateway (with Pareto selection & failover) to suggest labels for one window."""
+    try:
+        doc, used_model = gw.suggest_window(build_messages(w, c, scheme), timeout_s=timeout_s)
+    except narrator.StepTimeout:
+        return Suggestion(None, "timeout", gw.model)
+    except narrator.StepFailed as exc:
+        return Suggestion(None, exc.code, gw.model)
+    try:
+        answers, not_sure = parse_reply(scheme, doc)
+    except ValueError:
+        return Suggestion(None, "schema", used_model)
+    return Suggestion(answers, None, used_model, not_sure=not_sure)
 
 
 def _reply_json(r: httpx.Response) -> Any:
@@ -363,33 +419,89 @@ def run(
     return recorded
 
 
-def _candidates(store: Store, now_s: str, limit: int) -> list[str]:
+def run_gateway(
+    store: Store,
+    scheme: Scheme,
+    now: datetime,
+    limit: int,
+    gw: gateway.GatewayNarrator,
+    *,
+    timeout_s: float = TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+    all_moments: bool = False,
+) -> int:
+    """Suggest for up to ``limit`` eligible windows using ModelGateway; returns recorded row count."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise ValueError("limit must be a whole number >= 0")
+    now_s = iso(now)
+    require_fresh_deletion_check(store, now)
+    gw.check()
+
+    started = clock()
+
+    def moment() -> str:
+        return iso(now + timedelta(seconds=clock() - started))
+
+    recorded = 0
+    for window_id in _candidates(store, now_s, limit, all_moments=all_moments):
+        with store.lock:
+            if not _qualifies(store.conn, window_id, moment(), all_moments=all_moments):
+                continue
+            w = store.as_window(window_id)
+        try:
+            s = suggest_gateway(w, spread.compute(w), scheme, gw=gw, timeout_s=timeout_s)
+        except gateway.GatewayError as exc:
+            raise gateway.GatewayError(f"{exc}; stopped after recording {recorded} suggestion(s)") from None
+        if _record(store, scheme, window_id, s, check_s=moment(), created_s=now_s, all_moments=all_moments):
+            recorded += 1
+    return recorded
+
+
+def _candidates(store: Store, now_s: str, limit: int, *, all_moments: bool = False) -> list[str]:
     with store.lock:
-        rows = store.conn.execute(
-            "SELECT w.window_id FROM windows w JOIN assignments a ON a.window_id = w.window_id"
-            f" WHERE {_ELIGIBLE} ORDER BY w.text_expires_at, w.window_id LIMIT :limit",
-            {"now": now_s, "limit": limit},
-        ).fetchall()
+        if all_moments:
+            sql = (
+                f"SELECT w.window_id FROM windows w WHERE {_ELIGIBLE_ALL_MOMENTS}"
+                " ORDER BY w.anchor_at, w.window_id LIMIT :limit"
+            )
+        else:
+            sql = (
+                "SELECT w.window_id FROM windows w JOIN assignments a ON a.window_id = w.window_id"
+                f" WHERE {_ELIGIBLE} ORDER BY w.text_expires_at, w.window_id LIMIT :limit"
+            )
+        rows = store.conn.execute(sql, {"now": now_s, "limit": limit}).fetchall()
     return [r[0] for r in rows]
 
 
-def _qualifies(conn: sqlite3.Connection, window_id: str, at_s: str) -> bool:
+def _qualifies(conn: sqlite3.Connection, window_id: str, at_s: str, *, all_moments: bool = False) -> bool:
     """Whether the window is still eligible (text alive, never suggested, ...) at the moment ``at_s``."""
-    return conn.execute(
-        "SELECT 1 FROM windows w JOIN assignments a ON a.window_id = w.window_id"
-        f" WHERE w.window_id = :id AND {_ELIGIBLE}",
-        {"id": window_id, "now": at_s},
-    ).fetchone() is not None
+    if all_moments:
+        sql = f"SELECT 1 FROM windows w WHERE w.window_id = :id AND {_ELIGIBLE_ALL_MOMENTS}"
+    else:
+        sql = (
+            "SELECT 1 FROM windows w JOIN assignments a ON a.window_id = w.window_id"
+            f" WHERE w.window_id = :id AND {_ELIGIBLE}"
+        )
+    return conn.execute(sql, {"id": window_id, "now": at_s}).fetchone() is not None
 
 
-def _record(store: Store, scheme: Scheme, window_id: str, s: Suggestion, *, check_s: str, created_s: str) -> bool:
+def _record(
+    store: Store,
+    scheme: Scheme,
+    window_id: str,
+    s: Suggestion,
+    *,
+    check_s: str,
+    created_s: str,
+    all_moments: bool = False,
+) -> bool:
     """Write the suggestion row if the window still qualifies at ``check_s`` (it may have changed during the call).
 
     ``created_s`` is the batch's start time, shared by every row of the batch.
     """
     body = s.body()
     with store.transaction() as conn:
-        if not _qualifies(conn, window_id, check_s):
+        if not _qualifies(conn, window_id, check_s, all_moments=all_moments):
             return False
         conn.execute(
             "INSERT INTO suggestions (window_id, teacher_model, prompt_version, labels_version, answers_json, error,"

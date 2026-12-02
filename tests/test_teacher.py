@@ -696,3 +696,39 @@ def test_suggest_command_needs_a_limit_and_a_plain_model_name(tmp_path):
                  ["suggest", "--limit", "1", "--model", "qwen3 8b"], ["suggest", "--limit", "1", "--model", "-x"]):
         with pytest.raises(SystemExit):
             cli.main(["--data-dir", str(tmp_path / "data"), *args])
+
+
+def test_build_messages_samples_huge_burst_windows_deterministically():
+    # Small window (<= 200 messages) is untouched
+    small = _win("fake1-w0900")
+    c_small = spread.compute(small)
+    msgs_small = teacher.build_messages(small, c_small, SCHEME)
+    assert "sampled" not in msgs_small[1]["content"]
+
+    # 600-message burst window is deterministically sampled to 200 lines in chronological order
+    big_lines = tuple(
+        Message(f"m-{i:04d}", i * 200, f"s{(i % 40) + 1}", f"KEKW line {i}", ())
+        for i in range(600)
+    )
+    big = Window(
+        window_id="fake1-w0901",
+        channel="fakechan01",
+        stream_id="fake1-s1",
+        anchor_kind="moment",
+        anchor_at=NOW - timedelta(hours=2),
+        start_at=NOW - timedelta(hours=2, seconds=30),
+        end_at=NOW - timedelta(hours=2) + timedelta(seconds=90),
+        language="en",
+        text_expires_at=NOW + timedelta(days=10),
+        messages=big_lines,
+    )
+    c_big = spread.compute(big)
+    prompt1 = teacher.build_messages(big, c_big, SCHEME)[1]["content"]
+    prompt2 = teacher.build_messages(big, c_big, SCHEME)[1]["content"]
+    assert prompt1 == prompt2
+    assert "sampled 200 of 600 messages" in prompt1
+    assert "KEKW line 0" in prompt1 and "KEKW line 599" in prompt1
+    chat_lines = [ln for ln in prompt1.splitlines() if ln.startswith("s") and ": KEKW line " in ln]
+    assert len(chat_lines) == 200
+    nums = [int(ln.rsplit(" ", 1)[-1]) for ln in chat_lines]
+    assert nums == sorted(nums)

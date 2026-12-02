@@ -14,6 +14,7 @@ it as needed, with keep_alive 30 minutes).
 from __future__ import annotations
 
 import json
+import statistics
 import tempfile
 from collections import Counter
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import fake, ingest, narrator, ollama
+from .. import fake, gateway, ingest, narrator, ollama
 from ..scheme import Scheme
 from ..store import Store
 from . import keywords
@@ -37,6 +38,7 @@ PROBLEM = {
     "old": "Ollama 0.31.2 or newer is needed",
     "missing": "the model is missing; get it with ollama pull",
     "not_loopback": "BrainChat uses Ollama only on this PC (127.0.0.1)",
+    "no_key": "MODELGATEWAY_API_KEY is not set",
 }
 
 
@@ -52,16 +54,42 @@ def _rate(k: int, n: int) -> str:
     return f"{k}/{n} = {k / n:.0%}" if n else "0/0"
 
 
-def run(nr: narrator.Narrator, scheme: Scheme, questions: Path, now: datetime, out: Callable[[str], None]) -> int:
+def _format_gateway_models(summary: dict[str, Any]) -> str:
+    models = summary.get("models") or {}
+    parts = []
+    for model_id, info in models.items():
+        ok = info["ok"]
+        fail_total = sum(info["failed"].values())
+        total = ok + fail_total
+        lats = info["latencies_ms"]
+        med = round(statistics.median(lats)) if lats else None
+        ms_part = f" {med}ms" if med is not None else ""
+        parts.append(f"{model_id} {ok}/{total} ok{ms_part}")
+    return ", ".join(parts)
+
+
+def run(
+    nr: Any,
+    scheme: Scheme,
+    questions: Path,
+    now: datetime,
+    out: Callable[[str], None],
+    *,
+    limit: int | None = None,
+) -> int:
     entries = json.loads(Path(questions).read_text(encoding="utf-8"))
+    if limit is not None:
+        entries = entries[:limit]
+    is_gateway = isinstance(nr, gateway.GatewayNarrator)
+    provider = "ModelGateway" if is_gateway else "Ollama"
     try:
         nr.check()
-    except ollama.OllamaError as exc:
-        out(f"Ollama: {exc}")
+    except (ollama.OllamaError, gateway.GatewayError) as exc:
+        out(f"{provider}: {exc}")
         return 1
     st = nr.state(fresh=True)
     if not st.ok:
-        out(f"Ollama: {PROBLEM.get(st.problem or '', st.problem)}")
+        out(f"{provider}: {PROBLEM.get(st.problem or '', st.problem)}")
         return 1
     n = len(entries)
     m_intent = m_filters = k_intent = k_filters = 0
@@ -87,8 +115,8 @@ def run(nr: narrator.Narrator, scheme: Scheme, questions: Path, now: datetime, o
                 except narrator.StepFailed as exc:
                     failed[exc.code] += 1
                     continue
-                except ollama.OllamaError:
-                    failed["ollama"] += 1
+                except (ollama.OllamaError, gateway.GatewayError):
+                    failed["gateway" if is_gateway else "ollama"] += 1
                     continue
                 checked = q_mod.check(raw, scheme, held, question=e["q"])
                 if "unusable" in checked.codes:
@@ -99,8 +127,20 @@ def run(nr: narrator.Narrator, scheme: Scheme, questions: Path, now: datetime, o
                     m_intent += 1
                     m_filters += same(q, expect) == []
     met = n and m_intent / n >= BAR_INTENT and m_filters / n >= BAR_FILTERS
-    out(f"local model {nr.model}: exact intent {_rate(m_intent, n)}, exact filters {_rate(m_filters, n)}"
-        f" (prompt {narrator.PROMPT_VERSION})")  # fmt: skip
+    if is_gateway:
+        out(
+            f"gateway model ({nr.spec}): exact intent {_rate(m_intent, n)}, exact filters {_rate(m_filters, n)}"
+            f" (prompt {narrator.PROMPT_VERSION})"
+        )
+        summary = nr.stats_summary()
+        formatted = _format_gateway_models(summary)
+        if formatted:
+            failovers = summary.get("failovers", 0)
+            failover_note = f"; failovers {failovers}" if failovers else ""
+            out(f"models: {formatted}{failover_note}")
+    else:
+        out(f"local model {nr.model}: exact intent {_rate(m_intent, n)}, exact filters {_rate(m_filters, n)}"
+            f" (prompt {narrator.PROMPT_VERSION})")  # fmt: skip
     out(f"keyword path: exact intent {_rate(k_intent, n)}, exact filters {_rate(k_filters, n)}")
     out(f"bar: {BAR_INTENT:.0%} intent, {BAR_FILTERS:.0%} filters: {'met' if met else 'not met'}")
     out("failed: " + (", ".join(f"{code} {k}" for code, k in sorted(failed.items())) or "none"))

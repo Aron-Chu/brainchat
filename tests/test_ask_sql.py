@@ -287,3 +287,17 @@ def test_no_match_offers_to_drop_the_narrowest_filter(world):
     label, toks = a.follow_ups[0]
     assert label == "without aimed at: tech problem"
     assert "aimed:tech_problem" not in toks and "doing:laughing" in toks
+
+
+def test_all_unsure_count_reads_naturally_and_end_of_stream_picks_last_moment(world):
+    # No labels written -> every Moment is not sure
+    page = page_of(world)
+    a = ask.run(page, q(intent="count", about="doing", by="value"))
+    assert "nothing sure" not in a.line_text
+    assert a.line_text == f"BrainChat isn't sure what chat was doing in any of the {len(world.new_moments)} Moments."
+
+    end_ans = ask.run(page, q(intent="moment_detail", sort="newest", time="last_stream"))
+    assert end_ans.ids == [world.new_moments[-1]]
+
+    start_ans = ask.run(page, q(intent="moment_detail", sort="oldest", time="last_stream"))
+    assert start_ans.ids == [world.new_moments[0]]

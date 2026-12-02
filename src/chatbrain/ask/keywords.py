@@ -151,6 +151,8 @@ def refusal(question: str) -> str | None:
 
 # --- times and numbers ---------------------------------------------------------------------------
 
+_HMS = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)\s*(am|pm)?\b")
+_OFFSET_MS = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?(2[4-9]|[3-5]\d):([0-5]\d)\b")
 _CLOCK = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?([01]?\d|2[0-3]):([0-5]\d)\s*(am|pm)?\b")
 _HOUR = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?(1[0-2]|0?[1-9])\s*(am|pm)\b")
 _MORE = re.compile(r"\b(?:more than|over|above)\s+(\d{1,6})\b")
@@ -168,18 +170,43 @@ def _clock(h: int, m: int, ampm: str | None) -> str | None:
     return f"{h:02d}:{m:02d}" if h < 24 and m < 60 else None
 
 
-def _times(t: str) -> tuple[str | None, str]:
+def _hms(h: int, m: int, s: int, ampm: str | None) -> str | None:
+    if ampm is not None:
+        if ampm == "pm" and h < 12:
+            h += 12
+        elif ampm == "am" and h == 12:
+            h = 0
+        return f"{h:02d}:{m:02d}:{s:02d}" if h < 24 and m < 60 and s < 60 else None
+    return f"{h}:{m:02d}:{s:02d}" if h < 24 and m < 60 and s < 60 else None
+
+
+def _times(t: str, *, stream_time: bool = False) -> tuple[str | None, str, bool]:
     at = None
-    m = _CLOCK.search(t)
+    bare_two_part = False
+    m = _HMS.search(t)
     if m:
-        at = _clock(int(m.group(1)), int(m.group(2)), m.group(3))
+        at = _hms(int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
         t = t[: m.start()] + " " + t[m.end() :]
     else:
-        m = _HOUR.search(t)
+        m = _OFFSET_MS.search(t)
         if m:
-            at = _clock(int(m.group(1)), 0, m.group(2))
+            at = f"0:{int(m.group(1)):02d}:{int(m.group(2)):02d}"
             t = t[: m.start()] + " " + t[m.end() :]
-    return at, t
+        else:
+            m = _CLOCK.search(t)
+            if m:
+                if stream_time and m.group(3) is None:
+                    at = f"0:{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+                    bare_two_part = True
+                else:
+                    at = _clock(int(m.group(1)), int(m.group(2)), m.group(3))
+                t = t[: m.start()] + " " + t[m.end() :]
+            else:
+                m = _HOUR.search(t)
+                if m:
+                    at = _clock(int(m.group(1)), 0, m.group(2))
+                    t = t[: m.start()] + " " + t[m.end() :]
+    return at, t, bare_two_part
 
 
 def _numbers(t: str) -> tuple[dict[str, int], str]:
@@ -283,6 +310,7 @@ class Parsed:
     default: bool = False  # the plainest reading, for a vague question
     kept: list[str] = field(default_factory=list)  # tokens carried over from ``previous``
     viewers: bool = False  # asks about viewers: the answer says BrainChat counts posters, not viewers
+    at_bare_two_part: bool = False  # Studio bare H:MM (e.g. "1:42") that may mean 1:42:00 if 0:01:42 has no match
 
 
 _MEAN_QUESTION = re.compile(r"\b(?:what|whats)\b.*\bmean|\bmeaning of\b|\bstands? for\b")
@@ -294,6 +322,8 @@ def parse(
     held: Held,
     previous: dict[str, Any] | None = None,
     window_id: str | None = None,
+    *,
+    stream_time: bool = False,
 ) -> Parsed:
     """The query object for ``question`` with no model (see the module docstring)."""
     words = load()
@@ -301,14 +331,14 @@ def parse(
         previous = None  # a refusal or a can't-answer has no scope to narrow
     reason = refusal(question)
     if reason is not None:
-        at, _ = _times(_norm(question))
+        at, _, _ = _times(_norm(question), stream_time=stream_time)
         return Parsed(blank() | {"intent": "cant_answer", "reason": reason, "at": at}, refused=reason)
 
     qm = _QUOTED.search(question)
     phrase = qm.group(1).strip() if qm else None
     rest = question[: qm.start()] + " " + question[qm.end() :] if qm else question
     t = _norm(rest)
-    at, t = _times(t)
+    at, t, bare_two_part = _times(t, stream_time=stream_time)
     nums, t = _numbers(t)
     toks = _WORD.findall(t)
 
@@ -440,6 +470,7 @@ def parse(
         q["time"] = "all"
         return Parsed(_tidy(q), leftover=leftover, viewers=viewers)
 
+    end_point = "moment_detail" in intents and sort in ("newest", "oldest")
     if "on_stream" in flags or ("why" in flags and "explain_answer" not in intents and not names_result):
         q.update(intent="cant_answer", reason="on_stream")  # the labels stay: the closest Moments match them
     elif "emote_meaning" in intents:
@@ -448,7 +479,7 @@ def parse(
             q["time"] = "all"
     elif "explain_answer" in intents or ("why" in flags and names_result):
         q["intent"] = "explain_answer"
-    elif pointing and not ({"top_moments", "find_moments", "trend"} & set(intents)):
+    elif (pointing or end_point) and not ({"top_moments", "find_moments", "trend"} & set(intents)):
         q["about"] = about or first_about()
         keep_scope()
         q["intent"] = "moment_detail"
@@ -478,8 +509,8 @@ def parse(
     if previous is not None and refine:
         merged = _merge(previous, q, time_given=bool(time), strong=set(intents) & set(STRONG))
         kept = [t for t in tokens(previous) if t in tokens(merged) and not t.startswith("intent:")]
-        return Parsed(_tidy(merged), leftover=leftover, kept=kept, viewers=viewers)
-    return Parsed(_tidy(q), leftover=leftover, default=default, viewers=viewers)
+        return Parsed(_tidy(merged), leftover=leftover, kept=kept, viewers=viewers, at_bare_two_part=bare_two_part)
+    return Parsed(_tidy(q), leftover=leftover, default=default, viewers=viewers, at_bare_two_part=bare_two_part)
 
 
 def _merge(prev: dict[str, Any], new: dict[str, Any], *, time_given: bool, strong: set[str]) -> dict[str, Any]:

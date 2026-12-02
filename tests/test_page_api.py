@@ -1,0 +1,451 @@
+"""The JSON routes Studio reads: /api/v1/world and /api/v1/ask, on made-up chat in tmp_path."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import pagekit
+from chatbrain import fake
+
+ORIGIN = {"origin": f"http://{pagekit.app_mod.HOST}:{pagekit.app_mod.PORT}"}
+JSON = {**ORIGIN, "content-type": "application/json"}
+# Keys that would carry chat text or a person: none may appear anywhere in a reply.
+NEVER = ("text", "lines", "speaker", "login", "display_name", "commenter_login", "sender_hash", "message_id")
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = pagekit.build_world(tmp_path)
+    pagekit.truth_labels(w, skip={"fake3-w0021"})
+    yield w
+    w.store.close()
+
+
+def keys(obj) -> set[str]:
+    if isinstance(obj, dict):
+        return set(obj) | {k for v in obj.values() for k in keys(v)}
+    if isinstance(obj, list):
+        return {k for v in obj for k in keys(v)}
+    return set()
+
+
+def ask(c, body: dict, headers=JSON):
+    return c.post("/api/v1/ask", content=json.dumps(body), headers=headers)
+
+
+def test_world_lists_streams_counts_and_moments(world):
+    r = pagekit.client(world).get("/api/v1/world")
+    assert r.status_code == 200
+    w = r.json()
+    assert w["version"] == 1 and len(w["rev"]) == 12
+    ids = [s["stream_id"] for s in w["streams"]]
+    assert ids[0] == world.new and world.old in ids  # newest first
+    s = w["streams"][0]
+    assert s["channel"] and s["bin_s"] == 10 and s["counts"] == "active"
+    assert s["people"]["first_s"] == 0 and len(s["people"]["bins"]) > 0
+    assert [m["window_id"] for m in s["moments"]] == world.new_moments
+    assert [m["n"] for m in s["moments"]] == list(range(1, len(world.new_moments) + 1))
+    m = s["moments"][0]
+    win = world.windows[m["window_id"]]
+    assert m["to_s"] - m["from_s"] == pytest.approx((win.end_at - win.start_at).total_seconds())
+    assert m["from_s"] <= m["anchor_s"] < m["to_s"]
+    assert m["source"] == "owner_label" and m["doing"] and m["messages"] is not None
+
+
+def test_world_and_ask_carry_no_chat_text_or_people(world):
+    c = pagekit.client(world)
+    w = c.get("/api/v1/world").json()
+    a = ask(c, {"q": "What were the biggest moments last stream?"}).json()
+    assert not (keys(w) | keys(a)) & set(NEVER)
+    said = {m.text for win in world.export.windows for m in win.messages if len(m.text) > 12}
+    blob = json.dumps(w) + json.dumps(a)
+    assert not [t for t in said if t in blob]
+
+
+def test_world_without_counts_says_missing(world):
+    pagekit.clear_activity(world.store)
+    s = pagekit.client(world).get("/api/v1/world").json()["streams"][0]
+    assert s["counts"] == "missing" and s["people"] is None and s["usual"] is None
+    assert all(m["peak"] is None for m in s["moments"])
+
+
+def test_ask_runs_and_stores_like_the_page(world):
+    c = pagekit.client(world)
+    r = ask(c, {"q": "What were the biggest moments last stream?"})
+    assert r.status_code == 200, r.text
+    a = r.json()
+    assert len(a["thread_id"]) == 16 and a["ask_id"] >= 1
+    assert a["intent"] in ("find_moments", "top_moments") and a["refused"] is None
+    assert a["line"] and a["ids"] and a["streams"] == [world.new]
+    assert a["steps"] and all(s["state"] in ("done", "skipped", "failed") for s in a["steps"])
+    stored = world.store.conn.execute("SELECT thread_id, question FROM asks WHERE id = ?", (a["ask_id"],)).fetchone()
+    assert stored == (a["thread_id"], "What were the biggest moments last stream?")
+    # a follow-up in the same thread
+    b = ask(c, {"q": "only the laughing ones", "thread_id": a["thread_id"]}).json()
+    assert b["thread_id"] == a["thread_id"] and b["ask_id"] > a["ask_id"]
+
+
+def test_ask_about_one_moment(world):
+    wid = world.new_moments[0]
+    a = ask(pagekit.client(world), {"q": "What was chat doing here?", "window_id": wid}).json()
+    assert a["window_id"] == wid and a["ids"] == [wid]
+
+
+def test_ask_line_says_time_into_the_stream(world):
+    from chatbrain import ask as ask_mod
+    from chatbrain.page import api as api_mod
+
+    c = pagekit.client(world)
+    wid = world.new_moments[0]
+    s = c.get("/api/v1/world").json()["streams"][0]
+    anchor_s = next(m["anchor_s"] for m in s["moments"] if m["window_id"] == wid)
+    a = ask(c, {"q": "What was chat doing here?", "window_id": wid}).json()
+    clock = pagekit.app_mod.clock_text(world.windows[wid].anchor_at)
+    assert api_mod.offset_text(anchor_s) in a["line"] and clock not in a["line"]
+    # the page's own re-run of the same ask keeps its local clock time
+    assert clock in ask_mod.one(c.app.state.page, a["ask_id"]).answer.line_text
+
+
+@pytest.mark.parametrize("seconds, text", [(0, "0:00"), (2.5, "0:03"), (59.6, "1:00"), (2480, "41:20"), (3750, "1:02:30"), (-5, "0:00")])
+def test_offset_text_matches_studio(seconds, text):
+    from chatbrain.page import api as api_mod
+
+    assert api_mod.offset_text(seconds) == text
+
+
+def test_refusal_keeps_no_text(world):
+    a = ask(pagekit.client(world), {"q": "Who is s1 really?"}).json()
+    assert a["refused"] and a["ids"] == [] and a["steps"] == []
+    q = world.store.conn.execute("SELECT question FROM asks WHERE id = ?", (a["ask_id"],)).fetchone()[0]
+    assert q.startswith("[refused: ")
+
+
+def test_stream_id_keeps_the_ask_to_its_channel(tmp_path):
+    raw = fake.make_export(3, 12, 16, pagekit.NOW, channels=2)  # build_world keeps to one channel
+    (tmp_path / "e.json").write_bytes(raw)
+    store = pagekit.Store(tmp_path / "cb.db")
+    pagekit.ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", pagekit.NOW)
+    try:
+        world = pagekit.SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
+        c = pagekit.client(world)
+        streams = c.get("/api/v1/world").json()["streams"]
+        channels = sorted({s["channel"] for s in streams})
+        assert len(channels) == 2
+        older = next(s for s in streams if s["channel"] != streams[0]["channel"])
+        a = ask(c, {"q": "What were the biggest moments?", "stream_id": older["stream_id"]}).json()
+        assert a["channel"] == [older["channel"]]
+        assert set(a["streams"]) <= {s["stream_id"] for s in streams if s["channel"] == older["channel"]}
+        # a question that names its channel keeps it
+        named = ask(c, {"q": f"biggest moments in {streams[0]['channel']}", "stream_id": older["stream_id"]}).json()
+        assert named["channel"] == [streams[0]["channel"]]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "status"),
+    [
+        ({"q": "biggest moments"}, ORIGIN, 415),  # not JSON
+        ({"q": "biggest moments", "extra": "x"}, JSON, 400),
+        ({"q": 7}, JSON, 400),
+        ({"q": ""}, JSON, 400),
+        ({"q": "x" * 301}, JSON, 400),
+        ({"q": "biggest moments", "thread_id": "nope"}, JSON, 400),
+        ({"q": "biggest moments", "window_id": "fake9-w9999"}, JSON, 404),
+        ({"q": "biggest moments", "stream_id": "no-such-stream"}, JSON, 404),
+    ],
+)
+def test_ask_refuses_bad_input(world, body, headers, status):
+    r = ask(pagekit.client(world), body, headers)
+    assert r.status_code == status, r.text
+    assert "error" in r.json()
+
+
+def test_ask_from_another_site_is_refused(world):
+    c = pagekit.client(world)
+    r = ask(c, {"q": "biggest moments"}, {"origin": "http://evil.test", "content-type": "application/json"})
+    assert r.status_code == 403
+    r = ask(c, {"q": "biggest moments"}, {"sec-fetch-site": "cross-site", "content-type": "application/json"})
+    assert r.status_code == 403
+    assert world.store.conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0
+
+
+def test_api_ask_runs_gateway_step1_and_step2_caption_without_leaks(world):
+    import httpx
+    from chatbrain import gateway
+    from chatbrain.ask import query as q_mod
+
+    wid = world.new_moments[0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"data": {"windows": {"24h": {"models": [
+                    {"model_name": "gpt-6.1-terra", "request_count": 50, "success_rate": 99.0,
+                     "avg_latency_ms": 1500.0, "avg_tps": 20.0, "recent_error_rates": [0.0, 0.0, 0.0]}
+                ]}}}},
+            )
+        if req.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "chat"]}]},
+            )
+        body = json.loads(req.content.decode("utf-8"))
+        if body.get("response_format"):
+            q = q_mod.blank() | {"intent": "moment_detail", "time": "all"}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(q)}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Chat reacted at {F1} [1]."}}]})
+
+    nr = gateway.GatewayNarrator("sk-test-api-key", transport=httpx.MockTransport(handler))
+    try:
+        c = pagekit.client(world, narrator=nr)
+        w = c.get("/api/v1/world").json()
+        assert w["model"] is True
+        assert w["model_name"] is not None
+
+        r = ask(c, {"q": "tell me about this moment", "window_id": wid})
+        assert r.status_code == 200, r.text
+        a = r.json()
+        assert a["pending"] is None
+        assert a["window_id"] == wid
+        assert a["caption"] is not None and "[1]" in a["caption"]
+        assert any("caption" in s["label"].lower() for s in a["steps"])
+        assert not (keys(a) & set(NEVER))
+        said = {m.text for win in world.export.windows for m in win.messages if len(m.text) > 12}
+        blob = json.dumps(a)
+        assert not [t for t in said if t in blob]
+    finally:
+        nr.close()
+
+
+def test_api_ask_stream_id_preserved_across_model_refinement(tmp_path):
+    import httpx
+    from chatbrain import gateway
+    from chatbrain.ask import query as q_mod
+
+    raw = fake.make_export(3, 12, 16, pagekit.NOW, channels=2)
+    (tmp_path / "e.json").write_bytes(raw)
+    store = pagekit.Store(tmp_path / "cb.db")
+    pagekit.ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", pagekit.NOW)
+    try:
+        world = pagekit.SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if "perf-metrics" in str(req.url):
+                return httpx.Response(
+                    200,
+                    json={"data": {"windows": {"24h": {"models": [
+                        {"model_name": "gpt-6.1-terra", "request_count": 50, "success_rate": 99.0,
+                         "avg_latency_ms": 1500.0, "avg_tps": 20.0, "recent_error_rates": [0.0, 0.0, 0.0]}
+                    ]}}}},
+                )
+            if req.url.path.endswith("/models"):
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "chat"]}]},
+                )
+            # Model refines intent to top_moments with channel=[] -> must keep stream_id's channel!
+            q = q_mod.blank() | {"intent": "top_moments", "sort": "posters", "channel": []}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(q)}}]})
+
+        nr = gateway.GatewayNarrator("sk-test-api-key", transport=httpx.MockTransport(handler))
+        try:
+            c = pagekit.client(world, narrator=nr)
+            streams = c.get("/api/v1/world").json()["streams"]
+            older = next(s for s in streams if s["channel"] != streams[0]["channel"])
+            a = ask(c, {"q": "biggest moments", "stream_id": older["stream_id"]}).json()
+            assert a["pending"] is None
+            assert a["channel"] == [older["channel"]]
+            assert set(a["streams"]) <= {s["stream_id"] for s in streams if s["channel"] == older["channel"]}
+        finally:
+            nr.close()
+    finally:
+        store.close()
+
+
+def test_api_ask_falls_back_to_keywords_when_gateway_fails(world):
+    import httpx
+    from chatbrain import gateway
+
+    def fail_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"data": {"windows": {"24h": {"models": [
+                    {"model_name": "gpt-6.1-terra", "request_count": 50, "success_rate": 99.0,
+                     "avg_latency_ms": 1500.0, "avg_tps": 20.0, "recent_error_rates": [0.0, 0.0, 0.0]}
+                ]}}}},
+            )
+        if req.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "chat"]}]},
+            )
+        return httpx.Response(503, json={"error": "down"})
+
+    nr = gateway.GatewayNarrator("sk-test-api-key", transport=httpx.MockTransport(fail_handler))
+    try:
+        c = pagekit.client(world, narrator=nr)
+        a = ask(c, {"q": "What were the biggest moments last stream?"}).json()
+        assert a["pending"] is None
+        assert a["how"] == "keywords"
+        assert a["ids"]
+    finally:
+        nr.close()
+
+
+def test_api_ask_resolves_stream_offsets_and_end_of_stream(tmp_path):
+    """Studio asks use stream offsets (1:42:00, 41:20, 15:15) and 'end of the stream'."""
+    from datetime import datetime, timedelta, timezone
+    from chatbrain.export_format import EXPORT_FORMAT_V2, Export, Message, StreamActivity, Window, dump_export
+
+    now = datetime(2026, 11, 6, 22, 0, 0, tzinfo=timezone.utc)
+    # Stream started at 18:00 UTC (far from 01:42 local in any timezone near UTC-7..UTC+2)
+    start = datetime(2026, 11, 6, 18, 0, 0, tzinfo=timezone.utc)
+    end = start + timedelta(hours=2)
+
+    def make_win(wid: str, offset_s: int) -> Window:
+        anchor = start + timedelta(seconds=offset_s)
+        return Window(
+            window_id=wid, channel="fakechan01", stream_id="off-s1", anchor_kind="moment",
+            anchor_at=anchor, start_at=anchor - timedelta(seconds=30), end_at=anchor + timedelta(seconds=90),
+            language="en", text_expires_at=end + timedelta(days=14),
+            messages=(Message(f"{wid}-m1", 30_000, "s1", "hello", ()), Message(f"{wid}-m2", 31_000, "s2", "world", ())),
+        )
+
+    exp = Export(
+        format=EXPORT_FORMAT_V2,
+        exported_at=now,
+        source="vod",
+        windows=(
+            make_win("off-w1", 15 * 60 + 15),          # 15:15
+            make_win("off-w2", 41 * 60 + 20),          # 41:20
+            make_win("off-w3", 1 * 3600 + 42 * 60 + 15),  # 1:42:15
+        ),
+        streams=(
+            StreamActivity(
+                stream_id="off-s1", channel="fakechan01", started_at=start, ended_at=end,
+                title="Two hour offset test", bin_s=10, chatters=(5,) * 720,
+            ),
+        ),
+    )
+    (tmp_path / "e.json").write_bytes(dump_export(exp))
+    store = pagekit.Store(tmp_path / "cb.db")
+    try:
+        pagekit.ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", now)
+        w = pagekit.SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
+        c = pagekit.client(w, now=now)
+
+        # Bug 1: "what happened at 1:42:00" must hit 1:42:15 (NOT 15:15!)
+        r_hms = ask(c, {"q": "what happened at 1:42:00", "stream_id": "off-s1"}).json()
+        assert r_hms["ids"] == ["off-w3"]
+        assert r_hms["closest"] is False
+        assert "1:42:15" in r_hms["line"]
+
+        # 41:20 (MM:SS >= 24) hits off-w2
+        r_41 = ask(c, {"q": "what happened at 41:20", "stream_id": "off-s1"}).json()
+        assert r_41["ids"] == ["off-w2"]
+        assert r_41["closest"] is False
+
+        # 15:15 (MM:SS < 24 in Studio stream_time mode) hits off-w1
+        r_15 = ask(c, {"q": "what happened at 15:15", "stream_id": "off-s1"}).json()
+        assert r_15["ids"] == ["off-w1"]
+        assert r_15["closest"] is False
+
+        # Bare "1:42" (no seconds) falls back to 1:42:00 when 0:01:42 has no Moment within 5 min
+        r_bare = ask(c, {"q": "what happened at 1:42", "stream_id": "off-s1"}).json()
+        assert r_bare["ids"] == ["off-w3"]
+        assert r_bare["closest"] is False
+
+        # Explicit "0:01:42" stays at 0:01:42 (does NOT jump to 1:42:00)
+        r_explicit = ask(c, {"q": "what happened at 0:01:42", "stream_id": "off-s1"}).json()
+        assert r_explicit["ids"] == ["off-w1"]
+        assert r_explicit["closest"] is True
+
+        # Bug 4: "what was chat doing at the end of the stream" hits off-w3 and never says "nothing sure"
+        r_end = ask(c, {"q": "what was chat doing at the end of the stream", "stream_id": "off-s1"}).json()
+        assert r_end["ids"] == ["off-w3"]
+        assert "1:42:15" in r_end["line"]
+        assert "nothing sure" not in r_end["line"]
+
+        # world_rev changes when a valid suggestion is added
+        rev_before = c.get("/api/v1/world").json()["rev"]
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO suggestions (window_id, teacher_model, prompt_version, labels_version,"
+                " answers_json, error, created_at) VALUES (?, 'gpt-6.1-terra', 'v1', ?, ?, NULL, ?)",
+                ("off-w3", pagekit.SCHEME.version,
+                 json.dumps({"answers": {"doing": ["laughing"]}, "not_sure": {}}), pagekit.iso(now)),
+            )
+        rev_after = c.get("/api/v1/world").json()["rev"]
+        assert rev_after != rev_before
+    finally:
+        store.close()
+
+
+def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
+    """Step 2 captions for Studio asks (stream_time=True) receive F1 as stream offset, not local clock."""
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from chatbrain import gateway
+    from chatbrain.ask import query as q_mod
+    from chatbrain.export_format import EXPORT_FORMAT_V2, Export, Message, StreamActivity, Window, dump_export
+
+    now = datetime(2026, 11, 6, 22, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 11, 6, 18, 0, 0, tzinfo=timezone.utc)
+    end = start + timedelta(hours=2)
+    anchor = start + timedelta(hours=1, minutes=42, seconds=15)  # offset 1:42:15
+
+    win = Window(
+        window_id="cap-w1", channel="fakechan01", stream_id="cap-s1", anchor_kind="moment",
+        anchor_at=anchor, start_at=anchor - timedelta(seconds=30), end_at=anchor + timedelta(seconds=90),
+        language="en", text_expires_at=end + timedelta(days=14),
+        messages=(Message("cap-m1", 30_000, "s1", "KEKW", ()), Message("cap-m2", 31_000, "s2", "LULW", ())),
+    )
+    exp = Export(
+        format=EXPORT_FORMAT_V2, exported_at=now, source="vod", windows=(win,),
+        streams=(StreamActivity(
+            stream_id="cap-s1", channel="fakechan01", started_at=start, ended_at=end,
+            title="Caption offset test", bin_s=10, chatters=(5,) * 720,
+        ),),
+    )
+    (tmp_path / "e.json").write_bytes(dump_export(exp))
+    store = pagekit.Store(tmp_path / "cb.db")
+    seen_caption_prompts: list[str] = []
+    try:
+        pagekit.ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", now)
+        w = pagekit.SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if "perf-metrics" in str(req.url):
+                return httpx.Response(200, json={"data": {"windows": {"24h": {"models": [
+                    {"model_name": "gpt-6.1-terra", "request_count": 50, "success_rate": 99.0,
+                     "avg_latency_ms": 1500.0, "avg_tps": 20.0, "recent_error_rates": [0.0, 0.0, 0.0]}
+                ]}}}})
+            if req.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": [{"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "chat"]}]})
+            body = json.loads(req.content)
+            user_msg = body["messages"][-1]["content"]
+            if "F1 = " in user_msg:
+                seen_caption_prompts.append(user_msg)
+                return httpx.Response(200, json={"choices": [{"message": {"content": "At {F1}, chat spiked with {F2} [1]."}}]})
+            q = q_mod.blank() | {"intent": "moment_detail", "at": "1:42:00"}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(q)}}]})
+
+        nr = gateway.GatewayNarrator("sk-test-api-key", transport=httpx.MockTransport(handler))
+        try:
+            c = pagekit.client(w, now=now, narrator=nr)
+            r = ask(c, {"q": "What happened at 1:42:00?", "stream_id": "cap-s1"}).json()
+            assert r["pending"] is None
+            assert r["intent"] == "moment_detail"
+            assert r["ids"] == ["cap-w1"]
+            assert seen_caption_prompts and "F1 = 1:42:15" in seen_caption_prompts[0]
+            assert r["caption"] is not None
+            assert "1:42:15" in r["caption"]
+        finally:
+            nr.close()
+    finally:
+        store.close()

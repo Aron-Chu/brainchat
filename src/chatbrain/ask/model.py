@@ -46,7 +46,10 @@ from typing import Any
 from .. import narrator as nar
 from .. import ollama
 from ..export_format import parse_dt
+from ..gateway import GatewayError
 from ..page import app as app_mod
+
+PROVIDER_ERRORS = (ollama.OllamaError, GatewayError)
 from ..page.app import Refused
 from . import query as q_mod
 from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _size, ms_of, run
@@ -84,12 +87,13 @@ READ_LINE = {
     "old": _NOT_RUNNING,
     "missing": _NOT_RUNNING,
     "not_loopback": _NOT_RUNNING,
+    "no_key": "No ModelGateway key is set; words were matched to filters",
 }
-FALLBACK = ("unusable", "failed", "timeout", "busy", "off", "old", "missing", "not_loopback", "stopped")
+FALLBACK = ("unusable", "failed", "timeout", "busy", "off", "old", "missing", "not_loopback", "no_key", "stopped")
 # How a step 1 row ends (F3's icons): it ran and didn't finish, or it never ran; else done.
 READ_STATE: dict[str, StepState] = {
     "unusable": "failed", "failed": "failed", "timeout": "failed", "busy": "skipped", "off": "skipped",
-    "old": "skipped", "missing": "skipped", "not_loopback": "skipped",
+    "old": "skipped", "missing": "skipped", "not_loopback": "skipped", "no_key": "skipped",
 }  # fmt: skip
 NO_CAPTION = {
     "off": "No caption while the model is off.",
@@ -112,6 +116,7 @@ def _fix(problem: str | None, model: str) -> tuple[str, str | None, str] | None:
         "old": ("Update Ollama to 0.31.2 or newer.", None, ""),
         "missing": ("Get the model with ", f"ollama pull {model}", "."),
         "not_loopback": ("BrainChat uses Ollama only on this PC (127.0.0.1).", None, ""),
+        "no_key": ("Set ", "MODELGATEWAY_API_KEY", " in your environment and restart the page."),
         "timeout": ("BrainChat asks the model again in half a minute.", None, ""),
     }.get(problem or "")
 
@@ -265,7 +270,7 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
         except nar.StepTimeout:
             nr.note_timeout()
             keep.outcome = "timeout"
-        except ollama.OllamaError:
+        except PROVIDER_ERRORS:
             fresh = nr.state(fresh=True)
             keep.outcome = _read_problem(fresh.problem) if not fresh.ok else "failed"
         except nar.StepFailed:
@@ -284,6 +289,17 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
             }  # fmt: skip
             out = {"query": refused, "window_id": None, "notes": {"model": {"stage": "done", "read": "refused"}}}
             return _Write(out, f"[refused: {q['reason']}]", [], None, "refused", f"refused:{q['reason']}", keep.codes)
+        stream_ch = notes.get("stream_channel")
+        if q["intent"] != "cant_answer" and not q["channel"] and stream_ch and stream_ch in held.channels:
+            q = q | {"channel": [stream_ch]}
+        if (
+            notes.get("stream_time")
+            and isinstance(q.get("at"), str)
+            and q["at"].count(":") == 1
+            and not re.search(r"(?:\d\s*|:\d{2}\s*)(?:am|pm)\b", row["question"] or "", re.I)
+        ):
+            q = q | {"at": f"0:{q['at']}"}
+            notes["at_bare_two_part"] = True
         if _same(q, q0):
             keep.outcome = "same"
         else:
@@ -293,7 +309,7 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
 
     # the keyword answer stays
     m = {"stage": "done", "read": keep.outcome}
-    if keep.outcome in ("same", "unusable", "failed", "timeout", "off", "old", "missing", "not_loopback", "busy"):
+    if keep.outcome in ("same", "unusable", "failed", "timeout", "off", "old", "missing", "not_loopback", "no_key", "busy"):
         a = run(page, q0, window_id=stored.get("window_id"), notes=notes)
         if wants_words(a, notes):
             if keep.outcome in ("same", "unusable", "failed"):
@@ -321,6 +337,12 @@ def _refined(
     new: dict[str, Any] = {"kept": kept, "ignored": checked.ignored, "didnt_understand": []}
     if notes.get("viewers"):
         new["viewers"] = True
+    if notes.get("stream_time"):
+        new["stream_time"] = True
+    if notes.get("at_bare_two_part"):
+        new["at_bare_two_part"] = True
+    if notes.get("stream_channel"):
+        new["stream_channel"] = notes["stream_channel"]
     if notes.get("default_reading") and q["intent"] == "count" and q.get("about") == "doing" and q.get("by") == "value":
         new["default_reading"] = True
     wid = m.get("window")
@@ -384,7 +406,13 @@ def caption_input(page: Any, answer: Answer, notes: dict[str, Any]) -> CaptionIn
         if b["kind"] in ("moment", "evidence"):
             m = b["m"]
             w = m.win
-            facts = {"F1": app_mod.clock_text(w.anchor), "F2": _size(w, "posters"), "F3": _size(w, "lines"),
+            if notes.get("stream_time"):
+                from ..page import api as api_mod
+
+                when = api_mod._stream_clock(page)(w)
+            else:
+                when = app_mod.clock_text(w.anchor)
+            facts = {"F1": when, "F2": _size(w, "posters"), "F3": _size(w, "lines"),
                      "F4": w.channel}  # fmt: skip
             not_sure: dict[str, list[str]] = {}
             for qk in page.questions:
@@ -452,7 +480,7 @@ def _caption(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str,
             w.outcome = "stopped"
         except nar.StepTimeout:
             w.outcome = "timeout"
-        except ollama.OllamaError:
+        except PROVIDER_ERRORS:
             fresh = nr.state(fresh=True)
             w.outcome = _caption_problem(fresh.problem) if not fresh.ok else "none_written"
         else:

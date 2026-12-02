@@ -299,3 +299,36 @@ def test_per_moment_on_stream_question_answers_that_moment(world):
     answer = ask.run(page_of(world), got.query, window_id="fake3-w0022")
     assert answer.ids == ["fake3-w0022"]
     assert answer.line[0] == "Chat alone can't show what happened on stream, so the cause is unknown."
+
+
+def test_stream_offset_times_and_end_of_stream(world):
+    # H:MM:SS is parsed whole without leaving "00" behind or turning into 01:42
+    hms = parse(world, "what happened at 1:42:00")
+    assert hms.query["intent"] == "moment_detail"
+    assert hms.query["at"] == "1:42:00"
+    assert hms.leftover == []
+
+    # MM:SS >= 24:00 normalizes to 0:MM:SS
+    ms = parse(world, "what happened at 41:20")
+    assert ms.query["intent"] == "moment_detail"
+    assert ms.query["at"] == "0:41:20"
+    assert ms.leftover == []
+
+    # Bare 15:15: stream_time=True (Studio) reads as 0:15:15; default (Moment page) reads as 15:15 clock
+    assert parse(world, "what happened at 15:15", stream_time=True).query["at"] == "0:15:15"
+    assert parse(world, "what happened at 15:15", stream_time=False).query["at"] == "15:15"
+    # Explicit am/pm stays a wall-clock time even in stream_time mode
+    assert parse(world, "what happened at 10:03pm", stream_time=True).query["at"] == "22:03"
+
+    # End / start of the stream map to moment_detail sorted newest / oldest with no leftover
+    end_q = parse(world, "what was chat doing at the end of the stream")
+    assert end_q.query["intent"] == "moment_detail"
+    assert end_q.query["sort"] == "newest"
+    assert end_q.query["time"] == "last_stream"
+    assert end_q.leftover == []
+
+    start_q = parse(world, "what happened at the start of the stream")
+    assert start_q.query["intent"] == "moment_detail"
+    assert start_q.query["sort"] == "oldest"
+    assert start_q.query["time"] == "last_stream"
+    assert start_q.leftover == []

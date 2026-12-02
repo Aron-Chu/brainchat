@@ -41,6 +41,7 @@ from ..store import Store
 
 LABEL_SOURCE = "your label"
 MADE_UP_SOURCE = "made-up labels"
+SUGGESTION_SOURCE = "model suggestion"
 NO_MODEL_SOURCE = "no model"
 
 # Reason codes for a model answer that isn't shown, and the words the page uses for them.
@@ -101,6 +102,8 @@ class Shown:
 
 
 def source_of(origin: str | None, rung: int | None) -> str:
+    if origin == "suggestion":
+        return SUGGESTION_SOURCE
     if origin is None or rung is None:
         return NO_MODEL_SOURCE
     return MADE_UP_SOURCE if origin == "synthetic" else f"model rung {rung}"
@@ -174,6 +177,7 @@ def cte(
     review_ids: Iterable[str] = (),
     window_ids: Iterable[str] | None = None,
     questions: Iterable[str] | None = None,
+    use_suggestions: bool = False,
 ) -> tuple[str, list[Any]]:
     """A ``WITH ...`` prefix whose last table is ``shown``; append ``SELECT ... FROM shown``.
 
@@ -207,7 +211,8 @@ def cte(
     else:
         win_filter = ""
     params.append(scheme_version)
-    sql = f"""
+    if not use_suggestions:
+        sql = f"""
 WITH
 plan(question, q_order, model_id, rung, origin, threshold, fb_model_id, fb_threshold) AS (
     VALUES {", ".join(plan_rows)}
@@ -283,6 +288,103 @@ shown AS (
            review_hit
     FROM pick
 )"""
+        return sql, params
+
+    params.append(scheme_version)
+    sql = f"""
+WITH
+plan(question, q_order, model_id, rung, origin, threshold, fb_model_id, fb_threshold) AS (
+    VALUES {", ".join(plan_rows)}
+),
+review(emote_id) AS ({review_sql}),
+win AS (
+    SELECT w.window_id, f.json AS counts
+    FROM windows w LEFT JOIN features f ON f.window_id = w.window_id{win_filter}
+),
+lab AS (
+    SELECT l.window_id, p.question, l.answers_json, l.not_sure_json, l.provenance,
+           ROW_NUMBER() OVER (PARTITION BY l.window_id, p.question ORDER BY l.created_at DESC, l.id DESC) AS rn
+    FROM labels l JOIN plan p
+    WHERE l.origin = 'aron' AND l.labels_version = ?
+      AND l.window_id IN (SELECT window_id FROM win)
+      AND (json_type(l.answers_json, '$.' || p.question) IS NOT NULL
+           OR json_type(l.not_sure_json, '$.' || p.question) IS NOT NULL)
+),
+pred AS (
+    SELECT pr.window_id, pr.model_id, pr.question, pr.value_json, pr.confidence,
+           ROW_NUMBER() OVER (PARTITION BY pr.window_id, pr.model_id, pr.question
+                              ORDER BY pr.created_at DESC, pr.id DESC) AS rn
+    FROM predictions pr
+    WHERE pr.model_id IN (SELECT model_id FROM plan UNION SELECT fb_model_id FROM plan)
+      AND pr.window_id IN (SELECT window_id FROM win)
+),
+sug AS (
+    SELECT s.window_id, s.answers_json AS sug_json, s.teacher_model AS sug_model,
+           ROW_NUMBER() OVER (PARTITION BY s.window_id ORDER BY s.created_at DESC, s.id DESC) AS rn
+    FROM suggestions s
+    WHERE s.error IS NULL AND s.labels_version = ?
+      AND s.window_id IN (SELECT window_id FROM win)
+),
+pick AS (
+    SELECT w.window_id, p.question, p.q_order, p.origin,
+           lab.window_id AS lab_window, lab.answers_json, lab.not_sure_json, lab.provenance,
+           CASE WHEN a.window_id IS NOT NULL THEN p.model_id
+                WHEN fb.window_id IS NOT NULL THEN p.fb_model_id ELSE p.model_id END AS model_id,
+           CASE WHEN a.window_id IS NOT NULL THEN p.rung
+                WHEN fb.window_id IS NOT NULL THEN 0 ELSE p.rung END AS rung,
+           CASE WHEN a.window_id IS NOT NULL THEN p.threshold
+                WHEN fb.window_id IS NOT NULL THEN p.fb_threshold ELSE p.threshold END AS threshold,
+           COALESCE(a.value_json, fb.value_json) AS m_value,
+           CASE WHEN a.window_id IS NOT NULL THEN a.confidence ELSE fb.confidence END AS m_conf,
+           sug.sug_json, sug.sug_model,
+           json_extract(w.counts, '$.n_messages') AS n_messages,
+           EXISTS (SELECT 1 FROM json_each(w.counts, '$.emote_counts') e JOIN review r ON r.emote_id = e.key)
+               AS review_hit
+    FROM win w CROSS JOIN plan p
+    LEFT JOIN lab ON lab.window_id = w.window_id AND lab.question = p.question AND lab.rn = 1
+    LEFT JOIN pred a ON a.window_id = w.window_id AND a.model_id = p.model_id AND a.question = p.question
+                     AND a.rn = 1
+    LEFT JOIN pred fb ON a.window_id IS NULL AND fb.window_id = w.window_id AND fb.model_id = p.fb_model_id
+                      AND fb.question = p.question AND fb.rn = 1
+    LEFT JOIN sug ON sug.window_id = w.window_id AND sug.rn = 1
+),
+shown AS (
+    SELECT window_id, question, q_order,
+           CASE WHEN lab_window IS NOT NULL THEN 'label'
+                WHEN m_value IS NOT NULL OR sug_json IS NOT NULL THEN 'model'
+                ELSE 'none' END AS kind,
+           CASE WHEN lab_window IS NOT NULL THEN answers_json -> ('$.' || question)
+                WHEN n_messages <= 1 OR review_hit THEN NULL
+                WHEN m_value IS NOT NULL THEN
+                    CASE WHEN threshold IS NULL OR m_conf IS NULL OR m_conf < threshold THEN NULL
+                         ELSE m_value END
+                WHEN sug_json IS NOT NULL THEN sug_json -> ('$.answers.' || question)
+                ELSE NULL END AS value_json,
+           CASE WHEN lab_window IS NULL AND m_value IS NOT NULL THEN m_conf END AS confidence,
+           CASE WHEN lab_window IS NULL AND m_value IS NOT NULL THEN threshold END AS threshold,
+           CASE WHEN lab_window IS NULL THEN COALESCE(CASE WHEN m_value IS NOT NULL THEN model_id END, sug_model) END AS model_id,
+           CASE WHEN lab_window IS NULL AND m_value IS NOT NULL THEN rung END AS rung,
+           CASE WHEN lab_window IS NULL AND m_value IS NULL AND sug_json IS NOT NULL THEN 'suggestion' ELSE origin END AS origin,
+           CASE WHEN lab_window IS NOT NULL THEN NULL
+                WHEN n_messages <= 1 THEN 'no_chat'
+                WHEN review_hit THEN 'needs_review'
+                WHEN m_value IS NOT NULL THEN
+                    CASE WHEN threshold IS NULL THEN 'no_threshold'
+                         WHEN m_conf IS NULL OR m_conf < threshold THEN 'under_threshold'
+                    END
+                WHEN sug_json IS NOT NULL THEN NULL
+                WHEN model_id IS NULL THEN 'no_model'
+                ELSE 'no_prediction'
+           END AS reason,
+           CASE WHEN lab_window IS NOT NULL THEN not_sure_json -> ('$.' || question)
+                WHEN m_value IS NULL AND sug_json IS NOT NULL THEN sug_json -> ('$.not_sure.' || question)
+           END AS reasons_json,
+           COALESCE(m_value, CASE WHEN sug_json IS NOT NULL THEN sug_json -> ('$.answers.' || question) END) AS model_value_json,
+           CASE WHEN lab_window IS NOT NULL THEN provenance END AS provenance,
+           n_messages,
+           review_hit
+    FROM pick
+)"""
     return sql, params
 
 
@@ -302,10 +404,11 @@ def shown(
     window_ids: Iterable[str] | None = None,
     *,
     review_ids: Iterable[str] = frozenset(),
+    use_suggestions: bool = False,
 ) -> dict[str, dict[str, Shown]]:
     """``{window_id: {question: Shown}}`` for every window (or ``window_ids`` that exist)."""
     p = plan(store, scheme, models_dir)
-    return read(store, scheme, p, window_ids, review_ids=review_ids)
+    return read(store, scheme, p, window_ids, review_ids=review_ids, use_suggestions=use_suggestions)
 
 
 def read(
@@ -315,6 +418,7 @@ def read(
     window_ids: Iterable[str] | None = None,
     *,
     review_ids: Iterable[str] = frozenset(),
+    use_suggestions: bool = False,
 ) -> dict[str, dict[str, Shown]]:
     """``shown`` with a plan already read (the page reads the plan once per request)."""
     sql, params = cte(
@@ -322,6 +426,7 @@ def read(
         scheme_version=scheme.version,
         review_ids=review_ids,
         window_ids=window_ids,
+        use_suggestions=use_suggestions,
     )
     with store.lock:
         rows = store.conn.execute(
@@ -367,8 +472,14 @@ def _shown(scheme: Scheme, r: dict[str, Any]) -> Shown:
     threshold = r["threshold"]
     reason = r["reason"]
     if reason is None:
-        codes: tuple[str, ...] = ()
-        words: tuple[str, ...] = ()
+        if r["origin"] == "suggestion" and not values and r["reasons_json"] is not None:
+            found = json.loads(r["reasons_json"])
+            order = {v: i for i, v in enumerate(scheme.not_sure_reasons)}
+            codes = tuple(sorted({x for x in found if isinstance(x, str)}, key=lambda x: order.get(x, len(order))))
+            words = tuple(scheme.display.get(x, x) for x in codes)
+        else:
+            codes = ()
+            words = ()
     elif reason == "under_threshold":
         codes = (reason,)
         conf = conf_text(confidence) if confidence is not None else "none"

@@ -203,3 +203,17 @@ def test_five_suggestions_use_held_names(world):
     assert len(s) == 5
     assert s[3] == "What does KEKW mean in fakechan01?"
     assert s[4] == "Which Moments is BrainChat least sure about?"
+
+
+@pytest.mark.parametrize(
+    ("at", "ok"),
+    [("1:42:00", True), ("0:41:20", True), ("20:01:07", True), ("24:00", False), ("9:5", False), ("24:00:00", False)],
+)
+def test_at_accepts_stream_times_and_round_trips(world, at, ok):
+    got = q_mod.check(q_mod.blank() | {"at": at}, pagekit.SCHEME, held(world))
+    assert (got.query["at"] == at) is ok
+    if ok:
+        toks = q_mod.tokens(got.query)
+        assert f"at:{at}" in toks
+        back = q_mod.from_tokens(toks, pagekit.SCHEME, held(world))
+        assert back.query["at"] == at and back.ignored == []

@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -87,17 +87,30 @@ class TooSlow(Exception):
     """A statement ran past the deadline and was stopped."""
 
 
-def _authorize(action: int, arg1: str | None, arg2: str | None, db: str | None, _trigger: str | None) -> int:
-    if action == sqlite3.SQLITE_SELECT:
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_READ:
-        cols = APPROVED.get(arg1 or "")
-        if cols is not None and db in ("main", None) and (arg2 == "" or arg2 in cols):
+_SUGGESTIONS_COLUMNS = frozenset(
+    ("id", "window_id", "labels_version", "answers_json", "error", "teacher_model", "created_at")
+)
+
+
+def _make_authorizer(*, allow_suggestions: bool = False):
+    allowed = {**APPROVED, "suggestions": _SUGGESTIONS_COLUMNS} if allow_suggestions else APPROVED
+
+    def _auth(action: int, arg1: str | None, arg2: str | None, db: str | None, _trigger: str | None) -> int:
+        if action == sqlite3.SQLITE_SELECT:
             return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            cols = allowed.get(arg1 or "")
+            if cols is not None and db in ("main", None) and (arg2 == "" or arg2 in cols):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION:
+            return sqlite3.SQLITE_OK if (arg2 or "").lower() in FUNCTIONS else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_DENY
-    if action == sqlite3.SQLITE_FUNCTION:
-        return sqlite3.SQLITE_OK if (arg2 or "").lower() in FUNCTIONS else sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_DENY
+
+    return _auth
+
+
+_authorize = _make_authorizer(allow_suggestions=False)
 
 
 _DENIED_WORDS = ("not authorized", "no such function", "readonly", "read-only", "attempt to write", "prohibited")
@@ -143,14 +156,20 @@ class ReadOnly:
 
 
 @contextmanager
-def readonly(path: str | Path, *, deadline_s: float = DEADLINE_S, cap: int = ROW_CAP) -> Iterator[ReadOnly]:
+def readonly(
+    path: str | Path,
+    *,
+    deadline_s: float = DEADLINE_S,
+    cap: int = ROW_CAP,
+    allow_suggestions: bool = False,
+) -> Iterator[ReadOnly]:
     """A separate read-only connection to the store at ``path``; closed on exit."""
     uri = Path(path).resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=1.0, check_same_thread=False, isolation_level=None)
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA trusted_schema = OFF")
-        conn.set_authorizer(_authorize)
+        conn.set_authorizer(_make_authorizer(allow_suggestions=allow_suggestions) if allow_suggestions else _authorize)
         yield ReadOnly(conn, deadline_s, cap)
     finally:
         conn.close()
@@ -186,9 +205,17 @@ def last_stream(ro: ReadOnly, channels: Sequence[str]) -> str | None:
     return row[0] if row else None
 
 
+def _parse_at(at: str) -> tuple[int, int, int, bool]:
+    """Return ``(h, m, s, has_seconds)`` from ``HH:MM`` or ``H:MM:SS``."""
+    parts = at.split(":")
+    if len(parts) == 3:
+        return int(parts[0]), int(parts[1]), int(parts[2]), True
+    return int(parts[0]), int(parts[1]), 0, False
+
+
 def _clock(at: str) -> dtime:
-    h, m = at.split(":")
-    return dtime(int(h), int(m))
+    h, m, s, _ = _parse_at(at)
+    return dtime(h, m, s)
 
 
 def instants(start: datetime, end: datetime, at: str) -> list[datetime]:
@@ -213,6 +240,9 @@ def scope(
     period: bool = False,
     moments_only: bool = True,
     use_at: bool = True,
+    stream_spans: Mapping[str, tuple[datetime, datetime]] | None = None,
+    stream_time: bool = False,
+    at_bare_two_part: bool = False,
 ) -> Scope:
     """The prefix for ``query`` at ``now``. ``window_id`` narrows it to that one window (any kind).
 
@@ -248,15 +278,59 @@ def scope(
             where.append(time_sql)
             where_p += time_p
 
-    # "at": the clock time on each local date the scope covers, give or take AT_SLACK
+    # "at": clock time on each local date in reach, or stream offset (H:MM:SS / M:SS), give or take AT_SLACK
     found: list[datetime] = []
     at = query.get("at")
     if at:
-        span = ro.one(
-            "SELECT MIN(w.start_at), MAX(w.end_at) FROM windows w WHERE " + " AND ".join(where or ["1"]), where_p
+        span_rows = ro.rows(
+            "SELECT w.stream_id, MIN(w.start_at), MAX(w.end_at) FROM windows w WHERE "
+            + " AND ".join(where or ["1"])
+            + " GROUP BY w.stream_id",
+            where_p,
         )
-        if span and span[0]:
-            found = instants(parse_dt(span[0], "start_at"), parse_dt(span[1], "end_at"), at)
+        if span_rows:
+            h, m, s, has_sec = _parse_at(at)
+            spans: list[tuple[datetime, datetime]] = []
+            for sid, ws_s, we_s in span_rows:
+                ws, we = parse_dt(ws_s, "start_at"), parse_dt(we_s, "end_at")
+                if stream_spans and sid in stream_spans:
+                    sp_s, sp_e = stream_spans[sid]
+                    spans.append((min(ws, sp_s), max(we, sp_e)))
+                else:
+                    spans.append((ws, we))
+            min_start = min(a for a, _ in spans)
+            max_end = max(b for _, b in spans)
+            clock_insts = instants(min_start, max_end, at)
+
+            def _in_any_span(cands: list[datetime]) -> bool:
+                return any((st - AT_SLACK) <= cand <= (en + AT_SLACK) for cand in cands for st, en in spans)
+
+            if has_sec:
+                offset_s = h * 3600 + m * 60 + s
+                off_insts = [st + timedelta(seconds=offset_s) for st, _ in spans]
+                if stream_time:
+                    found = off_insts if (_in_any_span(off_insts) or not _in_any_span(clock_insts)) else clock_insts
+                    if at_bare_two_part and h == 0 and 1 <= m <= 23:
+                        hm_insts = [st + timedelta(seconds=m * 3600 + s * 60) for st, _ in spans]
+                        if _in_any_span(hm_insts):
+                            anchor_rows = ro.rows(
+                                "SELECT w.anchor_at FROM windows w WHERE " + " AND ".join(where or ["1"]),
+                                where_p,
+                            )
+                            win_anchors = [parse_dt(r[0], "anchor_at") for r in anchor_rows]
+                            slack_s = AT_SLACK.total_seconds()
+                            has_primary = any(
+                                abs((a - t).total_seconds()) <= slack_s for a in win_anchors for t in off_insts
+                            )
+                            has_alt = any(
+                                abs((a - t).total_seconds()) <= slack_s for a in win_anchors for t in hm_insts
+                            )
+                            if not has_primary and has_alt:
+                                found = hm_insts
+                else:
+                    found = clock_insts if _in_any_span(clock_insts) else (off_insts if _in_any_span(off_insts) else clock_insts)
+            else:
+                found = clock_insts
 
     sel_p: list[Any] = [now_s]
     match_cols = []

@@ -58,7 +58,7 @@ REASONS = (
 LIMIT_DEFAULT, LIMIT_MIN, LIMIT_MAX = 5, 1, 20
 POSTERS_MAX = 10000
 PHRASE_MAX = 100
-AT_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+AT_PATTERN = r"^(?:([01][0-9]|2[0-3]):[0-5][0-9]|([0-9]|[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])$"
 _AT = re.compile(AT_PATTERN)
 
 IS_TEXT = {

@@ -411,3 +411,10 @@ def test_worked_examples_are_held_out_from_ask_eval():
         mine = _words(question)
         copies = [e["q"] for e, words in zip(entries, asked) if _near(mine, words)]
         assert copies == [], f"example {question!r} is too close to ask-eval {copies}"
+
+
+def test_read_system_clarifies_time_question_vs_on_stream(world):
+    system = narrator.read_system(schema_of(world), scheme=pagekit.SCHEME)
+    assert "moment_detail with at" in system
+    assert "what happened at 1:42:00?" in system
+    assert "cant_answer with reason on_stream" in system

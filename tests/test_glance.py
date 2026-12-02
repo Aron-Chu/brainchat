@@ -246,11 +246,16 @@ def test_rail_gone_streams_in_menu(tmp_path):
     store = Store(tmp_path / "cb.db")
     try:
         ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", NOW)
+        parsed = parse_export(raw)
         info: dict[str, dict] = {}
-        for w in parse_export(raw).windows:
+        for w in parsed.windows:
             s = info.setdefault(w.stream_id, {"channel": w.channel, "start": w.start_at, "end": w.end_at, "n": 0})
             s["start"], s["end"] = min(s["start"], w.start_at), max(s["end"], w.end_at)
             s["n"] += w.anchor_kind == "moment"
+        for st in parsed.streams:
+            if st.stream_id in info:
+                info[st.stream_id]["start"] = min(info[st.stream_id]["start"], st.started_at)
+                info[st.stream_id]["end"] = max(info[st.stream_id]["end"], st.ended_at)
         channels = sorted({s["channel"] for s in info.values()})
         assert len(channels) == 2 and len(info) > len(channels)
         newest = sorted(info, key=lambda i: (-info[i]["end"].timestamp(), i))
@@ -754,3 +759,57 @@ def test_list_and_panel_share_the_tag_rule(world):
     assert _cards(home)[:2] == [m[0], m[1]]
     assert '<span class="gl-tag gl-you">your label</span>' in _card(home, m[0])
     assert "gl-you" not in _card(home, m[1]) and "your label" not in _card(home, m[1])
+
+
+def test_header_uses_activity_duration_not_window_span(tmp_path):
+    """A 2-hour stream whose imported windows span only 1 h 44 m shows 2 h 0 m in the header
+    while live activity counts exist, and falls back to the window span when counts are gone."""
+    from datetime import datetime, timezone
+    from chatbrain.export_format import EXPORT_FORMAT_V2, Export, Message, StreamActivity, Window, dump_export
+
+    now = datetime(2026, 11, 6, 22, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 11, 6, 19, 0, 0, tzinfo=timezone.utc)
+    end = start + timedelta(hours=2)  # 2 h 0 m stream
+    # Two windows: 19:15..19:17 and 20:57..20:59 -> window span is 1 h 44 m (104 min)
+    w1_anchor = start + timedelta(minutes=15, seconds=30)
+    w2_anchor = start + timedelta(minutes=117, seconds=30)
+    exp = Export(
+        format=EXPORT_FORMAT_V2,
+        exported_at=now,
+        source="vod",
+        windows=(
+            Window(
+                window_id="hdr-w1", channel="fakechan01", stream_id="hdr-s1", anchor_kind="moment",
+                anchor_at=w1_anchor, start_at=w1_anchor - timedelta(seconds=30), end_at=w1_anchor + timedelta(seconds=90),
+                language="en", text_expires_at=end + timedelta(days=14),
+                messages=(Message("m1", 30_000, "s1", "hello", ()), Message("m2", 31_000, "s2", "world", ())),
+            ),
+            Window(
+                window_id="hdr-w2", channel="fakechan01", stream_id="hdr-s1", anchor_kind="moment",
+                anchor_at=w2_anchor, start_at=w2_anchor - timedelta(seconds=30), end_at=w2_anchor + timedelta(seconds=90),
+                language="en", text_expires_at=end + timedelta(days=14),
+                messages=(Message("m3", 30_000, "s1", "gg", ()), Message("m4", 31_000, "s2", "nice", ())),
+            ),
+        ),
+        streams=(
+            StreamActivity(
+                stream_id="hdr-s1", channel="fakechan01", started_at=start, ended_at=end,
+                title="Two hour stream", bin_s=10, chatters=(5,) * 720,
+            ),
+        ),
+    )
+    (tmp_path / "e.json").write_bytes(dump_export(exp))
+    store = Store(tmp_path / "cb.db")
+    try:
+        ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", now)
+        w = SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
+        c = client(w, now=now)
+        summary_live = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/").text)
+        assert summary_live == (
+            f"fakechan01 · {app_mod.day(start)} · {app_mod.hm(start)}–{app_mod.hm(end)} · 2 h 0 m"
+        )
+        clear_activity(store)
+        summary_missing = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/").text)
+        assert summary_missing is not None and "1 h 44 m" in summary_missing
+    finally:
+        store.close()

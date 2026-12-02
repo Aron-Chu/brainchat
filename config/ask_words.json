@@ -51,7 +51,7 @@
     "has_text": ["has text", "text still", "still has text", "lose their text", "text left", "text kept", "with text", "chat text"]
   },
   "time": {
-    "last_stream": ["last stream", "last night", "tonight", "this stream", "the stream", "last broadcast", "last time", "latest stream", "previous stream", "stream", "yesterday"],
+    "last_stream": ["last stream", "last night", "tonight", "this stream", "the stream", "last broadcast", "last time", "latest stream", "previous stream", "stream", "yesterday", "end of the stream", "end of stream", "start of the stream", "start of stream", "beginning of the stream", "beginning of stream"],
     "24h": ["today", "24 hours", "24h", "past day", "last day", "this morning", "this evening"],
     "7d": ["this week", "past week", "last week", "7 days", "seven days", "few days", "recently", "lately", "week", "last 7 days"],
     "14d": ["two weeks", "2 weeks", "14 days", "fortnight", "this month", "past month", "last month", "month", "this sprint", "sprint"],
@@ -61,8 +61,8 @@
     "posters": ["posters", "people", "ppl", "chatters", "most people", "different people", "posters joining", "users", "in on"],
     "lines": ["lines", "messages", "most messages", "most lines", "loudest", "spammiest"],
     "rate": ["fastest", "rate", "per minute", "busiest", "speed", "quickest"],
-    "newest": ["newest", "latest", "most recent", "recent", "last ones"],
-    "oldest": ["oldest", "earliest", "in order", "chronological", "first to last", "what did i miss", "export", "lose their text"],
+    "newest": ["newest", "latest", "most recent", "recent", "last ones", "end of the stream", "end of stream", "at the end", "near the end", "towards the end", "toward the end", "last moment", "final moment"],
+    "oldest": ["oldest", "earliest", "in order", "chronological", "first to last", "what did i miss", "export", "lose their text", "start of the stream", "start of stream", "beginning of the stream", "beginning of stream", "at the start", "at the beginning", "near the start", "near the beginning"],
     "least_sure": ["least sure", "least confident", "most unsure"]
   },
   "intent": {

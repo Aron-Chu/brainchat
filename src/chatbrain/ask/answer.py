@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from .. import manifest
 from ..page import app as app_mod
@@ -40,6 +40,12 @@ LEAD = {"posters": "Biggest", "lines": "Most lines", "rate": "Fastest", "newest"
 EXAMPLES = 3  # example cards under a count, a mix or a closest-Moments answer
 EMOTE_MIN = 5  # fewer windows than this: too few to say what an emote means
 ABOUT_LEAD = {"doing": "chat was ", "aimed_at": "aimed at ", "feeling": "chat felt ", "tone": "tone "}
+_UNSURE_ABOUT = {
+    "doing": "what chat was doing",
+    "aimed_at": "who chat aimed at",
+    "feeling": "how chat felt",
+    "tone": "the tone",
+}
 SLOW = "That took too long, so BrainChat stopped it. Try a narrower question."
 BANNER = "Asking is limited: the local model isn't running. Words were matched to filters; check the chips."
 ON_STREAM = "Chat alone can't show what happened on stream"
@@ -109,9 +115,22 @@ class _Ctx:
     cte: tuple[str, list[Any]]
     now: datetime
     plan: shown_mod.Plan
+    clock: Callable[[Any], str]
+    stream_spans: dict[str, tuple[datetime, datetime]] = field(default_factory=dict)
+    stream_time: bool = False
+    at_bare_two_part: bool = False
 
     def scope(self, q: dict[str, Any], **kw: Any) -> sql_mod.Scope:
-        return sql_mod.scope(self.ro, self.cte, q, self.now, **kw)
+        return sql_mod.scope(
+            self.ro,
+            self.cte,
+            q,
+            self.now,
+            stream_spans=self.stream_spans,
+            stream_time=self.stream_time,
+            at_bare_two_part=self.at_bare_two_part,
+            **kw,
+        )
 
     def moments(self, ids: list[str]) -> list[Any]:
         return self.page.moments(self.page.windows(ids), self.now, self.plan) if ids else []
@@ -127,10 +146,12 @@ def run(
     window_id: str | None = None,
     notes: dict[str, Any] | None = None,
     previous_ids: list[str] | None = None,
+    clock: Callable[[Any], str] | None = None,
 ) -> Answer:
     """Answer ``query`` on ``page`` at its clock. ``window_id`` is the Moment a per-Moment ask is
     about; ``previous_ids`` resolve ``ref`` ("the 2nd one"). ``notes``: ``kept``, ``ignored`` and
-    ``didnt_understand`` (chips), ``default_reading`` and ``edited``."""
+    ``didnt_understand`` (chips), ``default_reading`` and ``edited``. ``clock`` writes a window's time
+    in the line: its local clock time by default; Studio's API passes the time into its stream."""
     notes = dict(notes or {})
     started = time.monotonic()
     now = page.now()
@@ -148,11 +169,24 @@ def run(
             q, page.scheme, kept=notes.get("kept", ()), ignored=notes.get("ignored", ()),
             didnt=notes.get("didnt_understand", ()),
         )  # fmt: skip
-    cte = shown_mod.cte(p, scheme_version=page.scheme.version, review_ids=page.review_ids)
+    use_sug = bool(getattr(page, "show_suggestions", False))
+    cte = shown_mod.cte(p, scheme_version=page.scheme.version, review_ids=page.review_ids, use_suggestions=use_sug)
+    stream_spans: dict[str, tuple[datetime, datetime]] = {}
+    if q.get("at"):
+        for s in page.streams(now):
+            _, act = page.counts(s.stream_id, now)
+            base = act.started_at if act is not None else s.start
+            end = max(s.end, act.ended_at) if act is not None else s.end
+            stream_spans[s.stream_id] = (base, end)
     statements = 0
     try:
-        with sql_mod.readonly(page.store.path) as ro:
-            ctx = _Ctx(page, ro, cte, now, p)
+        with sql_mod.readonly(page.store.path, allow_suggestions=use_sug) as ro:
+            ctx = _Ctx(
+                page, ro, cte, now, p, clock or local_clock,
+                stream_spans=stream_spans,
+                stream_time=bool(notes.get("stream_time")),
+                at_bare_two_part=bool(notes.get("at_bare_two_part")),
+            )
             _INTENTS[q["intent"]](ctx, a, notes)
             statements = ro.statements
     except (sql_mod.TooSlow, sql_mod.Denied):
@@ -187,11 +221,16 @@ def _size(win: Any, sort: str) -> str:
     return f"{app_mod.plural(win.count('joining_posters'), 'poster')} joining"
 
 
-def _list_line(total: int, ms: list[Any], sort: str) -> str:
+def local_clock(win: Any) -> str:
+    """A window's time as the page writes it: its anchor's local clock time."""
+    return app_mod.clock_text(win.anchor)
+
+
+def _list_line(total: int, ms: list[Any], sort: str, clock: Callable[[Any], str]) -> str:
     if total == 0 or not ms:
         return "0 Moments match."
     first = ms[0]
-    where = f"{app_mod.clock_text(first.win.anchor)}, {_size(first.win, sort)}"
+    where = f"{clock(first.win)}, {_size(first.win, sort)}"
     if total == 1:
         return f"1 Moment: {where}."
     return f"{total} Moments match. {LEAD.get(sort, 'Biggest')}: {where}."
@@ -212,7 +251,7 @@ def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     f = sql_mod.found(ctx.ro, sc, q["sort"], q["limit"])
     a.ids, a.total, a.maybe, a.scope_n = f.ids, f.total, f.maybe, f.scope_n
     ms = ctx.moments(f.ids)
-    a.line = [_list_line(a.total, ms, q["sort"])]
+    a.line = [_list_line(a.total, ms, q["sort"], ctx.clock)]
     if q["intent"] == "top_moments" and ms:
         a.line.append(f"Cause: {ms[0].cause.note}" if ms[0].cause else "Cause unknown: no cause note.")
         values = [_value(m.win, q["sort"]) for m in ms]
@@ -220,7 +259,7 @@ def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         a.blocks.append({
             "kind": "bars",
             "rows": [
-                {"label": app_mod.clock_text(m.win.anchor), "window_id": m.win.window_id, "k": v, "n": top,
+                {"label": ctx.clock(m.win), "window_id": m.win.window_id, "k": v, "n": top,
                  "text": _size(m.win, q["sort"]), "v": v / top}  # fmt: skip
                 for m, v in zip(ms, values)
             ],
@@ -295,7 +334,7 @@ def _detail(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         a.line[:0] = cause[:1]
         cause = cause[1:]
     a.line.append(
-        f"{app_mod.clock_text(w.anchor)}: {m.title}. {_size(w, 'posters')}, {_size(w, 'lines')}."
+        f"{ctx.clock(w)}: {m.title}. {_size(w, 'posters')}, {_size(w, 'lines')}."
     )
     for qk in _asked(a.query):
         a.line.append(_says(ctx, m, qk))
@@ -438,10 +477,15 @@ def _count(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
             line = "0 Moments match."
         else:
             named = [f"{r['label']} in {r['k']}" for r in rows if r["label"] != "not sure"][:3]
-            body = ", ".join(named[:-1]) + (" and " if len(named) > 1 else "") + named[-1] if named else "nothing sure"
-            line = f"Of {app_mod.plural(n, 'Moment')}, {ABOUT_LEAD[qk]}{body}."
-            if unsure:
-                line += f" Not sure in {unsure}."
+            if named:
+                body = ", ".join(named[:-1]) + (" and " if len(named) > 1 else "") + named[-1]
+                line = f"Of {app_mod.plural(n, 'Moment')}, {ABOUT_LEAD[qk]}{body}."
+                if unsure:
+                    line += f" Not sure in {unsure}."
+            elif n == 1:
+                line = f"BrainChat isn't sure {_UNSURE_ABOUT[qk]} in that Moment."
+            else:
+                line = f"BrainChat isn't sure {_UNSURE_ABOUT[qk]} in any of the {app_mod.plural(n, 'Moment')}."
     elif by in ("channel", "stream", "day", "period"):
         gs = sql_mod.groups(ctx.ro, sc, by)
         if period:

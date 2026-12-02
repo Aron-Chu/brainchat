@@ -32,7 +32,9 @@ Routes:
 - ``POST /ask/<ask_id>/model``: runs the one local model step the ask waits on (read the
   question, or write its caption; ``ask.model``) and returns the ask's answer block for the page
   script to swap in;
-- ``POST /ask/<ask_id>/stop``: Stop (204): the ask keeps its keyword or template answer.
+- ``POST /ask/<ask_id>/stop``: Stop (204): the ask keeps its keyword or template answer;
+- ``GET /api/v1/world`` and ``POST /api/v1/ask``: the JSON routes Studio reads, numbers and labels
+  only, never chat text (``page.api``).
 
 The label writes refuse (409) while the deletion check is stale
 (``ingest.require_fresh_deletion_check``), and every POST that another site sent is refused (403).
@@ -352,6 +354,7 @@ class Page:
         review_ids: frozenset[str],
         narrator: Any = None,
         cpu_captions: bool = False,
+        show_suggestions: bool = False,
     ) -> None:
         self.store = store
         self.scheme = scheme
@@ -365,6 +368,7 @@ class Page:
         # the local model (Task 10c): ``narrator.Narrator`` or None (``page --no-model``)
         self.narrator = narrator
         self.cpu_captions = cpu_captions  # captions even while the model runs on the CPU
+        self.show_suggestions = show_suggestions  # opt-in fallback to teacher/ModelGateway suggestions
         self.model_lock = threading.Lock()  # one model step (or the preload) at a time
         self.ask_lock = threading.Lock()  # a model step's write and Stop's write
         self.preloader: threading.Thread | None = None
@@ -406,7 +410,12 @@ class Page:
     # reads
 
     def streams(self, now: datetime) -> list[Stream]:
-        """Every stream, newest (by its last window's end) first."""
+        """Every stream, newest (by its last window's end) first.
+
+        When live stream activity counts exist for a stream, its start/end use the true stream
+        span (widened to cover all windows), matching ``api.world`` instead of stopping at the
+        first/last imported window.
+        """
         sql = (
             "SELECT stream_id, MIN(channel), MIN(start_at), MAX(end_at), SUM(anchor_kind = 'moment'),"
             " MIN(CASE WHEN text_state = 'present' AND text_expires_at > ? THEN text_expires_at END),"
@@ -414,14 +423,20 @@ class Page:
         )
         with self.store.lock:
             rows = self.store.conn.execute(sql, (iso(now),)).fetchall()
-        return [
-            Stream(
-                stream_id=s, channel=ch, start=parse_dt(a, "start_at"), end=parse_dt(b, "end_at"),
-                moments=int(n or 0), keeps_until=parse_dt(k, "text_expires_at") if k else None,
-                expired_on=parse_dt(x, "text_expires_at"),
-            )  # fmt: skip
-            for s, ch, a, b, n, k, x in rows
-        ]
+            out: list[Stream] = []
+            for s, ch, a, b, n, k, x in rows:
+                w_start, w_end = parse_dt(a, "start_at"), parse_dt(b, "end_at")
+                _, act = self.counts(s, now)
+                start = min(w_start, act.started_at) if act is not None else w_start
+                end = max(w_end, act.ended_at) if act is not None else w_end
+                out.append(
+                    Stream(
+                        stream_id=s, channel=ch, start=start, end=end,
+                        moments=int(n or 0), keeps_until=parse_dt(k, "text_expires_at") if k else None,
+                        expired_on=parse_dt(x, "text_expires_at"),
+                    )  # fmt: skip
+                )
+        return out
 
     def stream_moments(self, stream_id: str) -> list[Win]:
         return self._wins("w.stream_id = ? AND w.anchor_kind = 'moment'", (stream_id,))
@@ -466,7 +481,9 @@ class Page:
         if not wins:
             return []
         ids = [w.window_id for w in wins]
-        answers = shown_mod.read(self.store, self.scheme, p, ids, review_ids=self.review_ids)
+        answers = shown_mod.read(
+            self.store, self.scheme, p, ids, review_ids=self.review_ids, use_suggestions=self.show_suggestions
+        )
         fixed = self._fixed(ids)
         causes = self._causes(ids)
         out = []
@@ -954,11 +971,19 @@ def glance(page: Page, stream: Stream, now: datetime, p: shown_mod.Plan | None =
         kept = f"chat text kept until {day(stream.keeps_until)}"
     else:
         kept = f"chat text expired {day(stream.expired_on)}"
+    has_sug = page.show_suggestions and any(
+        s.source == shown_mod.SUGGESTION_SOURCE for m in ms for s in m.answers.values()
+    )
+    status_tail = (
+        " Guessed on this PC."
+        if p.origin is not None
+        else (" Model suggestions." if has_sug else " No model yet.")
+    )
     g = Glance(
         eyebrow=f"{lead_word} {k} of {n} Moments" if k else "",
         heading=f"{lead_word} {COUNT_WORDS[k - 1]}" if k else "",
         status_bold=f"Not sure about {unsure} of {n} Moments." if unsure else f"Sure about all {n} Moments.",
-        status_tail=" No model yet." if p.origin is None else " Guessed on this PC.",
+        status_tail=status_tail,
         top=top,
         counts_ok=counts_ok,
         gone=None if counts_ok else NO_ACTIVITY.get(state, NO_ACTIVITY["missing"]),
@@ -1115,6 +1140,7 @@ def create_app(
     hourly: bool = True,
     narrator: Any = None,
     cpu_captions: bool = False,
+    show_suggestions: bool = False,
 ) -> FastAPI:
     """The page over ``store``. Page start (expiry, then the rung-0 backfill) runs here, before
     the app is returned; ``hourly`` starts the thread that repeats both every hour while it runs.
@@ -1136,6 +1162,7 @@ def create_app(
         review_ids=load_review_emotes(review_emotes if review_emotes is not None else REVIEW_EMOTES),
         narrator=narrator,
         cpu_captions=cpu_captions,
+        show_suggestions=show_suggestions,
     )
     page.maintain()
 
@@ -1400,6 +1427,9 @@ def create_app(
             return refused(e)
         return Response(status_code=204)
 
+    from . import api as api_mod  # the JSON routes Studio reads (numbers and labels only)
+
+    api_mod.add_routes(app, page)
     return app
 
 

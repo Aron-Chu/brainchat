@@ -31,7 +31,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from typing import Any, Callable
 
 from ..export_format import iso, parse_dt
 from ..page.app import Refused
@@ -144,8 +144,19 @@ def _store(page: Any, *, thread_id: str, now: Any, question: str | None, query: 
     )
 
 
-def submit(page: Any, question: Any, *, thread_id: str | None = None, window_id: str | None = None) -> tuple[str, int]:
-    """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``."""
+def submit(
+    page: Any,
+    question: Any,
+    *,
+    thread_id: str | None = None,
+    window_id: str | None = None,
+    channel: str | None = None,
+    stream_time: bool = False,
+) -> tuple[str, int]:
+    """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``.
+
+    ``channel`` (the stream a caller has on screen; the JSON route sets it) keeps a question that
+    names no channel to that one, as if it had named it. A question that names one keeps its own."""
     started = time.monotonic()
     if not isinstance(question, str) or len(question) > QUESTION_MAX:
         raise Refused(400, f"Not asked: a question is at most {QUESTION_MAX} characters.")
@@ -164,7 +175,7 @@ def submit(page: Any, question: Any, *, thread_id: str | None = None, window_id:
     previous_ids = json.loads(last["result_window_ids_json"]) if last else []
 
     words = time.monotonic()
-    parsed = keywords.parse(text, page.scheme, held, previous=previous, window_id=window_id)
+    parsed = keywords.parse(text, page.scheme, held, previous=previous, window_id=window_id, stream_time=stream_time)
     # a phrase carried from the earlier ask was checked against that ask's question; a new one must
     # appear in this question word for word
     carried = previous.get("phrase") if previous else None
@@ -174,6 +185,10 @@ def submit(page: Any, question: Any, *, thread_id: str | None = None, window_id:
     refused = parsed.refused
     if refused is None and q["intent"] == "cant_answer" and q["reason"] in REFUSALS:
         refused = q["reason"]
+    stream_channel: str | None = None
+    if channel is not None and not refused and not q["channel"] and channel in held.channels:
+        q = q | {"channel": [channel]}
+        stream_channel = channel
 
     wid = window_id
     if not refused and q.get("ref") is not None and wid is None:
@@ -194,6 +209,12 @@ def submit(page: Any, question: Any, *, thread_id: str | None = None, window_id:
             notes["default_reading"] = True
         if parsed.viewers:
             notes["viewers"] = True
+        if stream_channel is not None:
+            notes["stream_channel"] = stream_channel
+        if stream_time:
+            notes["stream_time"] = True
+        if parsed.at_bare_two_part:
+            notes["at_bare_two_part"] = True
     answer = run(page, q, window_id=wid, notes=notes)
     if answer.closest:
         notes["closest"] = True  # the stored ask keeps its Moment; a re-run still says it wasn't at that time
@@ -243,6 +264,10 @@ def edit(page: Any, ask_id: int, toks: list[str], *, drop: str | None = None, ad
         "ignored": checked.ignored,
         "edited": {"added": [t for t in chip if t not in was], "dropped": [t for t in was if t not in chip]},
     }
+    if (stored.get("notes") or {}).get("stream_time"):
+        notes["stream_time"] = True
+    if (stored.get("notes") or {}).get("at_bare_two_part"):
+        notes["at_bare_two_part"] = True
     wid = stored.get("window_id") if q["intent"] in PER_WINDOW else None
     answer = run(page, q, window_id=wid, notes=notes)
     if answer.closest:
@@ -284,12 +309,12 @@ def _addable(page: Any, q: dict[str, Any]) -> list[tuple[str, list[tuple[str, st
     return [(g, opts) for g, opts in groups if opts]
 
 
-def _asked(page: Any, row: dict[str, Any]) -> Asked:
-    """One stored ask, re-run now, with its model parts."""
+def _asked(page: Any, row: dict[str, Any], clock: Callable[[Any], str] | None = None) -> Asked:
+    """One stored ask, re-run now, with its model parts (``clock``: see ``answer.run``)."""
     stored = json.loads(row["query_json"])
     notes = stored.get("notes") or {}
     q = stored["query"]
-    a = run(page, q, window_id=stored.get("window_id"), notes=notes)
+    a = run(page, q, window_id=stored.get("window_id"), notes=notes, clock=clock)
     refused = bool(row["question"] and row["question"].startswith("[refused: "))
     ms = notes.get("ms") or {}
     for key, s in zip(_KEYWORD_MS, a.steps):  # the times stored when it was asked; a re-run is never timed
@@ -309,12 +334,13 @@ def thread(page: Any, thread_id: str) -> list[Asked]:
     return [_asked(page, row) for row in page.store.asks_in_thread(thread_id, page.now())]
 
 
-def one(page: Any, ask_id: int) -> Asked:
-    """One live ask, re-run now (the page script swaps it in after a model step)."""
+def one(page: Any, ask_id: int, *, clock: Callable[[Any], str] | None = None) -> Asked:
+    """One live ask, re-run now (the page script swaps it in after a model step). ``clock`` writes
+    the line's times (``answer.run``); the page leaves it at local clock times."""
     row = page.store.ask(ask_id, page.now())
     if row is None:
         raise Refused(404, "No such ask: it may have expired.")
-    return _asked(page, row)
+    return _asked(page, row, clock=clock)
 
 
 def history(page: Any) -> list[tuple[str, str]]:

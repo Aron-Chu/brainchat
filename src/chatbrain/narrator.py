@@ -335,7 +335,8 @@ _KEYS_HELP = (
     "doing, aimed, feels, tone, spread: label values; a Moment matches when it shows every value asked.",
     "is: not_sure, needs_review, labeled (the owner's own label), has_cause (a cause note), has_text (chat text kept).",
     "emote, channel: only names the schema lists. phrase: words quoted in the question, word for word.",
-    "time: last_stream, 24h (today), 7d (this week), 14d, all. at: a clock time HH:MM. min_posters: at least"
+    "time: last_stream, 24h (today), 7d (this week), 14d, all. at: a clock time HH:MM or stream time H:MM:SS"
+    " (e.g. 21:14, 1:42:00, 0:41:20). min_posters: at least"
     " that many posters joining. sort: posters, lines, rate, newest, oldest, least_sure. limit: 1-20.",
     "ref: the Nth row of the previous answer (\"the 2nd one\"). about: the question a count is about (doing,"
     " aimed_at, feeling, tone). by: value, channel, stream, period (this time vs the rest) or day.",
@@ -352,8 +353,9 @@ _RULES = (
     "Use only values the schema allows. Never invent a channel or an emote.",
     "BrainChat speaks about chat as a crowd. Questions about who someone is, a person's traits, one message,"
     " speaking as the streamer or sending anything are cant_answer with that reason.",
-    "What happened on stream (a boss, a sponsor, viewers) is cant_answer with reason on_stream; keep any"
-    " labels and times the question names.",
+    "Asking what happened at a time without naming an on-stream event (\"what happened at 1:42:00?\") is"
+    " moment_detail with at. Asking about something on stream (a boss, a sponsor, gameplay, viewers, why"
+    " chat reacted) is cant_answer with reason on_stream; keep any labels and times the question names.",
     "A vague question (\"was it good?\") is a count about doing by value over the last stream.",
     "A follow-up returns the whole new query: keep what the user didn't change and set follow_up to refine;"
     " a question about one row of the previous answer sets ref and follow_up about_result.",

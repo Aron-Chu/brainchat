@@ -646,6 +646,8 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
 class GatewayNarrator:
     """OpenAI-compatible ModelGateway narrator with live recent-model selection and failover."""
 
+    provider: str = "modelgateway"
+
     def __init__(
         self,
         api_key: str | None,

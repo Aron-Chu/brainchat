@@ -187,6 +187,7 @@ class Scope:
     stream_id: str | None = None  # the stream "last stream" means, when the query says so
     instants: list[datetime] = field(default_factory=list)  # "at": the clock time on each date in reach
     period: bool = False  # ``cur`` marks the query's time range; the rest of the scope is "before"
+    at_fallback: tuple[str, str] | None = None  # ("1:42", "1:42:00") when bare M:SS fell back to H:MM:00
 
     def rows(self, ro: ReadOnly, select: str, params: Sequence[Any] = (), cap: int | None = None) -> list[tuple]:
         return ro.rows(self.sql + "\n" + select, [*self.params, *params], cap)
@@ -280,6 +281,7 @@ def scope(
 
     # "at": clock time on each local date in reach, or stream offset (H:MM:SS / M:SS), give or take AT_SLACK
     found: list[datetime] = []
+    at_fallback: tuple[str, str] | None = None
     at = query.get("at")
     if at:
         span_rows = ro.rows(
@@ -327,6 +329,7 @@ def scope(
                             )
                             if not has_primary and has_alt:
                                 found = hm_insts
+                                at_fallback = (f"{m}:{s:02d}", f"{m}:{s:02d}:00")
                 else:
                     found = clock_insts if _in_any_span(clock_insts) else (off_insts if _in_any_span(off_insts) else clock_insts)
             else:
@@ -426,7 +429,7 @@ scored AS (
            (k.keep AND NOT ({all_match}) AND {no_clash} AND ({any_null})) AS maybe
     FROM kept k
 )"""
-    return Scope(sql, [*cte_params, *sel_p, *where_p, *keep_p], stream_id, found, period)
+    return Scope(sql, [*cte_params, *sel_p, *where_p, *keep_p], stream_id, found, period, at_fallback)
 
 
 def like_pattern(phrase: str) -> str:

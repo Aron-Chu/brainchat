@@ -103,6 +103,8 @@ class State:
 class Narrator:
     """The local model behind asking: step 1 reads a question, step 2 writes a caption."""
 
+    provider: str = "ollama"
+
     def __init__(self, client: httpx.Client, model: str = DEFAULT_MODEL) -> None:
         self.client = client
         self.model = model

@@ -152,6 +152,7 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         "rev": world_rev(page),
         "made_up": p.made_up,
         "model": page.narrator is not None,
+        "model_provider": getattr(page.narrator, "provider", "ollama") if page.narrator is not None else "none",
         "model_name": page.narrator.model if page.narrator is not None else None,
         "streams": out,
     }

@@ -52,7 +52,7 @@ from ..page import app as app_mod
 PROVIDER_ERRORS = (ollama.OllamaError, GatewayError)
 from ..page.app import Refused
 from . import query as q_mod
-from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _size, ms_of, run
+from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _size, at_read_note, ms_of, run
 
 log = logging.getLogger("chatbrain.ask")
 
@@ -121,18 +121,38 @@ def _fix(problem: str | None, model: str) -> tuple[str, str | None, str] | None:
     }.get(problem or "")
 
 
+LOC_LOCAL = "Runs on this PC. Numbers come from stored labels and counts."
+LOC_GATEWAY = (
+    "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption."
+    " Numbers come from stored labels and counts."
+)
+
+
+def _provider(nr: Any) -> str:
+    return getattr(nr, "provider", "ollama") if nr is not None else "none"
+
+
 def dock(page: Any) -> dict[str, Any]:
     """What the dock says about the model: the amber banner only on a fallback (with its fix),
     and the CPU line when the model runs there."""
     nr = page.narrator
+    prov = _provider(nr)
+    loc = LOC_GATEWAY if prov == "modelgateway" else LOC_LOCAL
     if nr is None:  # ``page --no-model``: 10b's banner
-        return {"banner": True, "head": HEAD_OFF, "body": BODY, "fix": None, "slow": None}
+        return {"banner": True, "head": HEAD_OFF, "body": BODY, "fix": None, "slow": None, "provider": prov, "loc": loc}
     st = nr.state()
     if not st.ok:
-        head = HEAD_TIMEOUT if st.problem == "timeout" else HEAD_OFF
-        return {"banner": True, "head": head, "body": BODY, "fix": _fix(st.problem, nr.model), "slow": None}
+        if prov == "modelgateway":
+            head = (
+                "Asking is limited: ModelGateway didn't answer in time."
+                if st.problem == "timeout"
+                else "Asking is limited: ModelGateway isn't ready."
+            )
+        else:
+            head = HEAD_TIMEOUT if st.problem == "timeout" else HEAD_OFF
+        return {"banner": True, "head": head, "body": BODY, "fix": _fix(st.problem, nr.model), "slow": None, "provider": prov, "loc": loc}
     slow = SLOW_DOCK + ("" if page.cpu_captions else CAPTIONS_OFF) if st.cpu else None
-    return {"banner": False, "head": None, "body": None, "fix": None, "slow": slow}
+    return {"banner": False, "head": None, "body": None, "fix": None, "slow": slow, "provider": prov, "loc": loc}
 
 
 # --- what an ask waits on --------------------------------------------------------------------------
@@ -356,6 +376,10 @@ def _refined(
     a = run(page, q, window_id=wid, notes=new)
     if a.closest:
         new["closest"] = True
+    if a.at_read_as:
+        new["at_read_as"] = list(a.at_read_as)
+    elif notes.get("at_read_as") and q.get("at") == notes["at_read_as"][1]:
+        new["at_read_as"] = list(notes["at_read_as"])
     done: dict[str, Any] = {"stage": "done", "read": "refined"}
     if wants_words(a, new):
         if _captions_on(page, st):
@@ -596,6 +620,7 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
         return
     a = asked.answer
     nr = page.narrator
+    asked.provider = _provider(nr)
     stage = m.get("stage")
     read, cap = m.get("read"), m.get("caption")
     ms = notes.get("ms") or {}
@@ -626,7 +651,10 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
         if (ci is not None and made.get("facts") == ci.facts and made.get("cites") == ci.cites
                 and msgs is not None and page.store.holds_messages(msgs)):  # fmt: skip
             a.steps.append(Step(WROTE, "done", ms_of(ms.get("caption"))))
-            asked.caption = _parts(row["summary"], ci.cites)
+            parts = _parts(row["summary"], ci.cites)
+            if notes.get("at_read_as"):
+                parts = [at_read_note(notes["at_read_as"]) + " ", *parts]
+            asked.caption = parts
         else:
             asked.no_caption = STALE
     elif cap in NO_CAPTION:

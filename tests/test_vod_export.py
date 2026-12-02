@@ -560,3 +560,132 @@ def test_gql_retries_transient_errors_and_flags_comment_cap() -> None:
     )
     assert res_cap.comments_read == 10
     assert res_cap.truncated is True
+
+
+# --- 7. Live-fetch failure hardening (mocked HTTP only: 403, 429, shape, age, mid-fetch drop) ----
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_fragment"),
+    [
+        ("403_meta", "HTTP 403"),
+        ("403_comments", "HTTP 403"),
+        ("429_exhausted", "HTTP 429"),
+        ("shape_meta", "unexpected response shape"),
+        ("shape_comments_missing", "unexpected response shape"),
+        ("shape_comments_nodes", "unexpected response shape"),
+        ("shape_comments_page2", "unexpected response shape"),
+        ("too_new", "less than 1 hour ago"),
+        ("too_old", "more than 14 days ago"),
+        ("halfway_drop", "request failed"),
+        ("halfway_stalled_cursor", "stopped halfway"),
+    ],
+)
+def test_export_vod_live_fetch_failures_print_one_plain_line_no_chat_no_partial_file(
+    case: str,
+    expect_fragment: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every mocked live-fetch failure prints 1 plain line, leaks no chat, and leaves no partial file."""
+    sentinel = "SECRET_CHAT_SENTINEL_991"
+    fake_login = "secretlogin991"
+    now = datetime.now(timezone.utc)
+    if case == "too_new":
+        started_at = now - timedelta(minutes=40)
+        duration_s = 1200  # ended 20 min ago (< 1 h)
+    elif case == "too_old":
+        started_at = now - timedelta(days=16)
+        duration_s = 1200  # ended > 14 days ago
+    else:
+        started_at = now - timedelta(hours=3)
+        duration_s = 1200
+
+    meta_ok = {
+        "data": {
+            "video": {
+                "id": "999000111",
+                "title": "Test VOD",
+                "createdAt": export_format.iso(started_at),
+                "lengthSeconds": duration_s,
+                "language": "en",
+                "owner": {"id": "12345", "login": "fakechan01"},
+            }
+        }
+    }
+    page1_edge = {
+        "cursor": "cur-p1",
+        "node": {
+            "id": "cid-p1-1",
+            "contentOffsetSeconds": 60,
+            "commenter": {"id": "uid-991", "login": fake_login, "displayName": fake_login},
+            "message": {"body": sentinel, "fragments": [{"text": sentinel}]},
+        },
+    }
+    comment_calls = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        is_comments = body.get("operationName") == "VideoCommentsByOffsetOrCursor"
+        if not is_comments:
+            if case == "403_meta":
+                return httpx.Response(403, json={"error": "Forbidden", "message": sentinel})
+            if case == "429_exhausted":
+                return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "rate limit"})
+            if case == "shape_meta":
+                return httpx.Response(200, json={"payload": {"vod": "renamed"}})
+            return httpx.Response(200, json=meta_ok)
+
+        comment_calls[0] += 1
+        if case == "403_comments":
+            return httpx.Response(403, json={"error": "Forbidden", "message": sentinel})
+        if case == "shape_comments_missing":
+            return httpx.Response(200, json={"data": {"video": {"chatMessages": []}}})
+        if case == "shape_comments_nodes":
+            return httpx.Response(
+                200,
+                json={"data": {"video": {"comments": {"edges": [{"item": {"text": sentinel}}], "pageInfo": {"hasNextPage": False}}}}},
+            )
+        if case == "shape_comments_page2":
+            if comment_calls[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={"data": {"video": {"comments": {"edges": [page1_edge], "pageInfo": {"hasNextPage": True}}}}},
+                )
+            return httpx.Response(200, json={"data": {"video": {"comments": {"items": []}}}})
+        if case == "halfway_drop":
+            if comment_calls[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={"data": {"video": {"comments": {"edges": [page1_edge], "pageInfo": {"hasNextPage": True}}}}},
+                )
+            raise httpx.ReadError("connection dropped mid-fetch")
+        if case == "halfway_stalled_cursor":
+            return httpx.Response(
+                200,
+                json={"data": {"video": {"comments": {"edges": [page1_edge], "pageInfo": {"hasNextPage": True}}}}},
+            )
+        return httpx.Response(500)
+
+    monkeypatch.setattr(cli, "_twitch_transport", lambda: httpx.MockTransport(handler))
+    monkeypatch.setattr(cli, "_emote_transport", _empty_emote_transport)
+    monkeypatch.setattr(vod_export.time, "sleep", lambda _s: None)
+
+    out_dir = tmp_path / "out"
+    out_file = out_dir / "vod.json"
+    rc = cli.main(["export-vod", "999000111", "--out", str(out_file)])
+    cap = capsys.readouterr()
+
+    assert rc == 1
+    assert cap.err == ""
+    lines = [ln for ln in cap.out.splitlines() if ln.strip()]
+    assert len(lines) == 1, f"expected 1 plain line, got: {lines!r}"
+    assert lines[0].startswith("export-vod: ")
+    assert expect_fragment in lines[0]
+    assert sentinel not in cap.out and sentinel not in cap.err
+    assert fake_login not in cap.out and fake_login not in cap.err
+    assert not out_file.exists()
+    assert not out_dir.exists() or list(out_dir.iterdir()) == []
+    if case in ("too_new", "too_old"):
+        assert comment_calls[0] == 0  # fails fast before fetching comments

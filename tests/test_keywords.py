@@ -332,3 +332,36 @@ def test_stream_offset_times_and_end_of_stream(world):
     assert start_q.query["sort"] == "oldest"
     assert start_q.query["time"] == "last_stream"
     assert start_q.leftover == []
+
+
+def test_content_end_and_opening_questions_not_sent_to_first_or_last_moment(world):
+    # Content questions using "ending", "the end", "opening", "the beginning", or "at the end of <content>"
+    # must NOT be hijacked into moment_detail sorted newest/oldest.
+    for q in (
+        "what did chat think of the ending",
+        "did chat like the ending",
+        "what did chat think of the end",
+        "what was chat doing at the end of the game",
+    ):
+        got = parse(world, q)
+        assert got.query["sort"] != "newest", f"{q!r} unexpectedly sorted newest"
+        assert got.query["intent"] != "moment_detail", f"{q!r} unexpectedly sent to moment_detail"
+
+    for q in (
+        "how did chat react to the opening",
+        "was chat hyped for the opening",
+        "what did chat think of the beginning",
+        "what happened at the start of the movie",
+    ):
+        got = parse(world, q)
+        assert got.query["sort"] != "oldest", f"{q!r} unexpectedly sorted oldest"
+        assert got.query["intent"] != "moment_detail", f"{q!r} unexpectedly sent to moment_detail"
+
+    assert parse(world, "did chat like the ending").query["intent"] == "count"
+    assert parse(world, "was chat hyped for the opening").query["doing"] == ["cheering"]
+
+    # Explicit stream-boundary phrasing still routes to last/first Moment
+    assert parse(world, "what was chat doing at the end").query["sort"] == "newest"
+    assert parse(world, "what was chat doing at the end of the stream").query["sort"] == "newest"
+    assert parse(world, "what happened near the beginning").query["sort"] == "oldest"
+    assert parse(world, "what happened at the start of the stream").query["sort"] == "oldest"

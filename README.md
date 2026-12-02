@@ -4,13 +4,23 @@ BrainChat is a small local model that says what Twitch chat is doing around a
 StreamPulse Moment: what chat is doing, who it is aimed at, how chat feels and the
 tone, or "not sure" with a reason.
 
-It runs locally only, on 127.0.0.1. This repo ships made-up data only. The code is under the Apache License 2.0 (see License below).
+All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or local Ollama) nothing leaves this PC; opt-in ModelGateway (`--provider modelgateway`) and public Twitch VOD export (`export-vod`) are documented below. This repo ships made-up data only. The code is under the Apache License 2.0 (see License below).
 
 - Made-up data only: the tests and the demo build their own fake chat (channels
   `fakechanNN`, speakers `s<N>`, emote IDs `fake-<name>`). No real chat, labels,
   exports or models are included.
-- Local only: nothing talks to a hosted AI service, and every service binds to
-  `127.0.0.1`.
+- Loopback services and explicit outbound hosts: every BrainChat service binds to
+  `127.0.0.1` only. With `--no-model` or local Ollama, nothing talks to a hosted AI
+  service. By owner decision (2 Dec 2026), two opt-in commands may send chat to
+  ModelGateway (`https://www.modelgateway.co`), and to no other hosted AI service:
+  - `suggest --provider modelgateway`: sends each window's chat lines (speakers
+    rewritten as `s1`…, never real names or IDs) and counts.
+  - `page --provider modelgateway`: sends the typed question (plus query schema and
+    previous-row refs, no chat text) to refine filters, and up to 5 evidence chat lines
+    (no speakers) plus numbered facts for each caption.
+  - `export-vod <VOD>`: reads public Twitch VOD metadata and chat from
+    `https://gql.twitch.tv/gql` (plus optional 7TV/BTTV/FFZ emote catalogs unless
+    `--no-third-party-emotes` is set; `--from-json` makes no network calls).
 - Quick check: `uv sync`, then `uv run pytest -q` (CPU only; Ollama and Label Studio are
   faked in the tests).
 - Tested on Windows.
@@ -42,6 +52,8 @@ to private design notes that are not part of this repo.
 3. Put export files and deletion-check files in `<data>/inbox/`, then:
 
    ```
+   uv run chatbrain export-vod <VOD_ID_OR_URL> [--out PATH | --import] [--no-third-party-emotes]
+   uv run chatbrain export-vod --from-json <VOD.json> [--out PATH | --import]
    uv run chatbrain import        # imports every export in the inbox, then deletes it
    uv run chatbrain window-list   # writes <data>/window-list.json for the server's check script
    uv run chatbrain deletions     # applies the check files in the inbox; shows the freshness gate
@@ -51,9 +63,13 @@ to private design notes that are not part of this repo.
    uv run chatbrain pick-rare WINDOW_ID...          # marks windows picked on purpose for rare values
    ```
 
-   Every command runs expiry first and prints counts and status only. `--data-dir PATH`
-   overrides `CHATBRAIN_DATA` for one run; `expire --now ISO` sets the clock for checks
-   on made-up data.
+   `export-vod` builds a strict `chatbrain-export/2` file from a public Twitch VOD (reading
+   `https://gql.twitch.tv/gql` plus optional 7TV/BTTV/FFZ emote catalogs on `7tv.io`,
+   `api.betterttv.net` and `api.frankerfacez.com`) or from a local VOD JSON (`--from-json`,
+   no network calls). It strips commenter IDs, logins and display names per window (`s1`…,
+   `@mentions` rewritten to `@s<N>` or `@user`) before writing. Every command runs expiry
+   first and prints counts and status only. `--data-dir PATH` overrides `CHATBRAIN_DATA`
+   for one run; `expire --now ISO` sets the clock for checks on made-up data.
 
 4. Label Studio runs in Docker on `127.0.0.1:14610` only, with its files in
    `<data>/labelstudio`. Start Docker Desktop, then from this folder (with
@@ -93,11 +109,17 @@ to private design notes that are not part of this repo.
    ```
    uv run chatbrain assign --seed S                        # suggestions need suggested windows
    uv run chatbrain suggest --limit 20 [--model qwen3:8b]  # one row per window: answers or an error code
+   uv run chatbrain suggest --provider modelgateway [--all-moments] --limit 20
+   uv run chatbrain gateway-models [--probe]               # inspect ModelGateway recent-model health
    uv run chatbrain ls-push --kind suggested --limit 20    # suggested windows go out with their suggestion
    ```
 
-   `suggest` prints how many rows it recorded, the time per window and the totals by
-   error code. Time per window on this PC: not measured yet (first live run).
+   With `--provider modelgateway` (requires `MODELGATEWAY_API_KEY`, owner-only on real chat),
+   `suggest` sends each window's anonymized chat lines (`s1: ...`, up to 200 sampled lines
+   for very busy windows) and counts to `https://www.modelgateway.co` — never real names,
+   logins, channel, stream ID or window ID. `suggest` prints how many rows it recorded, the
+   time per window and the totals by error code. Time per window on this PC: not measured
+   yet (first live run).
 
 6. Train a rung from scratch on the labels still held:
 
@@ -152,10 +174,17 @@ to private design notes that are not part of this repo.
    keeps the keyword answer. When the model isn't usable, an amber banner says how to fix it.
 
    ```
-   uv run chatbrain page --no-model       # keyword answers only, no local model steps
+   uv run chatbrain page --no-model       # keyword answers only, no model steps (nothing leaves this PC)
    uv run chatbrain page --model qwen3:14b --cpu-captions
-   uv run chatbrain ask-eval              # how well the local model reads the 60 test questions
+   uv run chatbrain page --provider modelgateway [--show-suggestions]
+   uv run chatbrain ask-eval [--provider modelgateway]    # how well the model reads the 60 test questions
    ```
+
+   With `page --provider modelgateway` (requires `MODELGATEWAY_API_KEY`, owner-only on real
+   chat), Step 1 sends your question, query schema and previous-row refs (no chat text) to
+   `https://www.modelgateway.co`, and Step 2 sends numbered facts plus up to 5 evidence chat
+   lines (no speakers) for each caption. `--show-suggestions` lets the page and `/api/v1`
+   Studio bridge display stored teacher suggestions where no owner label or local model exists.
 
 8. Run the whole loop on made-up chat:
 
@@ -211,16 +240,19 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/lstudio/client.py`: the loopback-only Label Studio client (projects, imports, exports, deletes, compaction) and `.env` loading.
 - `src/chatbrain/lstudio/sync.py`: push, pull with provenance, and adoption of tasks the store lost track of.
 - `src/chatbrain/ollama.py`: the one gate in front of Ollama: a loopback-only client with no proxies or redirects, and the 0.31.2 version check.
+- `src/chatbrain/gateway.py`: ModelGateway (`https://www.modelgateway.co` only) recent-model selector, live health ranker, probe and failover narrator (`--provider modelgateway`).
+- `src/chatbrain/vod_export.py`: privacy-hardened public Twitch VOD exporter (`https://gql.twitch.tv/gql` + optional 7TV/BTTV/FFZ emote catalogs, or `--from-json`) producing validated `chatbrain-export/2` files.
 - `src/chatbrain/teacher.py`: teacher suggestions: the JSON schema, the prompt, reading the reply, and the batch over suggested windows.
 - `src/chatbrain/features.py`: model inputs: counted numbers and emote-ID counts (rung 0), one document per window (rung 1).
 - `src/chatbrain/metrics.py`: Wilson intervals, per-question reports, label reading and the owner's own repeat consistency.
 - `src/chatbrain/train.py`: rungs 0-1: the dataset, grouped splits, one head per question, thresholds, reports and evidence.
 - `src/chatbrain/manifest.py`: model files and manifests, retiring, which model answers each question, and stored predictions.
 - `src/chatbrain/page/shown.py`: what the page shows per question: the owner's latest label, else the answering model's prediction at or over its threshold, else "not sure" with a reason; the rung-0 backfill.
+- `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (numbers and labels only, stream-offset times).
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
-- `src/chatbrain/cli.py`: the `chatbrain` command (`import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `train`, `page`, `ask-eval`, `demo`).
+- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`).
 - `compose.yaml`: Label Studio 1.23.2 on `127.0.0.1:14610`, telemetry off.
 - `docs/LABELING_GUIDE.md`: the labeling guide (`cb_guide_2026_11_06_v1`); its definitions equal `labels_v1.json` `help`.
 - `docs/decisions.md`: the builder's calls, one line per choice the spec leaves open.

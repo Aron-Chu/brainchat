@@ -277,8 +277,20 @@ def _post_gql(
             if delay > 0:
                 sleep(delay)
             continue
+        if r.status_code in (401, 403):
+            raise VodExportError(
+                f"Twitch refused the {label} request (HTTP {r.status_code}); the VOD may be subscriber-only or restricted"
+            )
+        if r.status_code == 429:
+            raise VodExportError(
+                f"Twitch rate-limited the {label} request (HTTP 429); try again in a few minutes"
+            )
         raise VodExportError(f"Twitch GQL {label} answered HTTP {r.status_code}")
     if last_resp is not None:
+        if last_resp.status_code == 429:
+            raise VodExportError(
+                f"Twitch rate-limited the {label} request (HTTP 429); try again in a few minutes"
+            )
         raise VodExportError(f"Twitch GQL {label} answered HTTP {last_resp.status_code}")
     raise VodExportError(f"Twitch GQL {label} request failed ({type(last_exc).__name__ if last_exc else 'error'})")
 
@@ -304,7 +316,14 @@ def fetch_vod_metadata(
         doc = r.json()
     except ValueError:
         raise VodExportError("Twitch GQL metadata returned invalid JSON") from None
-    video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        raise VodExportError("Twitch GQL metadata returned an unexpected response shape")
+    if doc.get("errors"):
+        raise VodExportError("Twitch GQL metadata returned an error")
+    data = doc.get("data")
+    if not isinstance(data, dict) or "video" not in data:
+        raise VodExportError("Twitch GQL metadata returned an unexpected response shape")
+    video = data.get("video")
     if not isinstance(video, dict):
         raise VodExportError(f"Twitch VOD {vod_id} was not found or is not public")
     owner = video.get("owner") if isinstance(video.get("owner"), dict) else {}
@@ -354,6 +373,7 @@ def _fetch_vod_comments(
     offset_s = 0
     last_offset_s = 0
     seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
     comments: list[RawComment] = []
     truncated = False
 
@@ -380,7 +400,9 @@ def _fetch_vod_comments(
             doc = r.json()
         except ValueError:
             raise VodExportError("Twitch GQL comments returned invalid JSON") from None
-        errors = doc.get("errors") if isinstance(doc, dict) else None
+        if not isinstance(doc, dict):
+            raise VodExportError("Twitch GQL comments returned an unexpected response shape")
+        errors = doc.get("errors")
         if _is_integrity_error(errors):
             if use_cursor:
                 use_cursor = False
@@ -391,15 +413,20 @@ def _fetch_vod_comments(
         if errors:
             raise VodExportError("Twitch GQL returned an error while fetching VOD comments")
 
-        video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) else None
-        cobj = (video or {}).get("comments") if isinstance(video, dict) else None
+        data = doc.get("data")
+        video = data.get("video") if isinstance(data, dict) else None
+        cobj = video.get("comments") if isinstance(video, dict) else None
         edges = cobj.get("edges") if isinstance(cobj, dict) else None
-        if not isinstance(edges, list) or not edges:
+        if not isinstance(edges, list):
+            raise VodExportError("Twitch GQL comments returned an unexpected response shape")
+        if not edges:
             break
 
         page_cursor: str | None = None
         stop_by_time = False
         hit_cap = False
+        saw_valid_node = False
+        added_on_page = 0
         for idx, edge in enumerate(edges):
             if not isinstance(edge, dict):
                 continue
@@ -409,10 +436,11 @@ def _fetch_vod_comments(
             if not isinstance(node, dict):
                 continue
             cid = str(node.get("id") or "").strip()
-            if not cid or cid in seen_ids:
-                continue
             off = node.get("contentOffsetSeconds")
-            if type(off) not in (int, float) or off < 0:
+            if not cid or type(off) not in (int, float) or off < 0:
+                continue
+            saw_valid_node = True
+            if cid in seen_ids:
                 continue
             off_ms = int(round(float(off) * 1000.0))
             last_offset_s = max(last_offset_s, int(off))
@@ -427,12 +455,15 @@ def _fetch_vod_comments(
             text, emotes = _extract_fragments(msg_obj)
             seen_ids.add(cid)
             comments.append(RawComment(cid, off_ms, ckey, clogin, text, emotes))
+            added_on_page += 1
             if len(comments) >= max_comments:
                 has_next_page = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
                 if idx + 1 < len(edges) or has_next_page:
                     hit_cap = True
                 break
 
+        if not saw_valid_node:
+            raise VodExportError("Twitch GQL comments returned an unexpected response shape (unreadable comment nodes)")
         if stop_by_time:
             break
         if len(comments) >= max_comments:
@@ -442,9 +473,14 @@ def _fetch_vod_comments(
         if not has_next:
             break
         if page_cursor:
+            if page_cursor in seen_cursors:
+                raise VodExportError("Twitch GQL comments stopped halfway (pagination made no progress)")
+            seen_cursors.add(page_cursor)
             use_cursor = True
             cursor = page_cursor
         else:
+            if added_on_page == 0:
+                raise VodExportError("Twitch GQL comments stopped halfway (pagination made no progress)")
             use_cursor = False
             offset_s = last_offset_s + 1
 
@@ -888,6 +924,28 @@ def _anonymize_window(
     )
 
 
+def _validate_vod_window(
+    meta: VodMeta,
+    *,
+    now: datetime,
+    max_seconds: int | None = None,
+) -> tuple[datetime, int, datetime]:
+    """Validate VOD duration and age window; returns ``(exported_at, duration_s, ended_at)``."""
+    if now.utcoffset() is None:
+        raise VodExportError("now must be timezone-aware")
+    exported_at = now.astimezone(timezone.utc)
+    duration_s = min(meta.duration_s, max_seconds) if max_seconds else meta.duration_s
+    duration_s = min(duration_s, MAX_ACTIVITY_BINS * ACTIVITY_BIN_S)
+    if duration_s < 120:
+        raise VodExportError("VOD duration must be at least 120 seconds")
+    ended_at = meta.started_at + timedelta(seconds=duration_s)
+    if ended_at > exported_at - MIN_MESSAGE_AGE:
+        raise VodExportError("VOD ended less than 1 hour ago; wait until moderation has landed")
+    if ended_at + MAX_TEXT_LIFETIME <= exported_at:
+        raise VodExportError("VOD ended more than 14 days ago; BrainChat expires chat text after 14 days")
+    return exported_at, duration_s, ended_at
+
+
 def build_vod_export(
     meta: VodMeta,
     comments: Sequence[RawComment],
@@ -902,9 +960,6 @@ def build_vod_export(
     truncated: bool = False,
 ) -> VodExportResult:
     """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments."""
-    if now.utcoffset() is None:
-        raise VodExportError("now must be timezone-aware")
-    exported_at = now.astimezone(timezone.utc)
     if language is not None:
         meta = VodMeta(
             vod_id=meta.vod_id,
@@ -915,17 +970,7 @@ def build_vod_export(
             language=_clean_language(language, meta.language),
             owner_id=meta.owner_id,
         )
-
-    duration_s = min(meta.duration_s, max_seconds) if max_seconds else meta.duration_s
-    duration_s = min(duration_s, MAX_ACTIVITY_BINS * ACTIVITY_BIN_S)
-    if duration_s < 120:
-        raise VodExportError("VOD duration must be at least 120 seconds")
-
-    ended_at = meta.started_at + timedelta(seconds=duration_s)
-    if ended_at > exported_at - MIN_MESSAGE_AGE:
-        raise VodExportError("VOD ended less than 1 hour ago; wait until moderation has landed")
-    if ended_at + MAX_TEXT_LIFETIME <= exported_at:
-        raise VodExportError("VOD ended more than 14 days ago; BrainChat expires chat text after 14 days")
+    exported_at, duration_s, ended_at = _validate_vod_window(meta, now=now, max_seconds=max_seconds)
 
     text_expires_at = min(ended_at + MAX_TEXT_LIFETIME, exported_at + MAX_TEXT_LIFETIME)
     activity = build_activity(meta, comments, duration_s=duration_s)
@@ -1016,6 +1061,8 @@ def export_vod(
             meta = fetch_vod_metadata(
                 client, vod_id, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
             )
+            # Fail fast on VOD age/duration before fetching comments or third-party emotes.
+            _validate_vod_window(meta, now=now, max_seconds=max_seconds)
             comments, truncated = _fetch_vod_comments(
                 client,
                 vod_id,

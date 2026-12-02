@@ -313,6 +313,24 @@ class Parsed:
     at_bare_two_part: bool = False  # Studio bare H:MM (e.g. "1:42") that may mean 1:42:00 if 0:01:42 has no match
 
 
+_BARE_BOUNDARY = frozenset({
+    ("at", "the", "end"),
+    ("near", "the", "end"),
+    ("towards", "the", "end"),
+    ("toward", "the", "end"),
+    ("at", "the", "start"),
+    ("at", "the", "beginning"),
+    ("near", "the", "start"),
+    ("near", "the", "beginning"),
+})
+
+
+def _mean_context_skip(m: Match, toks: list[str]) -> bool:
+    """True when a bare 'at the end'/'at the start' is followed by 'of <non-stream>' (e.g. 'at the end of the game')."""
+    end_idx = m.pos + len(m.words)
+    return m.words in _BARE_BOUNDARY and end_idx < len(toks) and toks[end_idx] == "of"
+
+
 _MEAN_QUESTION = re.compile(r"\b(?:what|whats)\b.*\bmean|\bmeaning of\b|\bstands? for\b")
 
 
@@ -386,7 +404,8 @@ def parse(
             elif kind == "time":
                 time = time or tag[1]
             elif kind == "sort":
-                sort = sort or tag[1]
+                if not _mean_context_skip(m, toks):
+                    sort = sort or tag[1]
             elif kind == "intent":
                 intents.setdefault(tag[1], m.pos)
             elif kind == "about":

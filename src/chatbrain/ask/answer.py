@@ -90,6 +90,7 @@ class Answer:
     made_up: bool = False
     refused: str | None = None
     closest: bool = False  # the asked time had no Moment within 5 min; kept with the ask so a re-run says so
+    at_read_as: tuple[str, str] | None = None  # ("1:42", "1:42:00") when bare M:SS fell back to H:MM:00
     how: str | None = None  # "keywords" when the local model step fell back (Task 10c)
 
     @property
@@ -245,6 +246,13 @@ def _maybe(a: Answer) -> None:
         a.more = f"+{a.maybe} more where BrainChat isn't sure."
 
 
+def at_read_note(pair: Sequence[str]) -> str:
+    """Plain note shown when a bare two-part time like 1:42 was read as 1:42:00."""
+    orig, resolved = pair[0], pair[1]
+    m, s = (int(x) for x in orig.split(":"))
+    return f"Read {orig} as {resolved} (no Moment near 0:{m:02d}:{s:02d})."
+
+
 def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     q = a.query
     sc = ctx.scope(q)
@@ -252,6 +260,9 @@ def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     a.ids, a.total, a.maybe, a.scope_n = f.ids, f.total, f.maybe, f.scope_n
     ms = ctx.moments(f.ids)
     a.line = [_list_line(a.total, ms, q["sort"], ctx.clock)]
+    if sc.at_fallback:
+        a.at_read_as = sc.at_fallback
+        a.line.insert(0, at_read_note(sc.at_fallback))
     if q["intent"] == "top_moments" and ms:
         a.line.append(f"Cause: {ms[0].cause.note}" if ms[0].cause else "Cause unknown: no cause note.")
         values = [_value(m.win, q["sort"]) for m in ms]
@@ -292,6 +303,10 @@ def _one_window(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> Any | None:
             a.window_id = None
         elif notes.get("closest") and q.get("at"):
             a.line, a.closest = [f"No Moment at {q['at']}; this is the closest."], True
+        elif notes.get("at_read_as"):
+            pair = notes["at_read_as"]
+            a.at_read_as = (pair[0], pair[1])
+            a.line = [at_read_note(pair)]
         return found[0] if found else None
     sc = ctx.scope(q, use_at=False)
     a.scope_n = sql_mod.found(ctx.ro, sc, "posters", 0).scope_n
@@ -300,6 +315,9 @@ def _one_window(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> Any | None:
         a.line = [f"No Moment near {q['at']}." if q.get("at") else "No Moments in reach."]
         return None
     m = ctx.moments(ids)[0]
+    if sc.at_fallback:
+        a.at_read_as = sc.at_fallback
+        a.line = [at_read_note(sc.at_fallback)]
     if sc.instants:
         gap = min(abs((m.win.anchor - t).total_seconds()) for t in sc.instants)
         if gap > sql_mod.AT_SLACK.total_seconds():

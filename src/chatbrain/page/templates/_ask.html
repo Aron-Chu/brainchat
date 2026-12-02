@@ -26,7 +26,7 @@
 <span class="chip st"><s>{{ c.text }}</s></span>
 {% endif %}
 {% endfor %}
-{% if x.refined %}<span class="bd" data-state="model">refined by the local model</span>{% endif %}
+{% if x.refined %}<span class="bd" data-state="model">{% if x.provider == 'modelgateway' %}refined by ModelGateway{% else %}refined by the local model{% endif %}</span>{% endif %}
 {% if x.addable %}
 <select class="cha" name="add" aria-label="Add a filter"><option value="">add…</option>{% for g, opts in x.addable %}<optgroup label="{{ g }}">{% for tok, text in opts %}<option value="{{ tok }}">{{ text }}</option>{% endfor %}</optgroup>{% endfor %}</select><button class="chip add" type="submit" aria-label="Add the filter">+</button>
 {% endif %}
@@ -73,9 +73,9 @@
    skeleton while step 2 waits, or one muted line saying why there is none. #}
 {% macro caption(x) %}
 {% if x.caption %}
-<div class="cap"><span class="bd" data-state="model">local narrator</span><p>{% for p in x.caption %}{% if p is string %}{{ p }}{% else %}<a class="cite" href="{{ moment_url(p[1]) }}" data-open>[{{ p[0] }}]</a>{% endif %}{% endfor %}</p></div>
+<div class="cap"><span class="bd" data-state="model">{% if x.provider == 'modelgateway' %}ModelGateway narrator{% else %}local narrator{% endif %}</span><p>{% for p in x.caption %}{% if p is string %}{{ p }}{% else %}<a class="cite" href="{{ moment_url(p[1]) }}" data-open>[{{ p[0] }}]</a>{% endif %}{% endfor %}</p></div>
 {% elif x.skeleton %}
-<div class="cap" data-wait hidden><span class="bd" data-state="model">local narrator</span><span class="skl" role="img" aria-label="Caption still writing"><i></i><i></i></span></div>
+<div class="cap" data-wait hidden><span class="bd" data-state="model">{% if x.provider == 'modelgateway' %}ModelGateway narrator{% else %}local narrator{% endif %}</span><span class="skl" role="img" aria-label="Caption still writing"><i></i><i></i></span></div>
 {% elif x.no_caption %}
 <p class="sm mu">{{ x.no_caption }}</p>
 {% endif %}
@@ -93,7 +93,7 @@
 {% if thread_id %}<p class="nqr"><a class="nq" href="/">New question</a><span class="mu">Starts a new thread; this one stays under Asked before.</span></p>{% endif %}
 <div class="sx-al"><form class="ask" method="post" action="/ask" data-ask>{% if thread_id %}<input type="hidden" name="thread_id" value="{{ thread_id }}">{% endif %}<textarea name="q" rows="1" maxlength="{{ QUESTION_MAX }}" placeholder="Ask about this stream" aria-label="Ask about chat" required></textarea><kbd class="sx-k" aria-hidden="true">/</kbd><button class="btn" data-variant="primary" type="submit">Ask <kbd>↵</kbd></button></form>
 <div class="sug"><p class="sm mu">Try one</p>{{ suggest(suggestions[:3], thread_id) }}{{ hist(history, thread_id, fold=true) }}</div></div>
-<p class="loc">Runs on this PC. Numbers come from stored labels and counts.</p>
+<p class="loc">{{ model.loc or 'Runs on this PC. Numbers come from stored labels and counts.' }}</p>
 </div>
 {% endmacro %}
 

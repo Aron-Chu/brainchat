@@ -355,15 +355,17 @@ def test_api_ask_resolves_stream_offsets_and_end_of_stream(tmp_path):
         assert r_15["ids"] == ["off-w1"]
         assert r_15["closest"] is False
 
-        # Bare "1:42" (no seconds) falls back to 1:42:00 when 0:01:42 has no Moment within 5 min
+        # Bare "1:42" (no seconds) falls back to 1:42:00 when 0:01:42 has no Moment within 5 min, and says so
         r_bare = ask(c, {"q": "what happened at 1:42", "stream_id": "off-s1"}).json()
         assert r_bare["ids"] == ["off-w3"]
         assert r_bare["closest"] is False
+        assert "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in r_bare["line"]
 
         # Explicit "0:01:42" stays at 0:01:42 (does NOT jump to 1:42:00)
         r_explicit = ask(c, {"q": "what happened at 0:01:42", "stream_id": "off-s1"}).json()
         assert r_explicit["ids"] == ["off-w1"]
         assert r_explicit["closest"] is True
+        assert "Read 1:42 as" not in r_explicit["line"]
 
         # Bug 4: "what was chat doing at the end of the stream" hits off-w3 and never says "nothing sure"
         r_end = ask(c, {"q": "what was chat doing at the end of the stream", "stream_id": "off-s1"}).json()
@@ -438,6 +440,13 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
         nr = gateway.GatewayNarrator("sk-test-api-key", transport=httpx.MockTransport(handler))
         try:
             c = pagekit.client(w, now=now, narrator=nr)
+            world_json = c.get("/api/v1/world").json()
+            assert world_json["model"] is True
+            assert world_json["model_provider"] == "modelgateway"
+            home_html = c.get("/").text
+            assert "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption." in home_html
+            assert "Runs on this PC." not in home_html
+
             r = ask(c, {"q": "What happened at 1:42:00?", "stream_id": "cap-s1"}).json()
             assert r["pending"] is None
             assert r["intent"] == "moment_detail"
@@ -445,6 +454,11 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             assert seen_caption_prompts and "F1 = 1:42:15" in seen_caption_prompts[0]
             assert r["caption"] is not None
             assert "1:42:15" in r["caption"]
+
+            # Bare "1:42" with ModelGateway also says "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in caption
+            r_bare_cap = ask(c, {"q": "What happened at 1:42?", "stream_id": "cap-s1"}).json()
+            assert r_bare_cap["ids"] == ["cap-w1"]
+            assert "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in (r_bare_cap["caption"] or "")
         finally:
             nr.close()
     finally:

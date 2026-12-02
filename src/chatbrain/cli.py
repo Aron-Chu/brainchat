@@ -946,6 +946,31 @@ def _emote_transport() -> httpx.BaseTransport | None:
     return None
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to a sibling temp file and atomically replace ``path`` so failures leave no partial file."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".export-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
     try:
         res = vod_export.export_vod(
@@ -964,8 +989,11 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
         print(f"export-vod: {exc}")
         return 1
     out_path: Path = args.out
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(res.payload)
+    try:
+        _atomic_write_bytes(out_path, res.payload)
+    except OSError as exc:
+        print(f"export-vod: could not write output file ({type(exc).__name__})")
+        return 1
     print(
         f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
         f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"
@@ -994,8 +1022,11 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
         print(f"export-vod: {exc}")
         return 1
     out_path = args.out if args.out is not None else (data / "inbox" / f"vod-{res.vod_id}.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(res.payload)
+    try:
+        _atomic_write_bytes(out_path, res.payload)
+    except OSError as exc:
+        print(f"export-vod: could not write output file ({type(exc).__name__})")
+        return 1
     print(
         f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
         f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"

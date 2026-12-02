@@ -82,6 +82,7 @@ class Asked:
     refined: bool = False  # step 1 swapped the chips
     caption: list[Any] = field(default_factory=list)  # text and (n, window_id) citations
     no_caption: str | None = None  # why there is no caption, when one was wanted
+    provider: str = "ollama"  # "none", "ollama", or "modelgateway"
 
 
 def valid_thread(thread_id: str | None) -> bool:
@@ -218,6 +219,8 @@ def submit(
     answer = run(page, q, window_id=wid, notes=notes)
     if answer.closest:
         notes["closest"] = True  # the stored ask keeps its Moment; a re-run still says it wasn't at that time
+    if answer.at_read_as:
+        notes["at_read_as"] = list(answer.at_read_as)
     if not refused:
         notes["ms"] = {"words": words_ms, "run": round(answer.seconds * 1000)}  # a refusal keeps nothing
         model.start(page, notes, answer, window_id)  # step 1 waits for the page script, when the model can run

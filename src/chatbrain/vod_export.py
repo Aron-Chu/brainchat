@@ -1,0 +1,1049 @@
+"""Privacy-hardened Twitch VOD exporter: turns a public Twitch VOD (or local VOD chat JSON)
+into a strict ``chatbrain-export/2`` file ready for ``chatbrain import``.
+
+Security & privacy invariants (matching ``docs/export-format.md`` and ``AGENTS.md``):
+- Only ``https://gql.twitch.tv`` is permitted for live VOD fetches, with ``trust_env=False``
+  and ``follow_redirects=False``.
+- Commenter IDs, logins, and display names exist in memory ONLY while building a single
+  120-second window and are NEVER written to disk, logs, or exceptions.
+- Every window assigns fresh per-window speakers ``s1, s2, ...`` in chronological order
+  and rewrites every ``@mention`` to ``@s<N>`` (if that speaker posted in this window)
+  or ``@user`` (otherwise).
+- Every output passes ``export_format.dump_export`` (which runs ``parse_export`` on its
+  own bytes), guaranteeing zero identity keys and 100% contract compliance.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import statistics
+import time
+import unicodedata
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from .export_format import (
+    ACTIVITY_BIN_S,
+    EXPORT_FORMAT_V2,
+    MAX_ACTIVITY_BINS,
+    MAX_CHATTERS,
+    MAX_TEXT_LIFETIME,
+    MAX_TITLE_CHARS,
+    MIN_MESSAGE_AGE,
+    WINDOW_BEFORE,
+    WINDOW_LENGTH,
+    WINDOW_MS,
+    Emote,
+    Export,
+    Message,
+    StreamActivity,
+    Window,
+    dump_export,
+    parse_dt,
+)
+
+GQL_URL = "https://gql.twitch.tv/gql"
+ALLOWED_GQL_HOSTS = frozenset({"gql.twitch.tv"})
+_TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504})
+SEVENTV_URL = "https://7tv.io/v3"
+BTTV_URL = "https://api.betterttv.net/3/cached"
+FFZ_URL = "https://api.frankerfacez.com/v1"
+ALLOWED_EMOTE_HOSTS = frozenset({"7tv.io", "api.betterttv.net", "api.frankerfacez.com"})
+DEFAULT_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+COMMENTS_SHA256 = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
+
+_VOD_ID_RE = re.compile(r"^[0-9]{4,20}$")
+_OWNER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_VOD_URL_PATH_RE = re.compile(r"^/videos/([0-9]{4,20})(?:/.*)?$")
+_TWITCH_HOSTS = frozenset({"twitch.tv", "www.twitch.tv", "m.twitch.tv"})
+_CHANNEL_RE = re.compile(r"[a-z0-9_]{1,25}")
+_LANGUAGE_RE = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
+_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_]+)")
+
+_META_QUERY = (
+    "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language owner { id login } } }"
+)
+
+
+class VodExportError(RuntimeError):
+    """A Twitch VOD could not be fetched, parsed, or exported into BrainChat's contract."""
+
+
+@dataclass(frozen=True)
+class VodMeta:
+    vod_id: str
+    channel: str
+    title: str | None
+    started_at: datetime
+    duration_s: int
+    language: str = "en"
+    owner_id: str | None = None
+
+
+@dataclass(frozen=True)
+class RawComment:
+    """In-memory VOD chat message prior to per-window anonymization. Never serialized."""
+
+    comment_id: str
+    offset_ms: int
+    commenter_key: str
+    commenter_login: str | None
+    text: str
+    emotes: tuple[Emote, ...] = ()
+
+
+@dataclass(frozen=True)
+class VodExportResult:
+    vod_id: str
+    channel: str
+    duration_s: int
+    comments_read: int
+    moments: int
+    ordinary: int
+    bins: int
+    payload: bytes
+    third_party_emotes: int = 0
+    truncated: bool = False
+
+
+# --- Input parsing & GQL client -----------------------------------------------------------------
+
+
+def parse_vod_id(spec: str) -> str:
+    """Parse a Twitch VOD ID from plain digits or a ``https://www.twitch.tv/videos/<id>`` URL."""
+    raw = (spec or "").strip()
+    if _VOD_ID_RE.fullmatch(raw):
+        return raw
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    if parts.scheme in ("http", "https") and host in _TWITCH_HOSTS:
+        m = _VOD_URL_PATH_RE.fullmatch(parts.path)
+        if m:
+            return m.group(1)
+    raise VodExportError("VOD must be a numeric Twitch VOD ID or https://www.twitch.tv/videos/<id> URL")
+
+
+def _require_gql_url(url: str) -> str:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme != "https"
+        or host not in ALLOWED_GQL_HOSTS
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise VodExportError("Twitch GQL URL must be https://gql.twitch.tv/gql")
+    return url
+
+
+def make_gql_client(
+    *,
+    client_id: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 20.0,
+) -> httpx.Client:
+    """Build a hardened sync httpx.Client for Twitch GQL."""
+    url = _require_gql_url(GQL_URL)
+    cid = (client_id or os.environ.get("TWITCH_CLIENT_ID") or DEFAULT_CLIENT_ID).strip()
+    return httpx.Client(
+        base_url=url,
+        headers={
+            "Client-ID": cid,
+            "Content-Type": "application/json",
+            "User-Agent": "BrainChat/1.0",
+        },
+        transport=transport,
+        timeout=httpx.Timeout(timeout_s),
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
+def _clean_channel(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not _CHANNEL_RE.fullmatch(val):
+        raise VodExportError("VOD owner channel is missing or not a valid Twitch channel name")
+    return val
+
+
+def _clean_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(
+        " " if (unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029") else ch
+        for ch in raw
+    )
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return None
+    return cleaned[:MAX_TITLE_CHARS].strip() or None
+
+
+def _clean_language(raw: Any, fallback: str = "en") -> str:
+    val = str(raw or "").strip()
+    if val and _LANGUAGE_RE.fullmatch(val):
+        return val
+    return fallback
+
+
+def _safe_id(raw: Any, prefix: str) -> str:
+    cleaned = _ID_SAFE_RE.sub("-", str(raw or "").strip()).strip("-")
+    if not cleaned:
+        return f"{prefix}-0"
+    if not cleaned[0].isalnum():
+        cleaned = f"{prefix}-{cleaned}"
+    return cleaned[:128]
+
+
+def _extract_fragments(msg_obj: dict[str, Any]) -> tuple[str, tuple[Emote, ...]]:
+    frags = msg_obj.get("fragments")
+    if isinstance(frags, list) and frags:
+        parts: list[str] = []
+        emotes: list[Emote] = []
+        for frag in frags:
+            if not isinstance(frag, dict):
+                continue
+            ft = frag.get("text")
+            if isinstance(ft, str):
+                parts.append(ft)
+                em = frag.get("emote") or frag.get("emoticon")
+                if isinstance(em, dict):
+                    eid = em.get("emoteID") or em.get("emoticon_id") or em.get("id")
+                    name = ft.strip()
+                    if eid and name and not any(ch.isspace() for ch in name) and len(name) <= 100:
+                        emotes.append(Emote(id=_safe_id(f"tw-{eid}", "tw"), name=name))
+        text = "".join(parts)
+        if text or emotes:
+            return text, tuple(emotes)
+    body = msg_obj.get("body")
+    return (body if isinstance(body, str) else ""), ()
+
+
+# --- Twitch GQL fetchers ------------------------------------------------------------------------
+
+
+def _retry_delay_s(resp: httpx.Response | None, attempt: int, base_s: float) -> float:
+    if resp is not None:
+        ra = resp.headers.get("retry-after")
+        if ra is not None:
+            try:
+                return min(5.0, max(0.0, float(ra.strip())))
+            except ValueError:
+                pass
+    return min(5.0, max(0.0, base_s * (2**attempt)))
+
+
+def _post_gql(
+    client: httpx.Client,
+    payload: dict[str, Any],
+    *,
+    label: str,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> httpx.Response:
+    """POST to Twitch GQL with bounded retry/backoff on transient HTTP 429/5xx and transport errors."""
+    last_exc: httpx.HTTPError | None = None
+    last_resp: httpx.Response | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            r = client.post("", json=payload)
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                delay = _retry_delay_s(None, attempt, retry_base_s)
+                if delay > 0:
+                    sleep(delay)
+                continue
+            raise VodExportError(f"Twitch GQL {label} request failed ({type(exc).__name__})") from None
+        if r.status_code == 200:
+            return r
+        last_resp = r
+        if r.status_code in _TRANSIENT_HTTP and attempt < max_retries:
+            delay = _retry_delay_s(r, attempt, retry_base_s)
+            if delay > 0:
+                sleep(delay)
+            continue
+        raise VodExportError(f"Twitch GQL {label} answered HTTP {r.status_code}")
+    if last_resp is not None:
+        raise VodExportError(f"Twitch GQL {label} answered HTTP {last_resp.status_code}")
+    raise VodExportError(f"Twitch GQL {label} request failed ({type(last_exc).__name__ if last_exc else 'error'})")
+
+
+def fetch_vod_metadata(
+    client: httpx.Client,
+    vod_id: str,
+    *,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> VodMeta:
+    """Fetch public Twitch VOD metadata via GQL."""
+    r = _post_gql(
+        client,
+        {"query": _META_QUERY, "variables": {"id": vod_id}},
+        label="metadata",
+        max_retries=max_retries,
+        retry_base_s=retry_base_s,
+        sleep=sleep,
+    )
+    try:
+        doc = r.json()
+    except ValueError:
+        raise VodExportError("Twitch GQL metadata returned invalid JSON") from None
+    video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) else None
+    if not isinstance(video, dict):
+        raise VodExportError(f"Twitch VOD {vod_id} was not found or is not public")
+    owner = video.get("owner") if isinstance(video.get("owner"), dict) else {}
+    channel = _clean_channel(owner.get("login"))
+    owner_id_raw = owner.get("id")
+    owner_id = str(owner_id_raw).strip() if owner_id_raw is not None and str(owner_id_raw).strip() else None
+    created_at = video.get("createdAt")
+    if not isinstance(created_at, str):
+        raise VodExportError(f"Twitch VOD {vod_id} has no createdAt timestamp")
+    started_at = parse_dt(created_at, "video.createdAt")
+    length_s = video.get("lengthSeconds")
+    if type(length_s) is not int or length_s < 120:
+        raise VodExportError(f"Twitch VOD {vod_id} is shorter than 120 seconds")
+    return VodMeta(
+        vod_id=vod_id,
+        channel=channel,
+        title=_clean_title(video.get("title")),
+        started_at=started_at,
+        duration_s=length_s,
+        language=_clean_language(video.get("language")),
+        owner_id=owner_id,
+    )
+
+
+def _is_integrity_error(errors: Any) -> bool:
+    if not isinstance(errors, list):
+        return False
+    return any(
+        isinstance(e, dict) and "integrity" in str(e.get("message", "")).lower()
+        for e in errors
+    )
+
+
+def _fetch_vod_comments(
+    client: httpx.Client,
+    vod_id: str,
+    *,
+    max_seconds: int | None = None,
+    max_comments: int = 200_000,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[list[RawComment], bool]:
+    """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``."""
+    use_cursor = False
+    cursor: str | None = None
+    offset_s = 0
+    last_offset_s = 0
+    seen_ids: set[str] = set()
+    comments: list[RawComment] = []
+    truncated = False
+
+    while len(comments) < max_comments:
+        variables: dict[str, Any] = {"videoID": vod_id}
+        if use_cursor and cursor:
+            variables["cursor"] = cursor
+        else:
+            variables["contentOffsetSeconds"] = offset_s
+        req_body = {
+            "operationName": "VideoCommentsByOffsetOrCursor",
+            "variables": variables,
+            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": COMMENTS_SHA256}},
+        }
+        r = _post_gql(
+            client,
+            req_body,
+            label="comments",
+            max_retries=max_retries,
+            retry_base_s=retry_base_s,
+            sleep=sleep,
+        )
+        try:
+            doc = r.json()
+        except ValueError:
+            raise VodExportError("Twitch GQL comments returned invalid JSON") from None
+        errors = doc.get("errors") if isinstance(doc, dict) else None
+        if _is_integrity_error(errors):
+            if use_cursor:
+                use_cursor = False
+                cursor = None
+                offset_s = last_offset_s + 1
+                continue
+            raise VodExportError("Twitch GQL refused VOD comments with an integrity error")
+        if errors:
+            raise VodExportError("Twitch GQL returned an error while fetching VOD comments")
+
+        video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) else None
+        cobj = (video or {}).get("comments") if isinstance(video, dict) else None
+        edges = cobj.get("edges") if isinstance(cobj, dict) else None
+        if not isinstance(edges, list) or not edges:
+            break
+
+        page_cursor: str | None = None
+        stop_by_time = False
+        hit_cap = False
+        for idx, edge in enumerate(edges):
+            if not isinstance(edge, dict):
+                continue
+            if isinstance(edge.get("cursor"), str) and edge["cursor"]:
+                page_cursor = edge["cursor"]
+            node = edge.get("node")
+            if not isinstance(node, dict):
+                continue
+            cid = str(node.get("id") or "").strip()
+            if not cid or cid in seen_ids:
+                continue
+            off = node.get("contentOffsetSeconds")
+            if type(off) not in (int, float) or off < 0:
+                continue
+            off_ms = int(round(float(off) * 1000.0))
+            last_offset_s = max(last_offset_s, int(off))
+            if max_seconds is not None and off > max_seconds:
+                stop_by_time = True
+                break
+            commenter = node.get("commenter") if isinstance(node.get("commenter"), dict) else {}
+            clogin_raw = commenter.get("login")
+            clogin = str(clogin_raw).strip().lower() if isinstance(clogin_raw, str) and clogin_raw.strip() else None
+            ckey = str(commenter.get("id") or clogin or f"anon-{cid}")
+            msg_obj = node.get("message") if isinstance(node.get("message"), dict) else {}
+            text, emotes = _extract_fragments(msg_obj)
+            seen_ids.add(cid)
+            comments.append(RawComment(cid, off_ms, ckey, clogin, text, emotes))
+            if len(comments) >= max_comments:
+                has_next_page = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
+                if idx + 1 < len(edges) or has_next_page:
+                    hit_cap = True
+                break
+
+        if stop_by_time:
+            break
+        if len(comments) >= max_comments:
+            truncated = hit_cap
+            break
+        has_next = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
+        if not has_next:
+            break
+        if page_cursor:
+            use_cursor = True
+            cursor = page_cursor
+        else:
+            use_cursor = False
+            offset_s = last_offset_s + 1
+
+    return comments, truncated
+
+
+def fetch_vod_comments(
+    client: httpx.Client,
+    vod_id: str,
+    *,
+    max_seconds: int | None = None,
+    max_comments: int = 200_000,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[RawComment]:
+    """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``."""
+    comments, _ = _fetch_vod_comments(
+        client,
+        vod_id,
+        max_seconds=max_seconds,
+        max_comments=max_comments,
+        max_retries=max_retries,
+        retry_base_s=retry_base_s,
+        sleep=sleep,
+    )
+    return comments
+
+
+# --- Offline JSON loader (TwitchDownloaderCLI / GQL dump) ---------------------------------------
+
+
+def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
+    """Load a local TwitchDownloaderCLI or GQL-shaped VOD JSON file into ``(VodMeta, comments)``."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise VodExportError(f"could not read VOD JSON ({type(exc).__name__})") from None
+    if not isinstance(doc, dict):
+        raise VodExportError("VOD JSON root must be an object")
+
+    video = doc.get("video") if isinstance(doc.get("video"), dict) else {}
+    streamer = doc.get("streamer") if isinstance(doc.get("streamer"), dict) else {}
+    owner = video.get("owner") if isinstance(video.get("owner"), dict) else {}
+
+    vod_id_raw = str(video.get("id") or doc.get("vod_id") or "").strip()
+    if not _VOD_ID_RE.fullmatch(vod_id_raw):
+        raise VodExportError("VOD JSON is missing a numeric video.id")
+    channel = _clean_channel(streamer.get("login") or streamer.get("name") or owner.get("login") or doc.get("channel"))
+    created_raw = video.get("created_at") or video.get("createdAt") or doc.get("started_at")
+    if not isinstance(created_raw, str):
+        raise VodExportError("VOD JSON is missing video.created_at")
+    started_at = parse_dt(created_raw, "video.created_at")
+    length_raw = video.get("length") or video.get("lengthSeconds") or doc.get("duration_s")
+    if type(length_raw) not in (int, float) or int(length_raw) < 120:
+        raise VodExportError("VOD JSON video.length must be at least 120 seconds")
+    owner_id_raw = streamer.get("id") or streamer.get("_id") or owner.get("id")
+    owner_id = str(owner_id_raw).strip() if owner_id_raw is not None and str(owner_id_raw).strip() else None
+    meta = VodMeta(
+        vod_id=vod_id_raw,
+        channel=channel,
+        title=_clean_title(video.get("title") or doc.get("title")),
+        started_at=started_at,
+        duration_s=int(length_raw),
+        language=_clean_language(video.get("language") or doc.get("language")),
+        owner_id=owner_id,
+    )
+
+    raw_comments = doc.get("comments")
+    if not isinstance(raw_comments, list):
+        raise VodExportError("VOD JSON is missing comments list")
+
+    seen: set[str] = set()
+    comments: list[RawComment] = []
+    for idx, row in enumerate(raw_comments):
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("_id") or row.get("id") or f"c{idx + 1}").strip()
+        if not cid or cid in seen:
+            continue
+        off = row.get("content_offset_seconds")
+        if off is None:
+            off = row.get("contentOffsetSeconds")
+        if type(off) not in (int, float) or off < 0:
+            continue
+        commenter = row.get("commenter") if isinstance(row.get("commenter"), dict) else {}
+        clogin_raw = commenter.get("name") or commenter.get("login")
+        clogin = str(clogin_raw).strip().lower() if isinstance(clogin_raw, str) and clogin_raw.strip() else None
+        ckey = str(commenter.get("_id") or commenter.get("id") or clogin or f"anon-{cid}")
+        msg_obj = row.get("message") if isinstance(row.get("message"), dict) else {}
+        text, emotes = _extract_fragments(msg_obj)
+        seen.add(cid)
+        comments.append(RawComment(cid, int(round(float(off) * 1000.0)), ckey, clogin, text, emotes))
+    return meta, comments
+
+
+# --- Third-party emote fetchers & tagging (7TV / BTTV / FFZ) ------------------------------------
+
+
+def _clean_emote_name(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if not name or len(name) > 100 or any(ch.isspace() for ch in name):
+        return None
+    return name
+
+
+def _get_emote_json(client: httpx.Client, url: str) -> Any:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme != "https"
+        or host not in ALLOWED_EMOTE_HOSTS
+        or parts.username is not None
+        or parts.password is not None
+        or parts.fragment
+    ):
+        return None
+    try:
+        r = client.get(url)
+    except httpx.HTTPError:
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+def _add_ffz_sets(doc: Any, out: dict[str, Emote]) -> None:
+    if not isinstance(doc, dict):
+        return
+    sets = doc.get("sets")
+    if not isinstance(sets, dict):
+        return
+    for s in sets.values():
+        if not isinstance(s, dict):
+            continue
+        emoticons = s.get("emoticons")
+        if not isinstance(emoticons, list):
+            continue
+        for item in emoticons:
+            if not isinstance(item, dict):
+                continue
+            eid = item.get("id")
+            name = _clean_emote_name(item.get("name"))
+            if eid is not None and str(eid).strip() and name:
+                out[name] = Emote(id=_safe_id(f"ffz-{eid}", "ffz"), name=name)
+
+
+def _add_bttv_list(items: Any, out: dict[str, Emote]) -> None:
+    if not isinstance(items, list):
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("id")
+        name = _clean_emote_name(item.get("code"))
+        if eid is not None and str(eid).strip() and name:
+            out[name] = Emote(id=_safe_id(f"bttv-{eid}", "bttv"), name=name)
+
+
+def _add_7tv_list(items: Any, out: dict[str, Emote]) -> None:
+    if not isinstance(items, list):
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("id")
+        name = _clean_emote_name(item.get("name"))
+        if eid is not None and str(eid).strip() and name:
+            out[name] = Emote(id=_safe_id(f"7tv-{eid}", "7tv"), name=name)
+
+
+def fetch_third_party_emotes(
+    owner_id: str | None,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Emote]:
+    """Best-effort fetch of global + channel 7TV, BTTV, and FFZ emotes.
+
+    Precedence (later overwrites earlier):
+    FFZ global < BTTV global < 7TV global < FFZ channel < BTTV channel < 7TV channel.
+    """
+    out: dict[str, Emote] = {}
+    oid = owner_id.strip() if isinstance(owner_id, str) and _OWNER_ID_RE.fullmatch(owner_id.strip()) else None
+    with httpx.Client(
+        headers={"User-Agent": "BrainChat/1.0"},
+        transport=transport,
+        timeout=httpx.Timeout(timeout_s),
+        trust_env=False,
+        follow_redirects=False,
+    ) as client:
+        # Global sets
+        _add_ffz_sets(_get_emote_json(client, f"{FFZ_URL}/set/global"), out)
+        _add_bttv_list(_get_emote_json(client, f"{BTTV_URL}/emotes/global"), out)
+        stv_global = _get_emote_json(client, f"{SEVENTV_URL}/emote-sets/global")
+        if isinstance(stv_global, dict):
+            _add_7tv_list(stv_global.get("emotes"), out)
+
+        # Channel sets (if broadcaster Twitch ID is known)
+        if oid:
+            _add_ffz_sets(_get_emote_json(client, f"{FFZ_URL}/room/id/{oid}"), out)
+            bttv_chan = _get_emote_json(client, f"{BTTV_URL}/users/twitch/{oid}")
+            if isinstance(bttv_chan, dict):
+                _add_bttv_list(bttv_chan.get("channelEmotes"), out)
+                _add_bttv_list(bttv_chan.get("sharedEmotes"), out)
+            stv_chan = _get_emote_json(client, f"{SEVENTV_URL}/users/twitch/{oid}")
+            if isinstance(stv_chan, dict):
+                emote_set = stv_chan.get("emote_set")
+                if isinstance(emote_set, dict):
+                    _add_7tv_list(emote_set.get("emotes"), out)
+    return out
+
+
+def apply_third_party_emotes(
+    comments: Sequence[RawComment],
+    emote_map: dict[str, Emote],
+) -> list[RawComment]:
+    """Tag whitespace-separated third-party emote tokens in text order without duplicating native Twitch emotes."""
+    if not emote_map:
+        return list(comments)
+    out: list[RawComment] = []
+    for c in comments:
+        tokens = c.text.split()
+        if not tokens or not any(tok in emote_map for tok in tokens):
+            out.append(c)
+            continue
+        native_by_name: dict[str, deque[Emote]] = {}
+        for em in c.emotes:
+            native_by_name.setdefault(em.name, deque()).append(em)
+        merged: list[Emote] = []
+        for tok in tokens:
+            q = native_by_name.get(tok)
+            if q:
+                merged.append(q.popleft())
+            elif tok in emote_map:
+                merged.append(emote_map[tok])
+        for q in native_by_name.values():
+            while q:
+                merged.append(q.popleft())
+        out.append(
+            RawComment(
+                comment_id=c.comment_id,
+                offset_ms=c.offset_ms,
+                commenter_key=c.commenter_key,
+                commenter_login=c.commenter_login,
+                text=c.text,
+                emotes=tuple(merged),
+            )
+        )
+    return out
+
+
+# --- Activity curve, Moment detection & Ordinary selection --------------------------------------
+
+
+def build_activity(meta: VodMeta, comments: Sequence[RawComment], *, duration_s: int) -> StreamActivity:
+    """Count distinct posters per 10-second bin across ``[0, duration_s)``."""
+    capped_s = min(duration_s, MAX_ACTIVITY_BINS * ACTIVITY_BIN_S)
+    n_bins = max(1, math.ceil(capped_s / ACTIVITY_BIN_S))
+    bins: list[set[str]] = [set() for _ in range(n_bins)]
+    for c in comments:
+        b = c.offset_ms // (ACTIVITY_BIN_S * 1000)
+        if 0 <= b < n_bins:
+            bins[b].add(c.commenter_key)
+    counts = tuple(min(len(s), MAX_CHATTERS) for s in bins)
+    return StreamActivity(
+        stream_id=f"twvod-{meta.vod_id}",
+        channel=meta.channel,
+        started_at=meta.started_at,
+        ended_at=meta.started_at + timedelta(seconds=capped_s),
+        title=meta.title,
+        bin_s=ACTIVITY_BIN_S,
+        chatters=counts,
+    )
+
+
+def detect_moments(
+    chatters: Sequence[int | None],
+    *,
+    duration_s: int,
+    max_moments: int = 20,
+    min_posters: int = 5,
+    min_gap_s: int = 180,
+) -> list[int]:
+    """Detect Moment anchor offsets (seconds from stream start) from 10 s distinct-poster bins."""
+    if max_moments <= 0 or duration_s < 120 or not chatters:
+        return []
+    n = len(chatters)
+    vals = [int(v or 0) for v in chatters]
+    bursts: list[tuple[int, int]] = []  # (anchor_s, 30s_burst_sum)
+    for i in range(n):
+        anchor_s = i * ACTIVITY_BIN_S + (ACTIVITY_BIN_S // 2)
+        if anchor_s < 30 or anchor_s > duration_s - 90:
+            continue
+        lo = max(0, i - 1)
+        hi = min(n, i + 2)
+        burst = sum(vals[lo:hi])
+        bursts.append((anchor_s, burst))
+    if not bursts:
+        return []
+
+    non_zero = [b for _, b in bursts if b > 0]
+    if not non_zero:
+        return []
+    baseline = max(float(max(3, min_posters)), float(statistics.median(non_zero)))
+    threshold = max(float(min_posters), 1.8 * baseline)
+
+    # Local maxima (or plateaus)
+    local_peaks: list[tuple[int, int]] = []
+    for idx, (anchor_s, burst) in enumerate(bursts):
+        left = bursts[idx - 1][1] if idx > 0 else -1
+        right = bursts[idx + 1][1] if idx + 1 < len(bursts) else -1
+        if burst >= left and burst >= right and burst >= min_posters:
+            local_peaks.append((anchor_s, burst))
+
+    primary = [p for p in local_peaks if p[1] >= threshold]
+    pool = primary if len(primary) >= 3 else local_peaks
+    pool.sort(key=lambda item: (-item[1], item[0]))
+
+    picked: list[int] = []
+    for anchor_s, _ in pool:
+        if len(picked) >= max_moments:
+            break
+        if all(abs(anchor_s - other) >= min_gap_s for other in picked):
+            picked.append(anchor_s)
+    return sorted(picked)
+
+
+def pick_ordinary(
+    chatters: Sequence[int | None],
+    moment_anchors_s: Sequence[int],
+    *,
+    duration_s: int,
+    count: int = 5,
+    min_dist_s: int = 300,
+) -> list[int]:
+    """Pick up to ``count`` calm ordinary anchors at least ``min_dist_s`` from every Moment."""
+    if count <= 0 or duration_s < 120 or not chatters:
+        return []
+    eligible: list[int] = []
+    for i, v in enumerate(chatters):
+        anchor_s = i * ACTIVITY_BIN_S + (ACTIVITY_BIN_S // 2)
+        if anchor_s < 30 or anchor_s > duration_s - 90:
+            continue
+        if (v or 0) <= 0:
+            continue
+        if all(abs(anchor_s - m) >= min_dist_s for m in moment_anchors_s):
+            eligible.append(anchor_s)
+    if not eligible:
+        return []
+    if len(eligible) <= count:
+        spaced: list[int] = []
+        for a in eligible:
+            if all(abs(a - prev) >= 180 for prev in spaced):
+                spaced.append(a)
+        return spaced
+
+    step = len(eligible) / count
+    picked: list[int] = []
+    for k in range(count):
+        cand = eligible[min(len(eligible) - 1, int(k * step))]
+        if all(abs(cand - prev) >= 180 for prev in picked):
+            picked.append(cand)
+    return sorted(picked)
+
+
+# --- Strict anonymization & export builder ------------------------------------------------------
+
+
+def _anonymize_window(
+    meta: VodMeta,
+    comments: Sequence[RawComment],
+    *,
+    kind: str,
+    anchor_s: int,
+    exported_at: datetime,
+    text_expires_at: datetime,
+) -> Window:
+    anchor_at = meta.started_at + timedelta(seconds=anchor_s)
+    start_at = anchor_at - WINDOW_BEFORE
+    end_at = start_at + WINDOW_LENGTH
+    start_ms = (anchor_s - 30) * 1000
+    newest_allowed = exported_at - MIN_MESSAGE_AGE
+
+    in_win: list[tuple[int, RawComment]] = []
+    for c in comments:
+        rel_ms = c.offset_ms - start_ms
+        if 0 <= rel_ms < WINDOW_MS:
+            if start_at + timedelta(milliseconds=rel_ms) <= newest_allowed:
+                in_win.append((rel_ms, c))
+    in_win.sort(key=lambda pair: (pair[0], pair[1].comment_id))
+
+    speaker_map: dict[str, str] = {}
+    handle_map: dict[str, str] = {}
+    for _, c in in_win:
+        if c.commenter_key not in speaker_map:
+            speaker_map[c.commenter_key] = f"s{len(speaker_map) + 1}"
+        if c.commenter_login:
+            handle_map.setdefault(c.commenter_login.lower(), speaker_map[c.commenter_key])
+
+    def _rewrite_mention(m: re.Match[str]) -> str:
+        tok = m.group(1).lower()
+        target = handle_map.get(tok)
+        return f"@{target}" if target is not None else "@user"
+
+    messages: list[Message] = []
+    seen_mids: set[str] = set()
+    for idx, (rel_ms, c) in enumerate(in_win):
+        mid = _safe_id(f"m-{c.comment_id}", "m")
+        if mid in seen_mids:
+            mid = _safe_id(f"m-{c.comment_id}-{idx}", "m")
+        seen_mids.add(mid)
+        clean_text = _MENTION_RE.sub(_rewrite_mention, c.text)
+        messages.append(
+            Message(
+                message_id=mid,
+                rel_ms=rel_ms,
+                speaker=speaker_map[c.commenter_key],
+                text=clean_text,
+                emotes=c.emotes,
+            )
+        )
+
+    tag = "m" if kind == "moment" else "o"
+    return Window(
+        window_id=f"tw{meta.vod_id}-{tag}-{anchor_s:05d}",
+        channel=meta.channel,
+        stream_id=f"twvod-{meta.vod_id}",
+        anchor_kind="moment" if kind == "moment" else "ordinary",
+        anchor_at=anchor_at,
+        start_at=start_at,
+        end_at=end_at,
+        language=meta.language,
+        text_expires_at=text_expires_at,
+        messages=tuple(messages),
+    )
+
+
+def build_vod_export(
+    meta: VodMeta,
+    comments: Sequence[RawComment],
+    *,
+    now: datetime,
+    max_moments: int = 20,
+    ordinary: int = 5,
+    max_seconds: int | None = None,
+    min_posters: int = 5,
+    language: str | None = None,
+    third_party_emotes: int = 0,
+    truncated: bool = False,
+) -> VodExportResult:
+    """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments."""
+    if now.utcoffset() is None:
+        raise VodExportError("now must be timezone-aware")
+    exported_at = now.astimezone(timezone.utc)
+    if language is not None:
+        meta = VodMeta(
+            vod_id=meta.vod_id,
+            channel=meta.channel,
+            title=meta.title,
+            started_at=meta.started_at,
+            duration_s=meta.duration_s,
+            language=_clean_language(language, meta.language),
+            owner_id=meta.owner_id,
+        )
+
+    duration_s = min(meta.duration_s, max_seconds) if max_seconds else meta.duration_s
+    duration_s = min(duration_s, MAX_ACTIVITY_BINS * ACTIVITY_BIN_S)
+    if duration_s < 120:
+        raise VodExportError("VOD duration must be at least 120 seconds")
+
+    ended_at = meta.started_at + timedelta(seconds=duration_s)
+    if ended_at > exported_at - MIN_MESSAGE_AGE:
+        raise VodExportError("VOD ended less than 1 hour ago; wait until moderation has landed")
+    if ended_at + MAX_TEXT_LIFETIME <= exported_at:
+        raise VodExportError("VOD ended more than 14 days ago; BrainChat expires chat text after 14 days")
+
+    text_expires_at = min(ended_at + MAX_TEXT_LIFETIME, exported_at + MAX_TEXT_LIFETIME)
+    activity = build_activity(meta, comments, duration_s=duration_s)
+    moments = detect_moments(
+        activity.chatters,
+        duration_s=duration_s,
+        max_moments=max_moments,
+        min_posters=min_posters,
+    )
+    ordinary_anchors = pick_ordinary(
+        activity.chatters,
+        moments,
+        duration_s=duration_s,
+        count=ordinary,
+    )
+
+    windows: list[Window] = []
+    for anchor_s in moments:
+        windows.append(
+            _anonymize_window(
+                meta,
+                comments,
+                kind="moment",
+                anchor_s=anchor_s,
+                exported_at=exported_at,
+                text_expires_at=text_expires_at,
+            )
+        )
+    for anchor_s in ordinary_anchors:
+        windows.append(
+            _anonymize_window(
+                meta,
+                comments,
+                kind="ordinary",
+                anchor_s=anchor_s,
+                exported_at=exported_at,
+                text_expires_at=text_expires_at,
+            )
+        )
+
+    exp = Export(
+        format=EXPORT_FORMAT_V2,
+        exported_at=exported_at,
+        source="vod",
+        windows=tuple(windows),
+        streams=(activity,),
+    )
+    payload = dump_export(exp)
+    return VodExportResult(
+        vod_id=meta.vod_id,
+        channel=meta.channel,
+        duration_s=duration_s,
+        comments_read=len(comments),
+        moments=len(moments),
+        ordinary=len(ordinary_anchors),
+        bins=len(activity.chatters),
+        payload=payload,
+        third_party_emotes=third_party_emotes,
+        truncated=truncated,
+    )
+
+
+def export_vod(
+    vod_spec: str | None = None,
+    *,
+    from_json: Path | None = None,
+    now: datetime,
+    max_moments: int = 20,
+    ordinary: int = 5,
+    max_seconds: int | None = None,
+    max_comments: int = 200_000,
+    min_posters: int = 5,
+    language: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    third_party_emotes: bool | None = None,
+    emote_transport: httpx.BaseTransport | None = None,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> VodExportResult:
+    """Fetch a Twitch VOD (or load a local JSON dump) and return a validated ``chatbrain-export/2``."""
+    truncated = False
+    if from_json is not None:
+        meta, comments = load_vod_json(from_json)
+    elif vod_spec:
+        vod_id = parse_vod_id(vod_spec)
+        with make_gql_client(transport=transport) as client:
+            meta = fetch_vod_metadata(
+                client, vod_id, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
+            )
+            comments, truncated = _fetch_vod_comments(
+                client,
+                vod_id,
+                max_seconds=max_seconds,
+                max_comments=max_comments,
+                max_retries=max_retries,
+                retry_base_s=retry_base_s,
+                sleep=sleep,
+            )
+    else:
+        raise VodExportError("Provide a Twitch VOD ID/URL or --from-json PATH")
+
+    use_tp = (from_json is None) if third_party_emotes is None else third_party_emotes
+    tp_count = 0
+    if use_tp:
+        emote_map = fetch_third_party_emotes(meta.owner_id, transport=emote_transport)
+        comments = apply_third_party_emotes(comments, emote_map)
+        tp_count = len(emote_map)
+
+    return build_vod_export(
+        meta,
+        comments,
+        now=now,
+        max_moments=max_moments,
+        ordinary=ordinary,
+        max_seconds=max_seconds,
+        min_posters=min_posters,
+        language=language,
+        third_party_emotes=tp_count,
+        truncated=truncated,
+    )

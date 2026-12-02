@@ -114,7 +114,7 @@ from pathlib import Path
 
 import httpx
 
-from . import assign, expiry, fake, ingest, narrator, ollama, paths, teacher
+from . import assign, expiry, fake, gateway, ingest, narrator, ollama, paths, teacher, vod_export
 from . import scheme as scheme_module
 from .export_format import ExportRejected, iso, parse_dt, parse_export
 from .lstudio import client as lsclient
@@ -143,12 +143,29 @@ Command = Callable[[Store, Path, datetime, argparse.Namespace], int]
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    now = args.now if getattr(args, "now", None) is not None else datetime.now(timezone.utc)
+    if args.name == "gateway-models":
+        return _gateway_models(now, args)
+    if (
+        args.name == "export-vod"
+        and not args.do_import
+        and args.out is not None
+        and args.data_dir is None
+        and not os.environ.get(paths.ENV_VAR)
+    ):
+        return _export_vod_standalone(now, args)
+    if (
+        args.name == "ask-eval"
+        and args.provider == "modelgateway"
+        and args.data_dir is None
+        and not os.environ.get(paths.ENV_VAR)
+    ):
+        return _ask_eval_standalone(now, args)
     try:
         data = _data_dir(args.data_dir)
     except paths.UnsafeDataDir as exc:
         print(f"chatbrain: {exc}", file=sys.stderr)
         return 1
-    now = args.now if getattr(args, "now", None) is not None else datetime.now(timezone.utc)
     args.ls = _label_studio(data)
     try:
         with Store(data / DB_NAME) as store:
@@ -209,12 +226,24 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ls-pull", help="store your Label Studio annotations as labels")
     p.set_defaults(command=_ls_pull)
 
-    p = sub.add_parser("suggest", help="ask the local teacher (Ollama) to suggest answers for suggested windows")
+    p = sub.add_parser("suggest", help="ask the teacher (Ollama or ModelGateway) to suggest answers for suggested windows")
     p.add_argument("--limit", required=True, type=_limit, metavar="N", help="at most this many windows")
     p.add_argument(
-        "--model", default=teacher.DEFAULT_MODEL, type=_model, metavar="NAME",
-        help=f"the Ollama model (default: {teacher.DEFAULT_MODEL})",
+        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        help="teacher provider (default: ollama)",
+    )  # fmt: skip
+    p.add_argument(
+        "--model", default=None, type=_model, metavar="NAME",
+        help=f"model name (default: {teacher.DEFAULT_MODEL} for ollama, auto for modelgateway)",
     )
+    p.add_argument(
+        "--no-fallback", action="store_true",
+        help="with --provider modelgateway, pin to --model without automatic failover",
+    )  # fmt: skip
+    p.add_argument(
+        "--all-moments", action="store_true",
+        help="with --provider modelgateway, suggest for all unlabeled Moments without needing assign",
+    )  # fmt: skip
     p.set_defaults(command=_suggest)
 
     p = sub.add_parser("train", help="retrain one rung from scratch, write its manifest and store predictions")
@@ -232,20 +261,79 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--port", default=PAGE_PORT, type=_port, metavar="N", help=f"default: {PAGE_PORT}")
     p.add_argument(
-        "--model", default=narrator.DEFAULT_MODEL, type=_model, metavar="NAME",
-        help=f"the local model that reads questions and writes captions (default: {narrator.DEFAULT_MODEL})",
+        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        help="model provider for ask reading and captions (default: ollama)",
+    )  # fmt: skip
+    p.add_argument(
+        "--model", default=None, type=_model, metavar="NAME",
+        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for modelgateway)",
+    )  # fmt: skip
+    p.add_argument(
+        "--no-fallback", action="store_true",
+        help="with --provider modelgateway, pin to --model without automatic failover",
     )  # fmt: skip
     p.add_argument("--cpu-captions", action="store_true", help="write captions even while the model runs on the CPU")
-    p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call Ollama")
+    p.add_argument(
+        "--show-suggestions", action="store_true",
+        help="show teacher/ModelGateway suggestions on unlabeled Moments (opt-in)",
+    )  # fmt: skip
+    p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call a model")
     p.set_defaults(command=_page)
 
-    p = sub.add_parser("ask-eval", help="score the local model's reading of the 60 test questions (rates only)")
+    p = sub.add_parser("ask-eval", help="score the model's reading of the 60 test questions (rates only)")
     p.add_argument(
-        "--model", default=narrator.DEFAULT_MODEL, type=_model, metavar="NAME",
-        help=f"the Ollama model (default: {narrator.DEFAULT_MODEL})",
+        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        help="model provider (default: ollama)",
     )  # fmt: skip
+    p.add_argument(
+        "--model", default=None, type=_model, metavar="NAME",
+        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for modelgateway)",
+    )  # fmt: skip
+    p.add_argument(
+        "--no-fallback", action="store_true",
+        help="with --provider modelgateway, pin to --model without automatic failover",
+    )  # fmt: skip
+    p.add_argument("--limit", type=_limit, default=None, metavar="N", help="evaluate only the first N questions")
     p.add_argument("--questions", type=Path, default=ASK_QUESTIONS, metavar="PATH", help="the question file")
     p.set_defaults(command=_ask_eval)
+
+    p = sub.add_parser(
+        "gateway-models",
+        help="rank recent/efficient ModelGateway models by live health and optionally probe them",
+    )
+    p.add_argument("--all", action="store_true", help="also show excluded legacy, heavy, and superseded models")
+    p.add_argument(
+        "--probe", action="store_true",
+        help="send one made-up BrainChat JSON check to the top runnable models",
+    )  # fmt: skip
+    p.add_argument(
+        "--limit", type=_limit, default=3, metavar="N",
+        help="how many top runnable models to probe with --probe (default: 3)",
+    )  # fmt: skip
+    p.add_argument(
+        "--timeout", type=_positive_float, default=gateway.PROBE_CALL_TIMEOUT_S, metavar="S",
+        help=f"per-model probe timeout in seconds (default: {gateway.PROBE_CALL_TIMEOUT_S:g})",
+    )  # fmt: skip
+    p.set_defaults(command=_gateway_models)
+
+    p = sub.add_parser(
+        "export-vod",
+        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/2 file",
+    )
+    p.add_argument("vod", nargs="?", default=None, metavar="VOD", help="Twitch VOD ID or URL")
+    p.add_argument("--from-json", type=Path, default=None, metavar="PATH", help="convert a local VOD JSON file offline")
+    p.add_argument("--out", type=Path, default=None, metavar="PATH", help="output path (default: <data>/inbox/vod-<id>.json)")
+    p.add_argument("--import", dest="do_import", action="store_true", help="import the exported VOD into the store immediately")
+    p.add_argument("--max-moments", type=_limit, default=20, metavar="N", help="maximum detected Moments (default: 20)")
+    p.add_argument("--ordinary", type=_limit, default=5, metavar="N", help="calm ordinary windows (default: 5)")
+    p.add_argument("--max-seconds", type=_limit, default=None, metavar="S", help="cap fetch to the first S seconds of the VOD")
+    p.add_argument("--language", default=None, metavar="CODE", help="override language code (default: VOD metadata or en)")
+    p.add_argument(
+        "--no-third-party-emotes",
+        action="store_true",
+        help="skip best-effort 7TV/BTTV/FFZ emote tagging on live VOD exports",
+    )
+    p.set_defaults(command=_export_vod)
 
     p = sub.add_parser("demo", help="run the whole loop on made-up chat in <data>/demo")
     p.add_argument("--seed", required=True, type=_int_seed, metavar="S", help="the made-up chat and every other seed")
@@ -275,6 +363,16 @@ def _limit(value: str) -> int:
     if n < 0:
         raise argparse.ArgumentTypeError("must be a whole number >= 0")
     return n
+
+
+def _positive_float(value: str) -> float:
+    try:
+        x = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive number") from None
+    if x <= 0:
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return x
 
 
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}")
@@ -689,14 +787,39 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         _run_expiry(store, data, now, args.ls, show_held=False)  # deletes or queues the changed windows' Label Studio tasks
     code = 0
     started = time.monotonic()
+    gw_summary: dict[str, object] | None = None
     try:
-        with _ollama_client() as client:
-            recorded = teacher.run(store, scheme_module.load(), now, args.limit, client, args.model)
+        all_moments = bool(getattr(args, "all_moments", False))
+        if getattr(args, "provider", "ollama") == "modelgateway":
+            gw = gateway.GatewayNarrator(
+                gateway.api_key_from_env(),
+                model=args.model or "auto",
+                allow_fallback=not getattr(args, "no_fallback", False),
+                transport=_gateway_transport(),
+            )
+            try:
+                recorded = teacher.run_gateway(
+                    store, scheme_module.load(), now, args.limit, gw, all_moments=all_moments
+                )
+            finally:
+                gw_summary = gw.stats_summary()
+                gw.close()
+        else:
+            if all_moments:
+                print("suggest: --all-moments is supported with --provider modelgateway only")
+                return 1
+            with _ollama_client() as client:
+                recorded = teacher.run(
+                    store, scheme_module.load(), now, args.limit, client, args.model or teacher.DEFAULT_MODEL
+                )
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
         return 1
     except ollama.OllamaError as exc:
         print(f"Ollama: {exc}")
+        code = 1
+    except gateway.GatewayError as exc:
+        print(f"ModelGateway: {exc}")
         code = 1
     else:
         line = f"recorded {recorded} suggestion(s)"
@@ -704,6 +827,14 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
             elapsed = time.monotonic() - started
             line += f" in {elapsed:.0f} s ({elapsed / recorded:.1f} s per window)"
         print(line)
+    if gw_summary is not None:
+        from .ask import evaluate as eval_mod
+
+        formatted = eval_mod._format_gateway_models(gw_summary)
+        if formatted:
+            failovers = gw_summary.get("failovers", 0)
+            note = f"; failovers {failovers}" if failovers else ""
+            print(f"models: {formatted}{note}")
     t = teacher.totals(store)
     answers = t.pop("answers", 0)
     errors = ", ".join(f"{name} {n}" for name, n in sorted(t.items())) or "none"
@@ -800,28 +931,226 @@ def _print_adopted(recorded: int, unknown: int) -> None:
         print(f"Label Studio: {unknown} task(s) hold windows the store doesn't know; delete them in Label Studio")
 
 
+def _gateway_transport() -> httpx.BaseTransport | None:
+    """Optional httpx transport for ModelGateway (tests replace this with a MockTransport)."""
+    return None
+
+
+def _twitch_transport() -> httpx.BaseTransport | None:
+    """Optional httpx transport for Twitch GQL (tests replace this with a MockTransport)."""
+    return None
+
+
+def _emote_transport() -> httpx.BaseTransport | None:
+    """Optional httpx transport for 7TV/BTTV/FFZ emotes (tests replace this with a MockTransport)."""
+    return None
+
+
+def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
+    try:
+        res = vod_export.export_vod(
+            args.vod,
+            from_json=args.from_json,
+            now=now,
+            max_moments=args.max_moments,
+            ordinary=args.ordinary,
+            max_seconds=args.max_seconds,
+            language=args.language,
+            transport=_twitch_transport(),
+            third_party_emotes=(False if args.no_third_party_emotes else None),
+            emote_transport=_emote_transport(),
+        )
+    except (vod_export.VodExportError, ExportRejected) as exc:
+        print(f"export-vod: {exc}")
+        return 1
+    out_path: Path = args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(res.payload)
+    print(
+        f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
+        f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"
+    )
+    if res.truncated:
+        print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
+    return 0
+
+
+def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    _run_expiry(store, data, now, args.ls)
+    try:
+        res = vod_export.export_vod(
+            args.vod,
+            from_json=args.from_json,
+            now=now,
+            max_moments=args.max_moments,
+            ordinary=args.ordinary,
+            max_seconds=args.max_seconds,
+            language=args.language,
+            transport=_twitch_transport(),
+            third_party_emotes=(False if args.no_third_party_emotes else None),
+            emote_transport=_emote_transport(),
+        )
+    except (vod_export.VodExportError, ExportRejected) as exc:
+        print(f"export-vod: {exc}")
+        return 1
+    out_path = args.out if args.out is not None else (data / "inbox" / f"vod-{res.vod_id}.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(res.payload)
+    print(
+        f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
+        f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"
+    )
+    if res.truncated:
+        print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
+    if args.do_import:
+        imp = ingest.import_export(store, out_path, data / "imported", now)
+        print(
+            f"import: {imp.windows_added} added, {imp.windows_duplicate} duplicate,"
+            f" {imp.skipped_language} skipped (language), {imp.skipped_expired} skipped (expired)"
+        )
+    return 0
+
+
 def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
     from .page import app as page_app  # FastAPI, Jinja and uvicorn load only for this command
 
     _run_expiry(store, data, now, args.ls)  # with Label Studio, so its annotations are pulled first (B11)
-    nr = None if args.no_model else narrator.Narrator(_ollama_client(), model=args.model)  # asks nothing yet
+    gw: gateway.GatewayNarrator | None = None
+    if args.no_model:
+        nr = None
+    elif args.provider == "modelgateway":
+        model_spec = args.model or "auto"
+        gw = gateway.GatewayNarrator(
+            gateway.api_key_from_env(),
+            model=model_spec,
+            allow_fallback=not args.no_fallback,
+            transport=_gateway_transport(),
+        )
+        nr = gw
+    else:
+        model_name = args.model or narrator.DEFAULT_MODEL
+        nr = narrator.Narrator(_ollama_client(), model=model_name)  # asks nothing yet
     app = page_app.create_app(
         store, scheme_module.load(), data / "models", imported_dir=data / "imported", narrator=nr,
-        cpu_captions=args.cpu_captions,
+        cpu_captions=args.cpu_captions, show_suggestions=getattr(args, "show_suggestions", False),
     )  # fmt: skip
     print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
-    page_app.serve(app, host=args.host, port=args.port)
+    try:
+        page_app.serve(app, host=args.host, port=args.port)
+    finally:
+        if gw is not None:
+            gw.close()
     return 0
 
 
-def _ask_eval(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+def _ask_eval_standalone(now: datetime, args: argparse.Namespace) -> int:
     from .ask import evaluate  # the ask package loads the page module (FastAPI, Jinja)
 
+    if args.provider == "modelgateway":
+        model_spec = args.model or "auto"
+        nr = gateway.GatewayNarrator(
+            gateway.api_key_from_env(),
+            model=model_spec,
+            allow_fallback=not args.no_fallback,
+            transport=_gateway_transport(),
+        )
+        try:
+            return evaluate.run(nr, scheme_module.load(), args.questions, now, print, limit=args.limit)
+        finally:
+            nr.close()
     client = _ollama_client()
+    model_name = args.model or narrator.DEFAULT_MODEL
     try:
-        return evaluate.run(narrator.Narrator(client, model=args.model), scheme_module.load(), args.questions, now, print)
+        return evaluate.run(
+            narrator.Narrator(client, model=model_name),
+            scheme_module.load(),
+            args.questions,
+            now,
+            print,
+            limit=args.limit,
+        )
     finally:
         client.close()
+
+
+def _ask_eval(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    return _ask_eval_standalone(now, args)
+
+
+def _fmt_health_row(item: gateway.RankedModel) -> str:
+    h = item.health
+    p = item.pricing
+    state = item.state if item.runnable else f"{item.state}:{item.reason}"
+    price_part = ""
+    if p is not None:
+        cch_1k = p.est_usd_per_1k_asks(cached=True)
+        price_part = f"  cch=${cch_1k:.2f}/1k (${p.prompt_per_m:g}/${p.completion_per_m:g})"
+    if h is None:
+        return f"  {item.model_id:<22} {state:<20} health=-         24h=-      lat=-       tps=-{price_part}"
+    ok_pct = f"{h.success_pct:.1f}%" if h.success_pct is not None else "-"
+    lat = f"{h.latency_ms / 1000:.1f}s" if h.latency_ms is not None else "-"
+    tps = f"{h.tokens_per_second:.0f}" if h.tokens_per_second is not None else "-"
+    errs = [f"{e:.0f}%" for e in h.recent_error_pct if e is not None and e > 0]
+    err = f" err={','.join(errs)}" if errs else ""
+    return (
+        f"  {item.model_id:<22} {state:<20} {h.status}({h.green_bars}/3)"
+        f"  24h={ok_pct:<6}  lat={lat:<5}  tps={tps:<4}{price_part}{err}"
+    )
+
+
+def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
+    api_key = gateway.api_key_from_env()
+    transport = _gateway_transport()
+    try:
+        ranked, catalog_from_key, health_ok = gateway.inspect_gateway_models(
+            api_key=api_key,
+            transport=transport,
+        )
+    except gateway.GatewayError as exc:
+        print(f"ModelGateway: {exc}")
+        return 1
+    runnable = [r for r in ranked if r.runnable]
+    excluded = [r for r in ranked if not r.runnable]
+    src_parts = ["v1/models" if catalog_from_key else "public-status-only"]
+    src_parts.append("24h-metrics" if health_ok else "no-metrics")
+    print(f"ModelGateway ({', '.join(src_parts)}): {len(runnable)} recent runnable, {len(excluded)} excluded")
+    shown = ranked if args.all else runnable
+    if not shown:
+        print("  (no runnable recent models found)")
+    else:
+        for item in shown:
+            print(_fmt_health_row(item))
+    if not args.probe:
+        return 0
+    if not api_key:
+        print("ModelGateway: MODELGATEWAY_API_KEY is not set; set it to run --probe")
+        return 1
+    try:
+        results = gateway.probe_recent_models(
+            api_key=api_key,
+            scheme=scheme_module.load(),
+            questions_path=ASK_QUESTIONS,
+            now=now,
+            limit=args.limit,
+            timeout_s=args.timeout,
+            transport=transport,
+        )
+    except gateway.GatewayError as exc:
+        print(f"ModelGateway: {exc}")
+        return 1
+    print(f"probe (top {len(results)} runnable, 1 made-up BrainChat check):")
+    if not results:
+        print("  (no models probed)")
+        return 1
+    any_ok = False
+    for res in results:
+        status = "OK" if res.ok else f"FAIL ({res.status})"
+        any_ok = any_ok or res.ok
+        print(
+            f"  {res.model_id:<26} {status:<20} {res.latency_ms:>5}ms"
+            f"  intent={'ok' if res.exact_intent else 'no'}  filters={'ok' if res.exact_filters else 'no'}"
+        )
+    return 0 if any_ok else 1
 
 
 # --- demo -------------------------------------------------------------------------------------------

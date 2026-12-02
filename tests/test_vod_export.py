@@ -1,0 +1,562 @@
+"""Offline tests for ``vod_export``, ``export-vod``, ``suggest --all-moments``, and ``page --show-suggestions``.
+
+All tests use made-up ``fakechan01`` GQL/JSON fixtures in ``tmp_path`` with ``httpx.MockTransport``.
+Never touches real Twitch VODs, real chat, or ``CHATBRAIN_DATA``.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from chatbrain import cli, export_format, gateway, paths, vod_export
+from chatbrain import scheme as scheme_module
+from chatbrain.ask import query as q_mod
+from chatbrain.page import app as page_app
+from chatbrain.store import Store
+
+SECRET_KEY = "sk-test-vod-export-key-987654"
+
+
+def _synthetic_gql_comments(duration_s: int = 1200) -> list[dict[str, Any]]:
+    """Build synthetic Twitch GQL comment edges with two clear Moment bursts at ~180s and ~720s."""
+    edges: list[dict[str, Any]] = []
+    cid = 1
+    # Background chatter across the stream (1-2 posters per 30s)
+    for off in range(20, duration_s - 20, 25):
+        u_num = (off % 5) + 1
+        edges.append({
+            "cursor": f"cur-{cid}",
+            "node": {
+                "id": f"cid-{cid}",
+                "contentOffsetSeconds": off,
+                "commenter": {"id": f"uid-bg-{u_num}", "login": f"bguser{u_num}", "displayName": f"BgUser{u_num}"},
+                "message": {"body": "nice stream", "fragments": [{"text": "nice stream"}]},
+            },
+        })
+        cid += 1
+
+    # Moment 1 around 185s: 12 distinct posters laughing with emote + @mentions
+    for i in range(12):
+        off = 175 + (i % 18)
+        mention = "@KnownChatter0" if i == 3 else ("@OtherStranger" if i == 4 else "")
+        text = f"{mention} KEKW haha".strip()
+        frags: list[dict[str, Any]] = []
+        if mention:
+            frags.append({"text": f"{mention} "})
+        frags.append({"text": "KEKW", "emote": {"emoteID": "fake-kekw-1"}})
+        frags.append({"text": " haha"})
+        edges.append({
+            "cursor": f"cur-{cid}",
+            "node": {
+                "id": f"cid-{cid}",
+                "contentOffsetSeconds": off,
+                "commenter": {"id": f"uid-m1-{i}", "login": f"KnownChatter{i}", "displayName": f"KnownChatter{i}"},
+                "message": {"body": text, "fragments": frags},
+            },
+        })
+        cid += 1
+
+    # Moment 2 around 725s: 10 distinct posters cheering (same commenter uid-m1-0 posts again -> must get fresh sN!)
+    for i in range(10):
+        off = 715 + (i % 18)
+        uid = "uid-m1-0" if i == 5 else f"uid-m2-{i}"
+        login = "KnownChatter0" if i == 5 else f"CheerChatter{i}"
+        edges.append({
+            "cursor": f"cur-{cid}",
+            "node": {
+                "id": f"cid-{cid}",
+                "contentOffsetSeconds": off,
+                "commenter": {"id": uid, "login": login, "displayName": login},
+                "message": {"body": "LETS GO PogChamp", "fragments": [{"text": "LETS GO "}, {"text": "PogChamp", "emote": {"emoteID": "fake-pog-2"}}]},
+            },
+        })
+        cid += 1
+
+    edges.sort(key=lambda e: (e["node"]["contentOffsetSeconds"], e["node"]["id"]))
+    return edges
+
+
+def _empty_emote_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(lambda _req: httpx.Response(404))
+
+
+def _mock_twitch_transport(
+    *,
+    vod_id: str = "999000111",
+    owner_id: str = "555444333",
+    started_at: datetime,
+    duration_s: int = 1200,
+    edges: list[dict[str, Any]],
+    trigger_integrity_once: bool = False,
+) -> httpx.MockTransport:
+    integrity_fired = [False]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if "query" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "video": {
+                            "id": vod_id,
+                            "title": "Fake Stream\tWith\nControl Chars",
+                            "createdAt": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "lengthSeconds": duration_s,
+                            "language": "en",
+                            "owner": {"id": owner_id, "login": "FakeChan01"},
+                        }
+                    }
+                },
+            )
+        assert body.get("operationName") == "VideoCommentsByOffsetOrCursor"
+        vars_ = body["variables"]
+        if "cursor" in vars_:
+            if trigger_integrity_once and not integrity_fired[0]:
+                integrity_fired[0] = True
+                return httpx.Response(200, json={"errors": [{"message": "failed integrity check"}]})
+            cur = vars_["cursor"]
+            idx = next((i + 1 for i, e in enumerate(edges) if e["cursor"] == cur), len(edges))
+        else:
+            off = vars_.get("contentOffsetSeconds", 0)
+            idx = next((i for i, e in enumerate(edges) if e["node"]["contentOffsetSeconds"] >= off), len(edges))
+        page = edges[idx : idx + 25]
+        has_next = (idx + 25) < len(edges)
+        return httpx.Response(
+            200,
+            json={"data": {"video": {"comments": {"edges": page, "pageInfo": {"hasNextPage": has_next}}}}},
+        )
+
+    return httpx.MockTransport(handler)
+
+
+# --- 1. VOD ID / URL parsing ----------------------------------------------------------------------
+
+
+def test_parse_vod_id() -> None:
+    assert vod_export.parse_vod_id("2345678901") == "2345678901"
+    assert vod_export.parse_vod_id("https://www.twitch.tv/videos/2345678901") == "2345678901"
+    assert vod_export.parse_vod_id("https://twitch.tv/videos/2345678901?t=01h02m03s") == "2345678901"
+    for bad in ("", "abc", "https://evil.example.com/videos/2345678901", "https://www.twitch.tv/fakechan01"):
+        with pytest.raises(vod_export.VodExportError):
+            vod_export.parse_vod_id(bad)
+
+
+# --- 2. GQL pagination, integrity fallback, emotes, and strict anonymization ----------------------
+
+
+def test_gql_export_privacy_mentions_emotes_and_integrity_fallback() -> None:
+    now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    started_at = now - timedelta(hours=3)
+    edges = _synthetic_gql_comments(1200)
+    transport = _mock_twitch_transport(started_at=started_at, duration_s=1200, edges=edges, trigger_integrity_once=True)
+
+    res = vod_export.export_vod(
+        "https://www.twitch.tv/videos/999000111",
+        now=now,
+        max_moments=5,
+        ordinary=2,
+        transport=transport,
+        emote_transport=_empty_emote_transport(),
+    )
+    assert res.vod_id == "999000111"
+    assert res.channel == "fakechan01"
+    assert res.moments >= 2
+    assert res.bins == 120
+
+    # Must strictly pass BrainChat's own fail-closed parser
+    parsed = export_format.parse_export(res.payload)
+    assert parsed.format == export_format.EXPORT_FORMAT_V2
+    assert len(parsed.streams) == 1
+    assert parsed.streams[0].title == "Fake Stream With Control Chars"
+
+    # ZERO raw usernames / user IDs anywhere in exported bytes
+    raw_text = res.payload.decode("utf-8")
+    for forbidden in ("KnownChatter", "OtherStranger", "CheerChatter", "bguser", "uid-m1", "displayName", "commenter_login"):
+        assert forbidden not in raw_text
+
+    # Verify @KnownChatter0 was rewritten to @s<N> and @OtherStranger to @user in Moment 1
+    m1 = next(w for w in parsed.windows if w.anchor_kind == "moment" and any(e.name == "KEKW" for m in w.messages for e in m.emotes))
+    texts = [m.text for m in m1.messages]
+    assert any("@s" in t for t in texts)
+    assert any("@user" in t for t in texts)
+    assert any(e.id == "tw-fake-kekw-1" and e.name == "KEKW" for m in m1.messages for e in m.emotes)
+
+
+def test_export_refuses_too_new_and_too_old_vods() -> None:
+    now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    edges = _synthetic_gql_comments(600)
+
+    # Ended 10 minutes ago (< 1h age rule)
+    t_new = _mock_twitch_transport(started_at=now - timedelta(minutes=20), duration_s=600, edges=edges)
+    with pytest.raises(vod_export.VodExportError, match="1 hour"):
+        vod_export.export_vod("999000111", now=now, transport=t_new, emote_transport=_empty_emote_transport())
+
+    # Ended 15 days ago (> 14d text lifetime)
+    t_old = _mock_twitch_transport(started_at=now - timedelta(days=15, hours=1), duration_s=600, edges=edges)
+    with pytest.raises(vod_export.VodExportError, match="14 days"):
+        vod_export.export_vod("999000111", now=now, transport=t_old, emote_transport=_empty_emote_transport())
+
+
+# --- 3. Offline --from-json TwitchDownloaderCLI conversion ----------------------------------------
+
+
+def test_export_from_local_json_standalone_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    now = datetime.now(timezone.utc)
+    started_at = now - timedelta(hours=4)
+    td_doc = {
+        "streamer": {"name": "fakechan02", "id": 12345},
+        "video": {
+            "id": "888777666",
+            "title": "Offline Dump Test",
+            "created_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "length": 600,
+        },
+        "comments": [
+            {
+                "_id": f"td-{i}",
+                "content_offset_seconds": 180 + (i % 10),
+                "commenter": {"_id": f"u-{i}", "name": f"viewer{i}"},
+                "message": {"body": "KEKW", "fragments": [{"text": "KEKW", "emoticon": {"emoticon_id": "e1"}}]},
+            }
+            for i in range(10)
+        ],
+    }
+    src = tmp_path / "dump.json"
+    out = tmp_path / "out-export.json"
+    src.write_text(json.dumps(td_doc), encoding="utf-8")
+
+    rc = cli.main(["export-vod", "--from-json", str(src), "--out", str(out)])
+    stdout = capsys.readouterr().out
+    assert rc == 0, stdout
+    assert out.is_file()
+    assert "viewer0" not in out.read_text(encoding="utf-8")
+    parsed = export_format.parse_export(out.read_bytes())
+    assert parsed.streams[0].channel == "fakechan02"
+    assert any(w.anchor_kind == "moment" for w in parsed.windows)
+
+
+# --- 4. Full offline product loop: export-vod --import -> suggest --all-moments -> page --show-suggestions ---
+
+
+def test_full_product_loop_export_suggest_all_moments_and_show_suggestions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.setenv("MODELGATEWAY_API_KEY", SECRET_KEY)
+
+    now = datetime.now(timezone.utc)
+    started_at = now - timedelta(hours=3)
+    edges = _synthetic_gql_comments(1200)
+    monkeypatch.setattr(
+        cli,
+        "_twitch_transport",
+        lambda: _mock_twitch_transport(started_at=started_at, duration_s=1200, edges=edges),
+    )
+    monkeypatch.setattr(cli, "_emote_transport", _empty_emote_transport)
+
+    data = tmp_path / "data"
+    rc = cli.main(["--data-dir", str(data), "export-vod", "999000111", "--import", "--max-moments", "5", "--ordinary", "2"])
+    out1 = capsys.readouterr().out
+    assert rc == 0, out1
+    assert "import:" in out1
+
+    # Mock ModelGateway for suggest --all-moments AND page Ask
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"data": {"windows": {"24h": {"models": [
+                    {"model_name": "gpt-6.1-terra", "request_count": 50, "success_rate": 99.0,
+                     "avg_latency_ms": 1500.0, "avg_tps": 20.0, "recent_error_rates": [0.0, 0.0, 0.0]}
+                ]}}}},
+            )
+        if req.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "chat"]}]},
+            )
+        body = json.loads(req.content.decode("utf-8"))
+        sys_txt = body["messages"][0]["content"]
+        if "2-minute window" in sys_txt:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({
+                    "doing": {"value": ["laughing"], "not_sure": []},
+                    "aimed_at": {"value": "game_content", "not_sure": []},
+                    "feeling": {"value": "supportive", "not_sure": []},
+                    "tone": {"value": "playful", "not_sure": []},
+                })}}]},
+            )
+        if body.get("response_format"):
+            q = q_mod.blank() | {"intent": "find_moments", "doing": ["laughing"], "time": "all"}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(q)}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Chat laughed at {F1}."}}]})
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(gw_handler))
+
+    # --all-moments labels Moments directly without needing `assign`
+    rc2 = cli.main(["--data-dir", str(data), "suggest", "--provider", "modelgateway", "--all-moments", "--limit", "5"])
+    out2 = capsys.readouterr().out
+    assert rc2 == 0, out2
+    assert "errors: none" in out2
+    assert "with answers" in out2
+
+    scheme = scheme_module.load()
+    with Store(data / cli.DB_NAME) as store:
+        # Default (show_suggestions=False): Moments remain unlabeled (zero regression!)
+        app_off = page_app.create_app(store, scheme, data / "models", imported_dir=data / "imported", show_suggestions=False)
+        c_off = TestClient(app_off, base_url="http://127.0.0.1:14612")
+        w_off = c_off.get("/api/v1/world").json()
+        assert all(m["doing"] == [] for m in w_off["streams"][0]["moments"])
+
+        # Opt-in (show_suggestions=True) + ModelGateway narrator:
+        nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(gw_handler))
+        try:
+            app_on = page_app.create_app(
+                store, scheme, data / "models", imported_dir=data / "imported", narrator=nr, show_suggestions=True
+            )
+            c_on = TestClient(app_on, base_url="http://127.0.0.1:14612")
+            w_on = c_on.get("/api/v1/world").json()
+            moments_on = w_on["streams"][0]["moments"]
+            assert moments_on
+            assert all(m["doing"] == ["laughing"] and m["source"] == "local_model" for m in moments_on)
+
+            # Ask SQL finds the ModelGateway-labeled laughing Moments!
+            headers = {"origin": "http://127.0.0.1:14612", "content-type": "application/json"}
+            a = c_on.post("/api/v1/ask", headers=headers, json={"q": "show laughing moments"}).json()
+            assert a["pending"] is None
+            assert a["intent"] == "find_moments"
+            assert len(a["ids"]) == len(moments_on)
+
+            # Owner label (origin='aron') overrides suggestion!
+            wid0 = moments_on[0]["window_id"]
+            with store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO labels (window_id, origin, project, provenance, labels_version, guide_version,"
+                    " answers_json, not_sure_json, created_at) VALUES (?, 'aron', 'page', 'corrected-on-page', ?, ?, ?, '{}', ?)",
+                    (wid0, scheme.version, scheme.guide_version, json.dumps({"doing": ["cheering"]}), export_format.iso(now)),
+                )
+            w_after = c_on.get("/api/v1/world").json()
+            m0 = next(m for m in w_after["streams"][0]["moments"] if m["window_id"] == wid0)
+            assert m0["doing"] == ["cheering"]
+            assert m0["source"] == "owner_label"
+            # Moment page glance shows "Model suggestions." (not "No model yet.") when show_suggestions=True
+            home_html = c_on.get("/").text
+            assert "Model suggestions." in home_html
+            assert "No model yet." not in home_html
+        finally:
+            nr.close()
+
+
+# --- 5. Third-party emotes (7TV / BTTV / FFZ) -----------------------------------------------------
+
+
+def test_fetch_third_party_emotes_precedence_and_fault_tolerance() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url == "https://api.frankerfacez.com/v1/set/global":
+            return httpx.Response(
+                200,
+                json={"sets": {"3": {"emoticons": [{"id": 10, "name": "Shared"}, {"id": 11, "name": "PogU"}]}}},
+            )
+        if url == "https://api.betterttv.net/3/cached/emotes/global":
+            return httpx.Response(
+                200,
+                json=[{"id": "bglob1", "code": "Shared"}, {"id": "bglob2", "code": "catJAM"}],
+            )
+        if url == "https://7tv.io/v3/emote-sets/global":
+            return httpx.Response(
+                200,
+                json={"emotes": [{"id": "sglob1", "name": "Shared"}, {"id": "sglob2", "name": "KEKW"}]},
+            )
+        if url == "https://api.frankerfacez.com/v1/room/id/555444333":
+            return httpx.Response(
+                200,
+                json={"sets": {"9": {"emoticons": [{"id": 99, "name": "Shared"}, {"id": 100, "name": "FFZChan"}]}}},
+            )
+        if url == "https://api.betterttv.net/3/cached/users/twitch/555444333":
+            return httpx.Response(
+                200,
+                json={
+                    "channelEmotes": [{"id": "bchan1", "code": "Shared"}],
+                    "sharedEmotes": [{"id": "bchan2", "code": "catJAM"}],
+                },
+            )
+        if url == "https://7tv.io/v3/users/twitch/555444333":
+            return httpx.Response(
+                200,
+                json={"emote_set": {"emotes": [{"id": "schan1", "name": "Shared"}]}},
+            )
+        return httpx.Response(404)
+
+    emotes = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(handler))
+    # 7TV channel wins over BTTV/FFZ channel and all globals
+    assert emotes["Shared"] == export_format.Emote(id="7tv-schan1", name="Shared")
+    # BTTV channel overrides BTTV global
+    assert emotes["catJAM"] == export_format.Emote(id="bttv-bchan2", name="catJAM")
+    # Global 7TV + global FFZ + channel FFZ all present
+    assert emotes["KEKW"] == export_format.Emote(id="7tv-sglob2", name="KEKW")
+    assert emotes["PogU"] == export_format.Emote(id="ffz-11", name="PogU")
+    assert emotes["FFZChan"] == export_format.Emote(id="ffz-100", name="FFZChan")
+
+    # Fault tolerance: 500, 404, and ConnectTimeout are all silently skipped
+    def flaky_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "frankerfacez" in url:
+            raise httpx.ConnectTimeout("timed out")
+        if "betterttv" in url:
+            return httpx.Response(500)
+        if url == "https://7tv.io/v3/emote-sets/global":
+            return httpx.Response(200, json={"emotes": [{"id": "ok7", "name": "KEKW"}]})
+        return httpx.Response(404)
+
+    partial = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(flaky_handler))
+    assert partial == {"KEKW": export_format.Emote(id="7tv-ok7", name="KEKW")}
+
+
+def test_export_vod_tags_third_party_emotes_in_order_and_hides_owner_id() -> None:
+    now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    started_at = now - timedelta(hours=3)
+    edges = _synthetic_gql_comments(1200)
+    # Inject a rich message inside Moment 1 (around 180s) combining native Twitch + 7TV (x2) + BTTV + FFZ
+    edges.append({
+        "cursor": "cur-tp",
+        "node": {
+            "id": "cid-tp-mix",
+            "contentOffsetSeconds": 180,
+            "commenter": {"id": "uid-tp-1", "login": "tpviewer", "displayName": "TPViewer"},
+            "message": {
+                "body": "Kappa KEKW KEKW catJAM PogU",
+                "fragments": [
+                    {"text": "Kappa", "emote": {"emoteID": "25"}},
+                    {"text": " KEKW KEKW catJAM PogU"},
+                ],
+            },
+        },
+    })
+    edges.sort(key=lambda e: (e["node"]["contentOffsetSeconds"], e["node"]["id"]))
+
+    twitch_t = _mock_twitch_transport(owner_id="555444333", started_at=started_at, duration_s=1200, edges=edges)
+    emote_calls: list[str] = []
+
+    def emote_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        emote_calls.append(url)
+        if url == "https://7tv.io/v3/users/twitch/555444333":
+            return httpx.Response(
+                200,
+                json={"emote_set": {"emotes": [
+                    {"id": "7tv1", "name": "KEKW"},
+                    {"id": "7tvdup", "name": "Kappa"},  # must NOT duplicate native Twitch Kappa
+                ]}},
+            )
+        if url == "https://api.betterttv.net/3/cached/emotes/global":
+            return httpx.Response(200, json=[{"id": "bttv1", "code": "catJAM"}])
+        if url == "https://api.frankerfacez.com/v1/room/id/555444333":
+            return httpx.Response(200, json={"sets": {"1": {"emoticons": [{"id": 99, "name": "PogU"}]}}})
+        return httpx.Response(404)
+
+    res = vod_export.export_vod(
+        "999000111",
+        now=now,
+        max_moments=5,
+        ordinary=2,
+        transport=twitch_t,
+        emote_transport=httpx.MockTransport(emote_handler),
+    )
+    assert res.third_party_emotes == 4
+    assert any("555444333" in u for u in emote_calls)
+
+    # Strict contract parse + owner_id NEVER serialized anywhere in exported bytes
+    raw = res.payload.decode("utf-8")
+    assert "555444333" not in raw
+    parsed = export_format.parse_export(res.payload)
+
+    mix_msg = next(
+        m for w in parsed.windows for m in w.messages if m.text == "Kappa KEKW KEKW catJAM PogU"
+    )
+    assert [(e.id, e.name) for e in mix_msg.emotes] == [
+        ("tw-25", "Kappa"),
+        ("7tv-7tv1", "KEKW"),
+        ("7tv-7tv1", "KEKW"),
+        ("bttv-bttv1", "catJAM"),
+        ("ffz-99", "PogU"),
+    ]
+
+    # third_party_emotes=False skips all emote HTTP calls
+    emote_calls.clear()
+    res_off = vod_export.export_vod(
+        "999000111",
+        now=now,
+        max_moments=5,
+        ordinary=2,
+        transport=_mock_twitch_transport(owner_id="555444333", started_at=started_at, duration_s=1200, edges=edges),
+        third_party_emotes=False,
+        emote_transport=httpx.MockTransport(emote_handler),
+    )
+    assert res_off.third_party_emotes == 0
+    assert emote_calls == []
+
+
+# --- 6. Retry/backoff on transient GQL failures & comment-cap truncation warning ------------------
+
+
+def test_gql_retries_transient_errors_and_flags_comment_cap() -> None:
+    now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    started_at = now - timedelta(hours=3)
+    edges = _synthetic_gql_comments(1200)
+    base_handler = _mock_twitch_transport(started_at=started_at, duration_s=1200, edges=edges).handler
+    calls = [0]
+
+    def flaky_gql(req: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        if calls[0] == 3:
+            raise httpx.ReadTimeout("slow")
+        if calls[0] == 4:
+            return httpx.Response(503)
+        return base_handler(req)
+
+    res = vod_export.export_vod(
+        "999000111",
+        now=now,
+        max_moments=5,
+        ordinary=2,
+        transport=httpx.MockTransport(flaky_gql),
+        emote_transport=_empty_emote_transport(),
+        retry_base_s=0.0,
+        sleep=lambda _s: None,
+    )
+    assert res.truncated is False
+    assert res.comments_read == len(edges)
+
+    # Hitting max_comments sets truncated=True
+    res_cap = vod_export.export_vod(
+        "999000111",
+        now=now,
+        max_moments=5,
+        ordinary=2,
+        max_comments=10,
+        transport=_mock_twitch_transport(started_at=started_at, duration_s=1200, edges=edges),
+        emote_transport=_empty_emote_transport(),
+        retry_base_s=0.0,
+        sleep=lambda _s: None,
+    )
+    assert res_cap.comments_read == 10
+    assert res_cap.truncated is True

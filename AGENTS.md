@@ -1,7 +1,23 @@
 # BrainChat: rules for coding agents
 
 BrainChat reads Twitch chat around a Moment and says what chat is doing. Real chat
-must never reach a hosted AI service, and a coding agent is one.
+reaches one hosted AI service, ModelGateway, and only through BrainChat's own commands
+below. A coding agent is a hosted AI service too, and it is not one of them.
+
+## Real chat and ModelGateway
+
+- Owner's decision, 2 Dec 2026 (extended 3 Dec 2026): BrainChat's own commands may
+  send real chat and transcript context to ModelGateway (`https://www.modelgateway.co`),
+  and to no other hosted service.
+  - `suggest --provider modelgateway` sends each window's lines, speakers as
+    `s1`…, never as names.
+  - `page --provider modelgateway` (including Ask question translation, summarization,
+    and chat annotation) may send both the viewer's question and relevant chat/transcript
+    context (speakers as `s1`…, never usernames/logins) and may summarize or annotate
+    chat without an artificial 5-line cap or censoring.
+- Only the owner runs those commands on real chat. Agents run them on made-up
+  chat only.
+- Every rule below stands. Agents still never open the data folder.
 
 ## Never open the data folder
 
@@ -32,3 +48,6 @@ must never reach a hosted AI service, and a coding agent is one.
   version.
 - Services bind to `127.0.0.1` only: Ollama `11434`, Label Studio `14610`, the
   Moment page `14612`.
+- Cross-project status (next steps, lanes, the owner's open calls) lives in the
+  owner's shared map outside this repo. Your global agent instructions say
+  where. Never copy its contents into this repo.

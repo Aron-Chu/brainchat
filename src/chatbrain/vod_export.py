@@ -156,10 +156,10 @@ def make_gql_client(
     timeout_s: float = 20.0,
 ) -> httpx.Client:
     """Build a hardened sync httpx.Client for Twitch GQL."""
-    url = _require_gql_url(GQL_URL)
+    _require_gql_url(GQL_URL)
     cid = (client_id or os.environ.get("TWITCH_CLIENT_ID") or DEFAULT_CLIENT_ID).strip()
     return httpx.Client(
-        base_url=url,
+        base_url="https://gql.twitch.tv",
         headers={
             "Client-ID": cid,
             "Content-Type": "application/json",
@@ -260,7 +260,7 @@ def _post_gql(
     last_resp: httpx.Response | None = None
     for attempt in range(max_retries + 1):
         try:
-            r = client.post("", json=payload)
+            r = client.post(GQL_URL, json=payload)
         except httpx.HTTPError as exc:
             last_exc = exc
             if attempt < max_retries:

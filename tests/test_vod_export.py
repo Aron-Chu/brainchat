@@ -689,3 +689,34 @@ def test_export_vod_live_fetch_failures_print_one_plain_line_no_chat_no_partial_
     assert not out_dir.exists() or list(out_dir.iterdir()) == []
     if case in ("too_new", "too_old"):
         assert comment_calls[0] == 0  # fails fast before fetching comments
+
+
+def test_gql_client_posts_exact_path_without_trailing_slash() -> None:
+    """Regression: httpx.Client(base_url='https://gql.twitch.tv/gql').post('') sent '/gql/' -> HTTP 404."""
+    seen_urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        if req.url.path != "/gql":
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "video": {
+                        "id": "123456789",
+                        "title": "Test VOD",
+                        "createdAt": "2026-11-24T18:00:00Z",
+                        "lengthSeconds": 600,
+                        "language": "en",
+                        "owner": {"id": "42", "login": "fakechan01"},
+                    }
+                }
+            },
+        )
+
+    with vod_export.make_gql_client(transport=httpx.MockTransport(handler)) as client:
+        assert str(client.build_request("POST", vod_export.GQL_URL).url) == "https://gql.twitch.tv/gql"
+        meta = vod_export.fetch_vod_metadata(client, "123456789")
+        assert meta.channel == "fakechan01"
+    assert seen_urls == ["https://gql.twitch.tv/gql"]

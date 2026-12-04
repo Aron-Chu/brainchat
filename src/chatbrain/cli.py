@@ -277,6 +277,10 @@ def _parser() -> argparse.ArgumentParser:
         "--show-suggestions", action="store_true",
         help="show teacher/ModelGateway suggestions on unlabeled Moments (opt-in)",
     )  # fmt: skip
+    p.add_argument(
+        "--ask-mode", default="auto", choices=("auto", "agent", "classic"),
+        help="ask engine: agent (open-ended streaming/ReplayForge analyst, default for modelgateway) or classic",
+    )  # fmt: skip
     p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call a model")
     p.set_defaults(command=_page)
 
@@ -332,6 +336,11 @@ def _parser() -> argparse.ArgumentParser:
         "--no-third-party-emotes",
         action="store_true",
         help="skip best-effort 7TV/BTTV/FFZ emote tagging on live VOD exports",
+    )
+    p.add_argument(
+        "--full-chat",
+        action="store_true",
+        help="tile all active 2-minute intervals outside Moments as ordinary windows for full-stream chat search",
     )
     p.set_defaults(command=_export_vod)
 
@@ -984,6 +993,7 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
             transport=_twitch_transport(),
             third_party_emotes=(False if args.no_third_party_emotes else None),
             emote_transport=_emote_transport(),
+            full_chat=bool(getattr(args, "full_chat", False)),
         )
     except (vod_export.VodExportError, ExportRejected) as exc:
         print(f"export-vod: {exc}")
@@ -1017,6 +1027,7 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
             transport=_twitch_transport(),
             third_party_emotes=(False if args.no_third_party_emotes else None),
             emote_transport=_emote_transport(),
+            full_chat=bool(getattr(args, "full_chat", False)),
         )
     except (vod_export.VodExportError, ExportRejected) as exc:
         print(f"export-vod: {exc}")
@@ -1062,9 +1073,14 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
         model_name = args.model or narrator.DEFAULT_MODEL
         nr = narrator.Narrator(_ollama_client(), model=model_name)  # asks nothing yet
     show_sug = bool(getattr(args, "show_suggestions", False))
+    raw_mode = getattr(args, "ask_mode", "auto")
+    if raw_mode == "auto":
+        ask_mode = "agent" if (nr is not None and args.provider == "modelgateway") else "classic"
+    else:
+        ask_mode = raw_mode if nr is not None else "classic"
     app = page_app.create_app(
         store, scheme_module.load(), data / "models", imported_dir=data / "imported", narrator=nr,
-        cpu_captions=args.cpu_captions, show_suggestions=show_sug,
+        cpu_captions=args.cpu_captions, show_suggestions=show_sug, ask_mode=ask_mode,
     )  # fmt: skip
     print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
     if not show_sug:

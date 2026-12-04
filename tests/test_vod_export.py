@@ -794,3 +794,36 @@ def test_gql_offset_mode_stays_sticky_and_skips_bucket_overlap() -> None:
     assert [r.comment_id for r in rows] == ["m1", "m2", "m3"]
     # Cursor was attempted once, hit integrity, and NEVER sent again
     assert sum(1 for v in seen_vars if "cursor" in v) == 1
+
+
+def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
+    """full_chat=True tiles all active 2-minute intervals outside Moments with zero overlap or identity leaks."""
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
+    started = now - timedelta(hours=3)
+    meta = vod_export.VodMeta(
+        vod_id="888777666",
+        channel="fakechan01",
+        title="Full Chat Test",
+        started_at=started,
+        duration_s=900,
+    )
+    comments: list[vod_export.RawComment] = []
+    # Steady chatter every 20 seconds across the 15-minute VOD + one big spike around 400 s
+    cid = 0
+    for sec in range(10, 890, 20):
+        cid += 1
+        comments.append(vod_export.RawComment(f"c{cid}", sec * 1000, f"u{cid % 8}", f"login{cid % 8}", "chatting here"))
+    for k in range(30):
+        cid += 1
+        comments.append(vod_export.RawComment(f"s{cid}", (395 + (k % 15)) * 1000, f"spike{k}", f"slogin{k}", "PogU huge play"))
+
+    res = vod_export.build_vod_export(meta, comments, now=now, max_moments=2, full_chat=True)
+    exp = export_format.parse_export(res.payload)
+    assert res.moments >= 1 and res.ordinary >= 4
+    # Verify strictly non-overlapping windows and zero duplicate message IDs
+    spans = sorted((w.start_at, w.end_at) for w in exp.windows)
+    for (_s1, e1), (s2, _e2) in zip(spans, spans[1:]):
+        assert e1 <= s2
+    all_mids = [m.message_id for w in exp.windows for m in w.messages]
+    assert len(all_mids) == len(set(all_mids))
+    assert b"slogin" not in res.payload and b"login0" not in res.payload

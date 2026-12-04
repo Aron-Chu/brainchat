@@ -56,7 +56,7 @@ from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, S
 
 log = logging.getLogger("chatbrain.ask")
 
-WAITING = ("read", "caption")  # the stages a page script still posts for
+WAITING = ("read", "caption", "agent")  # the stages a page script still posts for
 NO_ASK = "No such ask: it may have expired."
 LOCK_POLL_S = 0.2
 REFS_MAX = 20  # previous rows sent to step 1 as refs
@@ -126,6 +126,10 @@ LOC_GATEWAY = (
     "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption."
     " Numbers come from stored labels and counts."
 )
+LOC_GATEWAY_AGENT = (
+    "Uses ModelGateway (modelgateway.co): streaming & ReplayForge chat analyst. Sends your question and anonymized"
+    " chat excerpts (s1…; never usernames)."
+)
 
 
 def _provider(nr: Any) -> str:
@@ -137,7 +141,8 @@ def dock(page: Any) -> dict[str, Any]:
     and the CPU line when the model runs there."""
     nr = page.narrator
     prov = _provider(nr)
-    loc = LOC_GATEWAY if prov == "modelgateway" else LOC_LOCAL
+    is_agent = getattr(page, "ask_mode", "classic") == "agent"
+    loc = (LOC_GATEWAY_AGENT if is_agent else LOC_GATEWAY) if prov == "modelgateway" else LOC_LOCAL
     if nr is None:  # ``page --no-model``: 10b's banner
         return {"banner": True, "head": HEAD_OFF, "body": BODY, "fix": None, "slow": None, "provider": prov, "loc": loc}
     st = nr.state()
@@ -185,18 +190,19 @@ def _captions_on(page: Any, st: nar.State) -> bool:
 
 
 def start(page: Any, notes: dict[str, Any], answer: Answer, window_id: str | None) -> None:
-    """A new typed ask: wait on step 1 when the model can run, else record why it didn't."""
+    """A new typed ask: wait on step 1 (or agent) when the model can run, else record why it didn't."""
     nr = page.narrator
     if nr is None:
         return
     st = nr.state()
+    agent_mode = getattr(page, "ask_mode", "classic") == "agent"
     if st.ok:
-        m: dict[str, Any] = {"stage": "read"}
+        m: dict[str, Any] = {"stage": "agent" if agent_mode else "read"}
         if window_id is not None:
             m["window"] = window_id  # the Moment the ask was posted from, for a refined per-Moment query
     else:
         m = {"stage": "done", "read": _read_problem(st.problem)}
-        if wants_words(answer, notes):
+        if not agent_mode and wants_words(answer, notes):
             m["caption"] = _caption_problem(st.problem)
     notes["model"] = m
 
@@ -528,16 +534,72 @@ def _stage(row: dict[str, Any] | None) -> str | None:
     return ((json.loads(row["query_json"]).get("notes") or {}).get("model") or {}).get("stage")
 
 
+def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, Any], ev: threading.Event) -> _Write:
+    from . import agent as agent_mod
+
+    notes = dict(stored.get("notes") or {})
+    q0 = stored["query"]
+    ids0 = json.loads(row["result_window_ids_json"])
+    res = agent_mod.run_agent(page, nr, row, stored, ev)
+
+    if res.status == "stopped":
+        notes["model"] = {"stage": "done", "read": "stopped"}
+        return _Write(stored | {"notes": notes}, row["question"], ids0, row["summary"], "stopped", q0["intent"])
+
+    if res.status == "ok" and res.answer:
+        notes["model"] = {"stage": "done", "read": "agent"}
+        notes["agent"] = {
+            "status": "ok",
+            "steps": res.steps,
+            "cited": res.cited,
+            "touched": res.touched,
+            "follow_ups": res.follow_ups,
+            "model": res.model,
+        }
+        return _Write(stored | {"notes": notes}, row["question"], list(res.cited), res.answer, "agent", "agent")
+
+    if res.status in ("refused", "rate_limited") and res.answer:
+        notes["model"] = {"stage": "done", "read": f"agent_{res.status}"}
+        notes["agent"] = {
+            "status": res.status,
+            "reason": res.reason or res.status,
+            "steps": res.steps,
+            "cited": [],
+            "touched": [],
+            "follow_ups": [],
+            "model": res.model,
+        }
+        return _Write(
+            stored | {"notes": notes}, row["question"], [], res.answer, f"agent_{res.status}", f"agent:{res.status}"
+        )
+
+    # Fallback to deterministic keyword answer on gateway/model failure
+    reason = res.reason or "failed"
+    notes["model"] = {"stage": "done", "read": reason if reason in READ_LINE else "failed"}
+    notes["agent"] = {
+        "status": "fallback",
+        "reason": reason,
+        "steps": res.steps,
+        "cited": [],
+        "touched": [],
+        "follow_ups": [],
+    }
+    return _Write(stored | {"notes": notes}, row["question"], ids0, row["summary"], reason, q0["intent"])
+
+
 def _rewrite(page: Any, row: dict[str, Any], stored: dict[str, Any], *, question: str | None, ids: list[str],
              summary: str | None) -> None:  # fmt: skip
     from . import ask_expires  # the package's expiry rule (B26); imported here, the package imports this module
 
     created = parse_dt(row["created_at"], "created_at")
-    made = (stored.get("notes") or {}).get("caption_for") or {}
+    notes = stored.get("notes") or {}
+    made = notes.get("caption_for") or {}
+    touched = (notes.get("agent") or {}).get("touched") or []
+    exp_ids = list(dict.fromkeys([*ids, *touched]))
     page.store.update_ask(
         row["id"], question=question, query_json=json.dumps(stored, ensure_ascii=False, sort_keys=True),
         follow_up=stored["query"]["follow_up"], result_window_ids=ids,
-        expires_at=ask_expires(page, ids, created, page.now(), query=stored["query"]), summary=summary,
+        expires_at=ask_expires(page, exp_ids, created, page.now(), query=stored["query"]), summary=summary,
         summary_msgs=made.get("msgs") or (),  # a line a deletion check dropped meanwhile: the caption isn't stored
     )  # fmt: skip
 
@@ -564,7 +626,10 @@ def advance(page: Any, ask_id: int) -> None:
                 return
             stored = json.loads(row["query_json"])
             ran = time.monotonic()
-            w = (_read if stage == "read" else _caption)(page, nr, row, stored, ev)
+            if stage == "agent":
+                w = _run_agent_step(page, nr, row, stored, ev)
+            else:
+                w = (_read if stage == "read" else _caption)(page, nr, row, stored, ev)
             took = round((time.monotonic() - ran) * 1000)
             with page.ask_lock:
                 now_row = page.store.ask(ask_id, page.now())
@@ -597,7 +662,7 @@ def stop(page: Any, ask_id: int) -> None:
         stage = m.get("stage")
         if stage not in WAITING:
             return
-        if stage == "read":
+        if stage in ("read", "agent"):
             notes["model"] = {"stage": "done", "read": "stopped"}
         else:
             notes["model"] = {"stage": "done", "read": m.get("read", "edited"), "caption": "stopped"}
@@ -624,6 +689,59 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
     stage = m.get("stage")
     read, cap = m.get("read"), m.get("caption")
     ms = notes.get("ms") or {}
+
+    if stage == "agent" and nr is not None:
+        asked.pending = "agent"
+        asked.waiting = "Checking stream chat…"
+        asked.stopped_text = "Stopped checking stream chat. The keyword answer stays."
+        asked.skeleton = False
+        return
+
+    ag = notes.get("agent")
+    if isinstance(ag, dict):
+        ag_steps = [
+            Step(str(s.get("text") or ""), s.get("state") if s.get("state") in ("done", "skipped", "failed") else "done",
+                 ms_of(s.get("ms")))
+            for s in (ag.get("steps") or [])
+            if isinstance(s, dict)
+        ]
+        status = ag.get("status")
+        if status == "ok":
+            if row.get("summary"):
+                cited = [w for w in (ag.get("cited") or []) if isinstance(w, str)]
+                a.steps = ag_steps
+                a.line = [row["summary"]]
+                a.more = None
+                a.chips = []
+                a.follow_ups = []
+                a.ids = cited
+                ms_cards = page.moments(page.windows(cited), page.now(), page.plan()) if cited else []
+                a.blocks = (
+                    [{"kind": "cards", "moments": ms_cards, "max_posters": max([x.win.count("joining_posters") for x in ms_cards] + [1])}]
+                    if ms_cards
+                    else []
+                )
+                asked.answer_parts = _parts(row["summary"], cited)
+                asked.agent_follow_ups = [str(f) for f in (ag.get("follow_ups") or []) if isinstance(f, str)]
+                return
+            asked.no_caption = STALE
+            return
+        if status in ("refused", "rate_limited") and row.get("summary"):
+            a.steps = ag_steps
+            a.line = [row["summary"]]
+            a.more = None
+            a.chips = []
+            a.blocks = []
+            a.follow_ups = []
+            a.ids = []
+            asked.agent_refused = True
+            asked.answer_parts = [row["summary"]]
+            return
+        if status == "fallback":
+            a.steps.extend(ag_steps)
+            a.how = "keywords"
+            return
+
     if read in READ_LINE:
         state = READ_STATE.get(read, "done")
         a.steps.append(Step(READ_LINE[read], state, ms_of(ms.get("read")) if state != "skipped" else None))

@@ -196,14 +196,20 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
     for w in page.windows(a.ids):
         if w.stream_id not in streams:
             streams.append(w.stream_id)
+    ag_refused = "off_topic" if x.agent_refused else None
+    if x.agent_refused:
+        row = page.store.ask(ask_id, page.now())
+        if row is not None:
+            ag_note = (json.loads(row["query_json"]).get("notes") or {}).get("agent") or {}
+            ag_refused = ag_note.get("reason") or "off_topic"
     return {
         "version": API_VERSION,
         "rev": world_rev(page),
         "thread_id": thread_id,
         "ask_id": ask_id,
-        "intent": q.get("intent"),
-        "refused": a.refused or (x.echo[len("[refused: "):-1] if x.refused else None),
-        "reason": q.get("reason"),
+        "intent": "agent" if (x.answer_parts and not x.agent_refused) else q.get("intent"),
+        "refused": a.refused or ag_refused or (x.echo[len("[refused: "):-1] if x.refused else None),
+        "reason": ag_refused or q.get("reason"),
         "line": a.line_text,
         "caption": _caption_text(x.caption),
         "refined": bool(x.refined),
@@ -223,7 +229,7 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "pending": x.pending,
         "steps": [{"label": s.text, "state": s.state, "ms": s.ms} for s in a.steps],
         "suggestions": list(a.suggestions),
-        "follow_ups": [label for label, _toks in a.follow_ups],
+        "follow_ups": list(x.agent_follow_ups) if x.agent_follow_ups else [label for label, _toks in a.follow_ups],
     }
 
 
@@ -259,7 +265,7 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
         try:
             thread_id, ask_id = await run_in_threadpool(
                 ask_mod.submit, page, body.get("q") or "", thread_id=body.get("thread_id"),
-                window_id=body.get("window_id"), channel=channel, stream_time=True,
+                window_id=body.get("window_id"), channel=channel, stream_id=stream_id, stream_time=True,
             )  # fmt: skip
             await run_in_threadpool(_finish_model_steps, page, ask_id)
             return JSONResponse(await run_in_threadpool(asked, page, thread_id, ask_id))

@@ -779,14 +779,15 @@ class Store:
         query_json: str,
         follow_up: str,
         result_window_ids: list[str],
+        summary: str | None = None,
     ) -> int:
         """Store one ask; returns its ID."""
         with self.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO asks (thread_id, created_at, expires_at, question, query_json, follow_up,"
-                " result_window_ids_json, summary) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                " result_window_ids_json, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (thread_id, iso(created_at), iso(expires_at), question, query_json, follow_up,
-                 json.dumps(list(result_window_ids))),
+                 json.dumps(list(result_window_ids)), summary),
             )  # fmt: skip
             return int(cur.lastrowid or 0)
 

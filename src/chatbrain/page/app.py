@@ -355,7 +355,10 @@ class Page:
         narrator: Any = None,
         cpu_captions: bool = False,
         show_suggestions: bool = False,
+        ask_mode: str = "classic",
     ) -> None:
+        from ..ask.agent import RateLimiter
+
         self.store = store
         self.scheme = scheme
         self.models_dir = Path(models_dir)
@@ -369,6 +372,8 @@ class Page:
         self.narrator = narrator
         self.cpu_captions = cpu_captions  # captions even while the model runs on the CPU
         self.show_suggestions = show_suggestions  # opt-in fallback to teacher/ModelGateway suggestions
+        self.ask_mode = ask_mode  # "classic" (fixed intents) or "agent" (open-ended streaming/ReplayForge analyst)
+        self.agent_limiter = RateLimiter()
         self.model_lock = threading.Lock()  # one model step (or the preload) at a time
         self.ask_lock = threading.Lock()  # a model step's write and Stop's write
         self.preloader: threading.Thread | None = None
@@ -1141,6 +1146,7 @@ def create_app(
     narrator: Any = None,
     cpu_captions: bool = False,
     show_suggestions: bool = False,
+    ask_mode: str = "classic",
 ) -> FastAPI:
     """The page over ``store``. Page start (expiry, then the rung-0 backfill) runs here, before
     the app is returned; ``hourly`` starts the thread that repeats both every hour while it runs.
@@ -1163,6 +1169,7 @@ def create_app(
         narrator=narrator,
         cpu_captions=cpu_captions,
         show_suggestions=show_suggestions,
+        ask_mode=ask_mode,
     )
     page.maintain()
 
@@ -1389,9 +1396,9 @@ def create_app(
         form = await request.form()
         try:
             q = one(form, "q")
-            thread_id, window_id = one(form, "thread_id"), one(form, "window_id")
+            thread_id, window_id, stream_id = one(form, "thread_id"), one(form, "window_id"), one(form, "stream_id")
             thread_id, ask_id = await run_in_threadpool(
-                ask_mod.submit, page, q or "", thread_id=thread_id, window_id=window_id
+                ask_mod.submit, page, q or "", thread_id=thread_id, window_id=window_id, stream_id=stream_id
             )
         except Refused as e:
             return refused(e)

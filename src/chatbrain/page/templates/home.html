@@ -44,7 +44,7 @@
 {% endif %}
 </div>
 {% if current %}
-{{ dock(thread_id, suggestions, model, history) }}
+{{ dock(thread_id, suggestions, model, history, current.stream_id) }}
 {% endif %}
 {#- The side lane (Task 4, G1): an opened Moment or the All N list; a modal sheet on a phone.
     F3 (Task 6, G-8): ``?thread=`` opens it on the thread's answers, without the script too. -#}

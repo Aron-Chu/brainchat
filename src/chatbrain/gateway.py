@@ -1103,6 +1103,27 @@ class GatewayNarrator:
         assert parsed is not None
         return parsed, self.model
 
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        step: str = "agent",
+        max_tokens: int = 700,
+        stop: threading.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Run one multi-turn JSON-object chat step with live model failover."""
+        _, parsed = self._run_with_failover(
+            messages,
+            step=step,
+            max_tokens=max_tokens,
+            json_mode=True,
+            stop=stop,
+            timeout_s=timeout_s,
+        )
+        assert parsed is not None
+        return parsed
+
 
 # --- Live made-up 1-question probe -------------------------------------------------------------
 

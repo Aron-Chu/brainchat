@@ -927,6 +927,37 @@ def pick_ordinary(
     return sorted(picked)
 
 
+def tile_ordinary(
+    comments: Sequence[RawComment],
+    moment_anchors_s: Sequence[int],
+    *,
+    duration_s: int,
+) -> list[int]:
+    """Tile all uncovered >= 120 s intervals in ``[0, duration_s)`` with non-overlapping 2-minute ordinary windows."""
+    if duration_s < 120 or not comments:
+        return []
+    occupied = sorted((max(0, m - 30), min(duration_s, m + 90)) for m in moment_anchors_s)
+    gaps: list[tuple[int, int]] = []
+    cur = 0
+    for start_s, end_s in occupied:
+        if start_s > cur:
+            gaps.append((cur, start_s))
+        cur = max(cur, end_s)
+    if cur < duration_s:
+        gaps.append((cur, duration_s))
+
+    offsets_s = [c.offset_ms // 1000 for c in comments]
+    has_msg_in_min = set(offsets_s)
+    anchors: list[int] = []
+    for g_start, g_end in gaps:
+        pos = g_start
+        while pos + 120 <= g_end:
+            if any(sec in has_msg_in_min for sec in range(pos, pos + 120)):
+                anchors.append(pos + 30)
+            pos += 120
+    return anchors
+
+
 # --- Strict anonymization & export builder ------------------------------------------------------
 
 
@@ -1033,6 +1064,7 @@ def build_vod_export(
     language: str | None = None,
     third_party_emotes: int = 0,
     truncated: bool = False,
+    full_chat: bool = False,
 ) -> VodExportResult:
     """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments."""
     if language is not None:
@@ -1055,12 +1087,15 @@ def build_vod_export(
         max_moments=max_moments,
         min_posters=min_posters,
     )
-    ordinary_anchors = pick_ordinary(
-        activity.chatters,
-        moments,
-        duration_s=duration_s,
-        count=ordinary,
-    )
+    if full_chat:
+        ordinary_anchors = tile_ordinary(comments, moments, duration_s=duration_s)
+    else:
+        ordinary_anchors = pick_ordinary(
+            activity.chatters,
+            moments,
+            duration_s=duration_s,
+            count=ordinary,
+        )
 
     windows: list[Window] = []
     for anchor_s in moments:
@@ -1125,6 +1160,7 @@ def export_vod(
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
+    full_chat: bool = False,
 ) -> VodExportResult:
     """Fetch a Twitch VOD (or load a local JSON dump) and return a validated ``chatbrain-export/2``."""
     truncated = False
@@ -1169,4 +1205,5 @@ def export_vod(
         language=language,
         third_party_emotes=tp_count,
         truncated=truncated,
+        full_chat=full_chat,
     )

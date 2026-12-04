@@ -218,6 +218,36 @@ class Narrator:
             raise StepFailed("bad_json")
         return doc
 
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        step: str = "agent",
+        max_tokens: int = 700,
+        stop: threading.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Run one multi-turn JSON-object chat step against local Ollama."""
+        body = {
+            "model": self.model,
+            "messages": messages,
+            "format": "json",
+            "stream": True,
+            "think": False,
+            "keep_alive": KEEP_ALIVE,
+            "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": max_tokens},
+        }
+        text = self._chat(body, step=step, stop=stop, timeout_s=timeout_s)
+        try:
+            doc = _strict_json(text)
+        except ValueError:
+            log.info("%s failed code=bad_json", step)
+            raise StepFailed("bad_json") from None
+        if not isinstance(doc, dict):
+            log.info("%s failed code=bad_json", step)
+            raise StepFailed("bad_json")
+        return doc
+
     # --- step 2: the caption -------------------------------------------------------------------
 
     def summarize(

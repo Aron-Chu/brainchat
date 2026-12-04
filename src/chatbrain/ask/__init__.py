@@ -83,6 +83,9 @@ class Asked:
     caption: list[Any] = field(default_factory=list)  # text and (n, window_id) citations
     no_caption: str | None = None  # why there is no caption, when one was wanted
     provider: str = "ollama"  # "none", "ollama", or "modelgateway"
+    answer_parts: list[Any] = field(default_factory=list)  # agent answer text & (n, window_id) citations
+    agent_refused: bool = False  # True when the agent refused off-topic / abuse / rate-limit
+    agent_follow_ups: list[str] = field(default_factory=list)  # natural-language follow-up questions
 
 
 def valid_thread(thread_id: str | None) -> bool:
@@ -152,6 +155,7 @@ def submit(
     thread_id: str | None = None,
     window_id: str | None = None,
     channel: str | None = None,
+    stream_id: str | None = None,
     stream_time: bool = False,
 ) -> tuple[str, int]:
     """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``.
@@ -175,6 +179,50 @@ def submit(
     previous = json.loads(last["query_json"])["query"] if last else None
     previous_ids = json.loads(last["result_window_ids_json"]) if last else []
 
+    agent_mode = getattr(page, "ask_mode", "classic") == "agent" and page.narrator is not None
+    if agent_mode:
+        from . import agent as agent_mod
+
+        hard_ref = keywords.refusal(text)
+        if hard_ref in ("identity", "outbound", "as_streamer"):
+            ref_q = q_mod.blank() | {"intent": "cant_answer", "reason": hard_ref}
+            thread = thread_id or secrets.token_hex(8)
+            ask_id = _store(
+                page, thread_id=thread, now=now, question=f"[refused: {hard_ref}]", query=ref_q,
+                window_id=None, notes={}, ids=[],
+            )
+            log.info("ask intent=refused:%s codes=- results=0 ms=%d", hard_ref, round((time.monotonic() - started) * 1000))
+            return thread, ask_id
+
+        pre = agent_mod.precheck_abuse(text)
+        if pre is not None:
+            pre_reason, pre_msg = pre
+            ref_q = q_mod.blank() | {"intent": "cant_answer", "reason": "off_topic"}
+            notes_ref: dict[str, Any] = {
+                "model": {"stage": "done", "read": "agent_refused"},
+                "agent": {
+                    "status": "refused",
+                    "reason": pre_reason,
+                    "steps": [{"text": "Blocked off-topic or unsafe request", "state": "done", "ms": 0}],
+                    "cited": [],
+                    "touched": [],
+                    "follow_ups": [],
+                },
+            }
+            thread = thread_id or secrets.token_hex(8)
+            ask_id = page.store.add_ask(
+                thread_id=thread,
+                created_at=now,
+                expires_at=ask_expires(page, [], now, query=ref_q),
+                question=text,
+                query_json=json.dumps({"query": ref_q, "window_id": None, "notes": notes_ref}, ensure_ascii=False, sort_keys=True),
+                follow_up="new",
+                result_window_ids=[],
+                summary=pre_msg,
+            )
+            log.info("ask intent=agent_refused:%s codes=- results=0 ms=%d", pre_reason, round((time.monotonic() - started) * 1000))
+            return thread, ask_id
+
     words = time.monotonic()
     parsed = keywords.parse(text, page.scheme, held, previous=previous, window_id=window_id, stream_time=stream_time)
     # a phrase carried from the earlier ask was checked against that ask's question; a new one must
@@ -183,8 +231,8 @@ def submit(
     checked = q_mod.check(parsed.query, page.scheme, held, question=text, carried_phrase=carried)
     words_ms = _ms_since(words)
     q = checked.query
-    refused = parsed.refused
-    if refused is None and q["intent"] == "cant_answer" and q["reason"] in REFUSALS:
+    refused = None if agent_mode else parsed.refused
+    if not agent_mode and refused is None and q["intent"] == "cant_answer" and q["reason"] in REFUSALS:
         refused = q["reason"]
     stream_channel: str | None = None
     if channel is not None and not refused and not q["channel"] and channel in held.channels:
@@ -212,6 +260,8 @@ def submit(
             notes["viewers"] = True
         if stream_channel is not None:
             notes["stream_channel"] = stream_channel
+        if stream_id is not None and isinstance(stream_id, str) and len(stream_id) <= 128:
+            notes["stream_id"] = stream_id
         if stream_time:
             notes["stream_time"] = True
         if parsed.at_bare_two_part:

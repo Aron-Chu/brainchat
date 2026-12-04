@@ -38,7 +38,86 @@ from . import app as app_mod
 
 API_VERSION = 1
 BODY_MAX = 4096  # bytes: a question is at most 300 characters
-ASK_KEYS = ("q", "thread_id", "window_id", "stream_id")
+ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes")
+_ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id")
+_EMOTE_PROVIDER_RANK = {"7TV": 0, "BTTV": 1, "FFZ": 2, "Twitch": 3, "Emote": 4}
+
+
+def emote_provider(emote_id: str) -> str:
+    """Map an emote_id prefix to its provider label."""
+    eid = (emote_id or "").lower()
+    if eid.startswith("7tv-"):
+        return "7TV"
+    if eid.startswith("bttv-"):
+        return "BTTV"
+    if eid.startswith("ffz-"):
+        return "FFZ"
+    if eid.startswith("tw-"):
+        return "Twitch"
+    return "Emote"
+
+
+def stream_emotes(
+    page: app_mod.Page,
+    *,
+    stream_id: str | None = None,
+    query: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """All stored emotes (7TV, BTTV, FFZ, Twitch, custom) with usage counts, for autocomplete & tagging."""
+    cap = max(1, min(500, int(limit)))
+    channel: str | None = None
+    if stream_id is not None:
+        found = next((s for s in page.streams(page.now()) if s.stream_id == stream_id), None)
+        if found is None:
+            return []
+        channel = found.channel
+
+    by_name: dict[str, dict[str, Any]] = {}
+    with page.store.lock:
+        if channel is not None:
+            name_rows = page.store.conn.execute(
+                "SELECT name, emote_id FROM emote_names WHERE channel = ?", (channel,)
+            ).fetchall()
+        else:
+            name_rows = page.store.conn.execute("SELECT name, emote_id FROM emote_names").fetchall()
+
+        for name, emote_id in name_rows:
+            prov = emote_provider(str(emote_id))
+            cur = by_name.get(name)
+            if cur is None:
+                by_name[name] = {"name": str(name), "provider": prov, "uses": 0, "windows": 0}
+            elif _EMOTE_PROVIDER_RANK.get(prov, 99) < _EMOTE_PROVIDER_RANK.get(cur["provider"], 99):
+                cur["provider"] = prov
+
+        where_sql = "WHERE w.stream_id = ?" if stream_id is not None else ""
+        params: tuple[Any, ...] = (stream_id,) if stream_id is not None else ()
+        count_rows = page.store.conn.execute(
+            f"SELECT n.name, SUM(e.value) AS uses, COUNT(DISTINCT w.window_id) AS windows"
+            f" FROM windows w"
+            f" JOIN features f ON f.window_id = w.window_id"
+            f" JOIN json_each(f.json, '$.emote_counts') e"
+            f" JOIN emote_names n ON n.emote_id = e.key AND n.channel = w.channel"
+            f" {where_sql}"
+            f" GROUP BY n.name",
+            params,
+        ).fetchall()
+        for name, uses, wins in count_rows:
+            cur = by_name.get(name)
+            if cur is not None:
+                cur["uses"] = int(uses or 0)
+                cur["windows"] = int(wins or 0)
+
+    items = list(by_name.values())
+    q_clean = (query or "").strip().lower()
+    if q_clean:
+        prefix = [x for x in items if x["name"].lower().startswith(q_clean)]
+        substr = [x for x in items if q_clean in x["name"].lower() and not x["name"].lower().startswith(q_clean)]
+        prefix.sort(key=lambda x: (-x["uses"], x["name"].lower(), x["name"]))
+        substr.sort(key=lambda x: (-x["uses"], x["name"].lower(), x["name"]))
+        return (prefix + substr)[:cap]
+    items.sort(key=lambda x: (-x["uses"], x["name"].lower(), x["name"]))
+    return items[:cap]
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -240,6 +319,18 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
     def api_world() -> JSONResponse:
         return JSONResponse(world(page))
 
+    @app.get("/api/v1/emotes")
+    def api_emotes(stream_id: str | None = None, q: str | None = None, limit: int = 200) -> JSONResponse:
+        if stream_id is not None:
+            found = next((s for s in page.streams(page.now()) if s.stream_id == stream_id), None)
+            if found is None:
+                return _error(404, "No such stream.")
+        return JSONResponse({
+            "version": API_VERSION,
+            "stream_id": stream_id,
+            "emotes": stream_emotes(page, stream_id=stream_id, query=q, limit=limit),
+        })
+
     @app.post("/api/v1/ask")
     async def api_ask(request: Request) -> JSONResponse:
         if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
@@ -253,8 +344,18 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
             return _error(400, "Not asked: the request isn't JSON.")
         if not isinstance(body, dict) or any(k not in ASK_KEYS for k in body):
             return _error(400, f"Not asked: send only {', '.join(ASK_KEYS)}.")
-        if any(body.get(k) is not None and not isinstance(body[k], str) for k in ASK_KEYS):
+        if any(body.get(k) is not None and not isinstance(body[k], str) for k in _ASK_TEXT_KEYS):
             return _error(400, "Not asked: every field is text.")
+        raw_tagged = body.get("tagged_emotes")
+        tagged_emotes: list[str] | None = None
+        if raw_tagged is not None:
+            if (
+                not isinstance(raw_tagged, list)
+                or len(raw_tagged) > 10
+                or any(not isinstance(x, str) or not x.strip() or len(x.strip()) > 100 for x in raw_tagged)
+            ):
+                return _error(400, "Not asked: tagged_emotes must be a list of up to 10 emote names.")
+            tagged_emotes = [x.strip() for x in raw_tagged]
         channel = None
         stream_id = body.get("stream_id")
         if stream_id is not None:
@@ -266,6 +367,7 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
             thread_id, ask_id = await run_in_threadpool(
                 ask_mod.submit, page, body.get("q") or "", thread_id=body.get("thread_id"),
                 window_id=body.get("window_id"), channel=channel, stream_id=stream_id, stream_time=True,
+                tagged_emotes=tagged_emotes,
             )  # fmt: skip
             await run_in_threadpool(_finish_model_steps, page, ask_id)
             return JSONResponse(await run_in_threadpool(asked, page, thread_id, ask_id))

@@ -996,3 +996,18 @@ body.sd-lock{overflow:hidden}
 @media (max-width:759.98px){
 .fc-note{display:none!important}
 }
+/* Universal 7TV-style Tab emote autocomplete & tag tray */
+.dock.sx-em-open .sug{display:none}
+.em-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.em-tag{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 4px 0 8px;border:1px solid var(--cb-accent-border);border-radius:var(--cb-r-sm);background:var(--cb-accent-soft);font:500 12px/1 var(--cb-font-mono);color:var(--cb-accent-text)}
+.em-tag .em-prov{padding:1px 4px;border-radius:3px;background:var(--cb-bg-panel);font:500 10px/1.2 var(--cb-font-sans);color:var(--cb-text-muted)}
+.em-tag .em-x{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:3px;font-family:var(--cb-font-sans);color:var(--cb-accent-text)}
+.em-tag .em-x:hover{background:var(--cb-bg-hover);color:var(--cb-text-strong)}
+.em-btn{flex:none;display:inline-grid;place-items:center;width:24px;height:24px;margin-bottom:4px;border:1px solid var(--cb-border);border-radius:var(--cb-r-xs);background:var(--cb-bg-panel);font:600 13px/1 var(--cb-font-mono);color:var(--cb-text-muted)}
+.em-btn:hover{border-color:var(--cb-accent-border);color:var(--cb-accent-text);background:var(--cb-accent-soft)}
+.em-pop{position:absolute;left:0;right:0;bottom:calc(100% + var(--cb-sp-sm));z-index:2;display:grid;gap:2px;max-height:260px;overflow-y:auto;padding:4px;background:var(--cb-bg-raised);border:1px solid var(--cb-border);border-radius:var(--cb-r-lg);box-shadow:var(--cb-shadow-high)}
+.em-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border-radius:var(--cb-r-md);text-align:left;color:var(--cb-text)}
+.em-item:hover,.em-item[aria-selected="true"]{background:var(--cb-accent-soft);color:var(--cb-text-strong)}
+.em-item .em-name{font:500 13px/1.2 var(--cb-font-mono);color:var(--cb-text-strong)}
+.em-item .em-prov{padding:1px 5px;border-radius:4px;background:var(--cb-neutral-soft);font:500 10.5px/1.3 var(--cb-font-sans);color:var(--cb-text-muted)}
+.em-item .em-cnt{margin-left:auto;font:400 12px/1 var(--cb-font-mono);color:var(--cb-text-muted);font-variant-numeric:tabular-nums}

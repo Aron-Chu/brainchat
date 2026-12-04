@@ -307,3 +307,120 @@ def test_agent_rate_limit_fallback_and_deletion_invalidation(world):
         assert "keywords" in art3 and "Moments match" in art3
     finally:
         nr_fail.close()
+
+
+# --- 6. Universal 7TV-style emote API & explicit emote tagging ---------------------------------
+
+
+def test_api_v1_emotes_all_providers_filtering_and_safety(world):
+    wid = world.new_moments[0]
+    with world.store.lock:
+        sid, ch = world.store.conn.execute(
+            "SELECT stream_id, channel FROM windows WHERE window_id = ?", (wid,)
+        ).fetchone()
+        world.store.conn.executemany(
+            "INSERT OR REPLACE INTO emote_names (channel, emote_id, name) VALUES (?, ?, ?)",
+            [
+                (ch, "7tv-001", "OMEGALUL"),
+                (ch, "bttv-002", "PepeLaugh"),
+                (ch, "ffz-003", "PogU"),
+                (ch, "tw-004", "Kappa"),
+                (ch, "custom-005", "CustomHype"),
+            ],
+        )
+        world.store.conn.commit()
+
+    c = pagekit.client(world)
+    r = c.get(f"/api/v1/emotes?stream_id={sid}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["version"] == 1
+    assert body["stream_id"] == sid
+    by_name = {e["name"]: e for e in body["emotes"]}
+    assert by_name["OMEGALUL"]["provider"] == "7TV"
+    assert by_name["PepeLaugh"]["provider"] == "BTTV"
+    assert by_name["PogU"]["provider"] == "FFZ"
+    assert by_name["Kappa"]["provider"] == "Twitch"
+    assert by_name["CustomHype"]["provider"] == "Emote"
+    # Verify no chat text or user identity fields leak
+    for item in body["emotes"]:
+        assert set(item.keys()) == {"name", "provider", "uses", "windows"}
+
+    # Prefix-first then substring filtering
+    rq = c.get(f"/api/v1/emotes?stream_id={sid}&q=pepe")
+    assert rq.status_code == 200
+    names_q = [e["name"] for e in rq.json()["emotes"]]
+    assert "PepeLaugh" in names_q
+
+    # Unknown stream returns 404
+    assert c.get("/api/v1/emotes?stream_id=no-such-stream").status_code == 404
+
+
+def test_tagged_emotes_wired_to_form_api_and_agent_prompt(world):
+    wid = world.new_moments[0]
+    with world.store.lock:
+        sid, ch = world.store.conn.execute(
+            "SELECT stream_id, channel FROM windows WHERE window_id = ?", (wid,)
+        ).fetchone()
+        world.store.conn.executemany(
+            "INSERT OR REPLACE INTO emote_names (channel, emote_id, name) VALUES (?, ?, ?)",
+            [(ch, "7tv-999", "KEKW"), (ch, "tw-888", "Kappa")],
+        )
+        world.store.conn.commit()
+
+    seen_user_ctxs: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_user_ctxs.append(json.loads(body["messages"][1]["content"]))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({
+                "action": "answer",
+                "answer": "KEKW and Kappa spiked in [1].",
+                "window_ids": [wid],
+                "follow_ups": [],
+            })}}]},
+        )
+
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        home = c.get("/").text
+        assert 'data-emotes="/api/v1/emotes' in home
+        assert "data-em-pop" in home
+        assert "data-em-tags" in home
+        assert "data-em-open" in home
+
+        # 1. HTML form POST /ask with tagged emotes (bogus emote dropped)
+        r = c.post(
+            "/ask",
+            data={"q": "When did chat spam KEKW?", "stream_id": sid, "emote": ["KEKW", "NotARealEmote"]},
+            headers=ORIGIN,
+            follow_redirects=False,
+        )
+        assert r.status_code == 303
+        ask_id = int(r.headers["location"].split("#a")[1])
+        art = _run_model(c, ask_id)
+        assert "KEKW and Kappa spiked" in art
+        ctx1 = seen_user_ctxs[-1]
+        assert [e["name"] for e in ctx1["tagged_emotes"]] == ["KEKW"]
+        assert ctx1["tagged_emotes"][0]["provider"] == "7TV"
+
+        # 2. JSON API POST /api/v1/ask with tagged_emotes
+        r2 = c.post(
+            "/api/v1/ask",
+            json={"q": "Compare KEKW and Kappa", "stream_id": sid, "tagged_emotes": ["KEKW", "Kappa", "UnknownOne"]},
+            headers=ORIGIN,
+        )
+        assert r2.status_code == 200
+        ctx2 = seen_user_ctxs[-1]
+        assert [(e["name"], e["provider"]) for e in ctx2["tagged_emotes"]] == [("KEKW", "7TV"), ("Kappa", "Twitch")]
+
+        # 3. Validation rejects non-list or >10 tagged_emotes
+        r_bad = c.post("/api/v1/ask", json={"q": "hi", "tagged_emotes": "KEKW"}, headers=ORIGIN)
+        assert r_bad.status_code == 400
+        r_many = c.post("/api/v1/ask", json={"q": "hi", "tagged_emotes": [f"E{i}" for i in range(11)]}, headers=ORIGIN)
+        assert r_many.status_code == 400
+    finally:
+        nr.close()

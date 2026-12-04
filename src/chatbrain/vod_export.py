@@ -72,7 +72,7 @@ _ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _MENTION_RE = re.compile(r"@([A-Za-z0-9_]+)")
 
 _META_QUERY = (
-    "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language owner { id login } } }"
+    "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language game { name } owner { id login } } }"
 )
 _COMMENTS_QUERY_OFFSET = (
     "query($videoID: ID!, $contentOffsetSeconds: Int) {"
@@ -103,6 +103,7 @@ class VodMeta:
     duration_s: int
     language: str = "en"
     owner_id: str | None = None
+    game: str | None = None
 
 
 @dataclass(frozen=True)
@@ -351,6 +352,8 @@ def fetch_vod_metadata(
     length_s = video.get("lengthSeconds")
     if type(length_s) is not int or length_s < 120:
         raise VodExportError(f"Twitch VOD {vod_id} is shorter than 120 seconds")
+    game_obj = video.get("game")
+    game_name = _clean_title(game_obj.get("name")) if isinstance(game_obj, dict) else _clean_title(game_obj)
     return VodMeta(
         vod_id=vod_id,
         channel=channel,
@@ -359,6 +362,7 @@ def fetch_vod_metadata(
         duration_s=length_s,
         language=_clean_language(video.get("language")),
         owner_id=owner_id,
+        game=game_name,
     )
 
 
@@ -614,6 +618,8 @@ def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
         raise VodExportError("VOD JSON video.length must be at least 120 seconds")
     owner_id_raw = streamer.get("id") or streamer.get("_id") or owner.get("id")
     owner_id = str(owner_id_raw).strip() if owner_id_raw is not None and str(owner_id_raw).strip() else None
+    raw_game = video.get("game") if "game" in video else doc.get("game")
+    game_name = _clean_title(raw_game.get("name")) if isinstance(raw_game, dict) else _clean_title(raw_game)
     meta = VodMeta(
         vod_id=vod_id_raw,
         channel=channel,
@@ -622,6 +628,7 @@ def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
         duration_s=int(length_raw),
         language=_clean_language(video.get("language") or doc.get("language")),
         owner_id=owner_id,
+        game=game_name,
     )
 
     raw_comments = doc.get("comments")
@@ -826,12 +833,18 @@ def build_activity(meta: VodMeta, comments: Sequence[RawComment], *, duration_s:
         if 0 <= b < n_bins:
             bins[b].add(c.commenter_key)
     counts = tuple(min(len(s), MAX_CHATTERS) for s in bins)
+    title = meta.title
+    if meta.game:
+        if not title:
+            title = _clean_title(f"[{meta.game}]")
+        elif meta.game.lower() not in title.lower():
+            title = _clean_title(f"[{meta.game}] {title}")
     return StreamActivity(
         stream_id=f"twvod-{meta.vod_id}",
         channel=meta.channel,
         started_at=meta.started_at,
         ended_at=meta.started_at + timedelta(seconds=capped_s),
-        title=meta.title,
+        title=title,
         bin_s=ACTIVITY_BIN_S,
         chatters=counts,
     )
@@ -1076,6 +1089,7 @@ def build_vod_export(
             duration_s=meta.duration_s,
             language=_clean_language(language, meta.language),
             owner_id=meta.owner_id,
+            game=meta.game,
         )
     exported_at, duration_s, ended_at = _validate_vod_window(meta, now=now, max_seconds=max_seconds)
 

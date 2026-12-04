@@ -913,6 +913,315 @@
     }
   }
 
+  // Universal 7TV-style Tab emote autocomplete & explicit tagging (7TV, BTTV, FFZ, Twitch, custom).
+  (function initEmotes() {
+    var form = document.querySelector("form[data-ask][data-emotes]");
+    if (!form) return;
+    var ta = form.querySelector("textarea[name=q]");
+    var wrap = form.closest(".sx-al");
+    var pop = wrap && wrap.querySelector("[data-em-pop]");
+    var tray = wrap && wrap.querySelector("[data-em-tags]");
+    var btn = form.querySelector("[data-em-open]");
+    if (!ta || !pop || !tray) return;
+
+    var endpoint = form.getAttribute("data-emotes");
+    var catalog = null;
+    var loading = false;
+    var pendingCbs = [];
+    var matches = [];
+    var activeIdx = 0;
+    var navigated = false;
+    var colonMode = false;
+    var forcedOpen = false;
+    var tabCycle = null; // {start, end, items, idx, taggedName}
+    var tagged = []; // [{name, provider}]
+
+    function flushCbs() {
+      var list = pendingCbs;
+      pendingCbs = [];
+      list.forEach(function (fn) { fn(); });
+    }
+
+    function loadCatalog(cb) {
+      if (catalog !== null) { if (cb) cb(); return; }
+      if (cb) pendingCbs.push(cb);
+      if (loading) return;
+      loading = true;
+      fetch(endpoint, { credentials: "same-origin" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          catalog = data && Array.isArray(data.emotes) ? data.emotes : [];
+          loading = false;
+          flushCbs();
+        })
+        .catch(function () {
+          catalog = [];
+          loading = false;
+          flushCbs();
+        });
+    }
+
+    function renderTags() {
+      form.querySelectorAll("input[type=hidden][name=emote]").forEach(function (inp) { inp.remove(); });
+      tray.innerHTML = "";
+      if (!tagged.length) {
+        tray.hidden = true;
+        return;
+      }
+      tray.hidden = false;
+      tagged.forEach(function (item) {
+        var inp = document.createElement("input");
+        inp.type = "hidden";
+        inp.name = "emote";
+        inp.value = item.name;
+        form.appendChild(inp);
+
+        var chip = document.createElement("span");
+        chip.className = "em-tag";
+        var nm = document.createElement("span");
+        nm.className = "em-tn";
+        nm.textContent = item.name;
+        chip.appendChild(nm);
+        if (item.provider) {
+          var pv = document.createElement("span");
+          pv.className = "em-prov";
+          pv.textContent = item.provider;
+          chip.appendChild(pv);
+        }
+        var rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "em-x";
+        rm.setAttribute("aria-label", "Remove " + item.name);
+        rm.textContent = "×";
+        rm.addEventListener("click", function () {
+          tagged = tagged.filter(function (x) { return x.name !== item.name; });
+          renderTags();
+          ta.focus();
+        });
+        chip.appendChild(rm);
+        tray.appendChild(chip);
+      });
+    }
+
+    function addTag(em, replaceName) {
+      if (replaceName && replaceName !== em.name) {
+        tagged = tagged.filter(function (x) { return x.name !== replaceName; });
+      }
+      if (!tagged.some(function (x) { return x.name === em.name; }) && tagged.length < 10) {
+        tagged.push({ name: em.name, provider: em.provider || "" });
+      }
+      renderTags();
+    }
+
+    function tokenAtCursor() {
+      var pos = ta.selectionStart;
+      if (pos !== ta.selectionEnd) return null;
+      var before = ta.value.slice(0, pos);
+      var m = /(?:^|\s)(:?)([^\s:]{1,64})$/.exec(before);
+      if (!m) {
+        var lone = /(?:^|\s)(:)$/.exec(before);
+        if (lone) return { start: pos - 1, end: pos, query: "", colon: true };
+        return null;
+      }
+      var hasColon = m[1] === ":";
+      var word = m[2];
+      var start = pos - word.length - (hasColon ? 1 : 0);
+      return { start: start, end: pos, query: word, colon: hasColon };
+    }
+
+    function filterEmotes(q) {
+      if (!catalog || !catalog.length) return [];
+      var ql = (q || "").toLowerCase();
+      if (!ql) return catalog.slice(0, 8);
+      var pref = [];
+      var sub = [];
+      for (var i = 0; i < catalog.length; i++) {
+        var em = catalog[i];
+        var nl = em.name.toLowerCase();
+        if (nl.indexOf(ql) === 0) pref.push(em);
+        else if (nl.indexOf(ql) > 0) sub.push(em);
+      }
+      return pref.concat(sub).slice(0, 8);
+    }
+
+    function closePop() {
+      pop.hidden = true;
+      pop.innerHTML = "";
+      matches = [];
+      activeIdx = 0;
+      navigated = false;
+      colonMode = false;
+      forcedOpen = false;
+      if (dock) dock.classList.remove("sx-em-open");
+    }
+
+    function renderPop() {
+      if (!matches.length) {
+        closePop();
+        return;
+      }
+      pop.innerHTML = "";
+      matches.forEach(function (em, idx) {
+        var row = document.createElement("button");
+        row.type = "button";
+        row.className = "em-item";
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", idx === activeIdx ? "true" : "false");
+        var nm = document.createElement("span");
+        nm.className = "em-name";
+        nm.textContent = em.name;
+        var pv = document.createElement("span");
+        pv.className = "em-prov";
+        pv.textContent = em.provider || "Emote";
+        var cnt = document.createElement("span");
+        cnt.className = "em-cnt";
+        cnt.textContent = em.uses ? em.uses + "×" : "";
+        row.appendChild(nm);
+        row.appendChild(pv);
+        row.appendChild(cnt);
+        row.addEventListener("mousedown", function (e) { e.preventDefault(); });
+        row.addEventListener("click", function () {
+          applyPick(em, true);
+          closePop();
+          ta.focus();
+        });
+        pop.appendChild(row);
+      });
+      pop.hidden = false;
+      if (dock) dock.classList.add("sx-em-open");
+    }
+
+    function applyPick(em, addSpace, cycleReplace) {
+      var tok = tokenAtCursor();
+      var start = tok ? tok.start : ta.selectionStart;
+      var end = tok ? tok.end : ta.selectionEnd;
+      var val = ta.value;
+      var insert = em.name + (addSpace ? " " : "");
+      ta.value = val.slice(0, start) + insert + val.slice(end);
+      var newPos = start + insert.length;
+      ta.setSelectionRange(newPos, newPos);
+      ta.style.height = "auto";
+      ta.style.height = ta.scrollHeight + "px";
+      addTag(em, cycleReplace);
+      return { start: start, end: newPos };
+    }
+
+    function updatePop() {
+      var tok = tokenAtCursor();
+      if (!tok) {
+        if (!forcedOpen) closePop();
+        return;
+      }
+      if (!tok.colon && tok.query.length < 2 && !forcedOpen) {
+        closePop();
+        return;
+      }
+      colonMode = tok.colon || forcedOpen;
+      matches = filterEmotes(tok.query);
+      activeIdx = 0;
+      navigated = false;
+      renderPop();
+    }
+
+    ta.addEventListener("focus", function () { loadCatalog(); });
+    ta.addEventListener("input", function () {
+      tabCycle = null;
+      forcedOpen = false;
+      if (catalog === null) loadCatalog(updatePop);
+      else updatePop();
+    });
+    ta.addEventListener("blur", function () {
+      window.setTimeout(function () {
+        if (!wrap.contains(document.activeElement)) closePop();
+      }, 120);
+    });
+
+    if (btn) {
+      btn.addEventListener("mousedown", function (e) { e.preventDefault(); });
+      btn.addEventListener("click", function () {
+        if (!pop.hidden && forcedOpen) {
+          closePop();
+          ta.focus();
+          return;
+        }
+        ta.focus();
+        loadCatalog(function () {
+          forcedOpen = true;
+          colonMode = true;
+          matches = filterEmotes("");
+          activeIdx = 0;
+          navigated = false;
+          renderPop();
+        });
+      });
+    }
+
+    ta.addEventListener("keydown", function (e) {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (e.key === "Escape" && !pop.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        tabCycle = null;
+        closePop();
+        return;
+      }
+      if (!pop.hidden && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigated = true;
+        activeIdx = (activeIdx + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
+        renderPop();
+        return;
+      }
+      if (!pop.hidden && e.key === "Enter" && !e.shiftKey) {
+        if (navigated || colonMode) {
+          e.preventDefault();
+          e.stopPropagation();
+          applyPick(matches[activeIdx], true);
+          tabCycle = null;
+          closePop();
+        } else {
+          closePop();
+        }
+        return;
+      }
+      if (e.key === "Tab") {
+        // Continue an active 7TV-style Tab cycle if cursor is still at the completed emote end
+        if (tabCycle && ta.selectionStart === tabCycle.end && ta.selectionEnd === tabCycle.end) {
+          e.preventDefault();
+          e.stopPropagation();
+          var prevName = tabCycle.taggedName;
+          tabCycle.idx = (tabCycle.idx + (e.shiftKey ? tabCycle.items.length - 1 : 1)) % tabCycle.items.length;
+          var nextEm = tabCycle.items[tabCycle.idx];
+          var val = ta.value;
+          ta.value = val.slice(0, tabCycle.start) + nextEm.name + val.slice(tabCycle.end);
+          tabCycle.end = tabCycle.start + nextEm.name.length;
+          tabCycle.taggedName = nextEm.name;
+          ta.setSelectionRange(tabCycle.end, tabCycle.end);
+          addTag(nextEm, prevName);
+          if (!pop.hidden) {
+            activeIdx = tabCycle.idx;
+            renderPop();
+          }
+          return;
+        }
+        var tok = tokenAtCursor();
+        var list = matches.length ? matches : (tok && (tok.colon || tok.query.length >= 2) ? filterEmotes(tok.query) : []);
+        if (list.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          var pickIdx = !pop.hidden ? activeIdx : 0;
+          var em = list[pickIdx];
+          var span = applyPick(em, false);
+          tabCycle = { start: span.start, end: span.end, items: list, idx: pickIdx, taggedName: em.name };
+          matches = list;
+          activeIdx = pickIdx;
+          renderPop();
+        }
+      }
+    });
+  })();
+
   placeLane();
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(placeLane);
   window.addEventListener("resize", placeLane);

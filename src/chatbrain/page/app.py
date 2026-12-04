@@ -1397,8 +1397,15 @@ def create_app(
         try:
             q = one(form, "q")
             thread_id, window_id, stream_id = one(form, "thread_id"), one(form, "window_id"), one(form, "stream_id")
+            tagged_emotes = [e.strip() for e in form.getlist("emote") if isinstance(e, str) and e.strip()][:10]
             thread_id, ask_id = await run_in_threadpool(
-                ask_mod.submit, page, q or "", thread_id=thread_id, window_id=window_id, stream_id=stream_id
+                ask_mod.submit,
+                page,
+                q or "",
+                thread_id=thread_id,
+                window_id=window_id,
+                stream_id=stream_id,
+                tagged_emotes=tagged_emotes or None,
             )
         except Refused as e:
             return refused(e)

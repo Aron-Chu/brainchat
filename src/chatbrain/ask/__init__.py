@@ -29,6 +29,7 @@ import logging
 import re
 import secrets
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Callable
@@ -157,6 +158,7 @@ def submit(
     channel: str | None = None,
     stream_id: str | None = None,
     stream_time: bool = False,
+    tagged_emotes: Sequence[str] | None = None,
 ) -> tuple[str, int]:
     """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``.
 
@@ -248,6 +250,23 @@ def submit(
     if q["intent"] not in PER_WINDOW:
         wid = None
 
+    clean_emotes: list[str] = []
+    if tagged_emotes:
+        for raw_em in tagged_emotes:
+            if not isinstance(raw_em, str):
+                continue
+            canon = held.emote_name(raw_em.strip())
+            if canon and canon not in clean_emotes:
+                clean_emotes.append(canon)
+                if len(clean_emotes) >= 10:
+                    break
+    if clean_emotes and not refused and not agent_mode and q["intent"] != "cant_answer":
+        merged_em = list(q["emote"])
+        for em in clean_emotes:
+            if em not in merged_em:
+                merged_em.append(em)
+        q = q | {"emote": merged_em}
+
     if refused:
         notes: dict[str, Any] = {}  # nothing from the text is kept
     else:
@@ -262,6 +281,8 @@ def submit(
             notes["stream_channel"] = stream_channel
         if stream_id is not None and isinstance(stream_id, str) and len(stream_id) <= 128:
             notes["stream_id"] = stream_id
+        if clean_emotes:
+            notes["tagged_emotes"] = clean_emotes
         if stream_time:
             notes["stream_time"] = True
         if parsed.at_bare_two_part:

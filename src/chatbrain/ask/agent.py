@@ -174,6 +174,11 @@ AGENT_SYSTEM = "\n".join((
     "  timestamp, and claim in tool outputs from this turn. Never fabricate numbers or quotes.",
     "- If stored windows cover only part of the stream (e.g. peak Moments + calm windows) or if",
     "  broadcaster audio/speech transcripts are not loaded, state that clearly in one short phrase.",
+    "- If user_ctx includes tagged_emotes, the user explicitly tagged those exact emotes via",
+    "  autocomplete (7TV/BTTV/FFZ/Twitch/etc.) — prioritize analyzing them with",
+    "  search_chat(emote=...) and top_emotes.",
+    "- When citing a Moment's time, include the stream offset (e.g. 32:05) and, when helpful, the",
+    "  card's local clock time (e.g. 17:15:40) so timestamps match what the user sees.",
     "- Keep answers concise, punchy, and actionable (2-6 sentences or tight bullets). Cite stored",
     "  windows inline as [1], [2] matching the 1-based order of window_ids in your JSON response.",
     "",
@@ -824,6 +829,25 @@ def run_agent(
         user_ctx["active_stream_id"] = default_stream_id
     if focus_window_id:
         user_ctx["active_window_id"] = focus_window_id
+    raw_tagged = notes.get("tagged_emotes")
+    if isinstance(raw_tagged, list) and raw_tagged:
+        from ..page import api as api_mod
+
+        em_catalog = {
+            e["name"]: e for e in api_mod.stream_emotes(page, stream_id=default_stream_id, limit=500)
+        }
+        enriched_tags: list[dict[str, Any]] = []
+        for em_name in raw_tagged:
+            if not isinstance(em_name, str) or not em_name:
+                continue
+            info = em_catalog.get(em_name)
+            enriched_tags.append({
+                "name": em_name,
+                "provider": info["provider"] if info else "Emote",
+                "uses": info["uses"] if info else 0,
+            })
+        if enriched_tags:
+            user_ctx["tagged_emotes"] = enriched_tags
     if prior:
         user_ctx["previous_turns"] = prior
 

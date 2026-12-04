@@ -827,3 +827,69 @@ def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
     all_mids = [m.message_id for w in exp.windows for m in w.messages]
     assert len(all_mids) == len(set(all_mids))
     assert b"slogin" not in res.payload and b"login0" not in res.payload
+
+
+def test_vod_metadata_game_embedded_in_activity_title() -> None:
+    """Twitch GQL game { name } is prefixed into StreamActivity.title without changing export schema."""
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
+    started = now - timedelta(hours=3)
+    long_title = "Playing an intense ranked session with chat " * 4
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        assert "game { name }" in body["query"]
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "video": {
+                        "id": "555444333",
+                        "title": long_title,
+                        "createdAt": started.isoformat().replace("+00:00", "Z"),
+                        "lengthSeconds": 600,
+                        "language": "en",
+                        "game": {"name": "GeoGuessr"},
+                        "owner": {"id": "12345", "login": "fakechan01"},
+                    }
+                }
+            },
+        )
+
+    with vod_export.make_gql_client(transport=httpx.MockTransport(handler)) as client:
+        meta = vod_export.fetch_vod_metadata(client, "555444333")
+    assert meta.game == "GeoGuessr"
+
+    comments = [
+        vod_export.RawComment(f"c{i}", (60 + i) * 1000, f"u{i}", f"login{i}", "click the island!")
+        for i in range(10)
+    ]
+    res = vod_export.build_vod_export(meta, comments, now=now)
+    exp = export_format.parse_export(res.payload)
+    act_title = exp.streams[0].title
+    assert act_title is not None
+    assert act_title.startswith("[GeoGuessr] ")
+    assert len(act_title) <= export_format.MAX_TITLE_CHARS
+
+    # When game is already in title, do not duplicate
+    meta_dup = vod_export.VodMeta(
+        vod_id="555444334",
+        channel="fakechan01",
+        title="GeoGuessr World Cup Finals",
+        started_at=started,
+        duration_s=600,
+        game="GeoGuessr",
+    )
+    act_dup = vod_export.build_activity(meta_dup, comments, duration_s=600)
+    assert act_dup.title == "GeoGuessr World Cup Finals"
+
+    # When game is omitted, title is unchanged
+    meta_none = vod_export.VodMeta(
+        vod_id="555444335",
+        channel="fakechan01",
+        title="Chill Stream",
+        started_at=started,
+        duration_s=600,
+        game=None,
+    )
+    act_none = vod_export.build_activity(meta_none, comments, duration_s=600)
+    assert act_none.title == "Chill Stream"

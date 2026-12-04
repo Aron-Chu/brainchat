@@ -74,6 +74,20 @@ _MENTION_RE = re.compile(r"@([A-Za-z0-9_]+)")
 _META_QUERY = (
     "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language owner { id login } } }"
 )
+_COMMENTS_QUERY_OFFSET = (
+    "query($videoID: ID!, $contentOffsetSeconds: Int) {"
+    " video(id: $videoID) { comments(contentOffsetSeconds: $contentOffsetSeconds) {"
+    " edges { cursor node { id contentOffsetSeconds commenter { id login }"
+    " message { fragments { text emote { emoteID } } } } }"
+    " pageInfo { hasNextPage } } } }"
+)
+_COMMENTS_QUERY_CURSOR = (
+    "query($videoID: ID!, $cursor: Cursor) {"
+    " video(id: $videoID) { comments(after: $cursor) {"
+    " edges { cursor node { id contentOffsetSeconds commenter { id login }"
+    " message { fragments { text emote { emoteID } } } } }"
+    " pageInfo { hasNextPage } } } }"
+)
 
 
 class VodExportError(RuntimeError):
@@ -348,13 +362,26 @@ def fetch_vod_metadata(
     )
 
 
-def _is_integrity_error(errors: Any) -> bool:
+def _classify_gql_error(errors: Any) -> str:
+    """Map Twitch GQL error messages to a fixed allowlisted tag (never echoing raw text)."""
     if not isinstance(errors, list):
-        return False
-    return any(
-        isinstance(e, dict) and "integrity" in str(e.get("message", "")).lower()
-        for e in errors
-    )
+        return "gql_error"
+    msgs = " ".join(str(e.get("message", "")).lower() for e in errors if isinstance(e, dict))
+    if "persistedquerynotfound" in msgs:
+        return "PersistedQueryNotFound"
+    if "integrity" in msgs:
+        return "integrity"
+    if "timeout" in msgs:
+        return "service_timeout"
+    if "service error" in msgs or "service unavailable" in msgs or "internal" in msgs:
+        return "service_error"
+    if "invalid" in msgs or "cannot query" in msgs or "syntax" in msgs:
+        return "bad_request"
+    return "gql_error"
+
+
+def _is_integrity_error(errors: Any) -> bool:
+    return _classify_gql_error(errors) == "integrity"
 
 
 def _fetch_vod_comments(
@@ -369,6 +396,8 @@ def _fetch_vod_comments(
 ) -> tuple[list[RawComment], bool]:
     """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``."""
     use_cursor = False
+    use_inline_query = False
+    gql_retries = 0
     cursor: str | None = None
     offset_s = 0
     last_offset_s = 0
@@ -383,11 +412,17 @@ def _fetch_vod_comments(
             variables["cursor"] = cursor
         else:
             variables["contentOffsetSeconds"] = offset_s
-        req_body = {
-            "operationName": "VideoCommentsByOffsetOrCursor",
-            "variables": variables,
-            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": COMMENTS_SHA256}},
-        }
+        if use_inline_query:
+            req_body: dict[str, Any] = {
+                "query": _COMMENTS_QUERY_CURSOR if (use_cursor and cursor) else _COMMENTS_QUERY_OFFSET,
+                "variables": variables,
+            }
+        else:
+            req_body = {
+                "operationName": "VideoCommentsByOffsetOrCursor",
+                "variables": variables,
+                "extensions": {"persistedQuery": {"version": 1, "sha256Hash": COMMENTS_SHA256}},
+            }
         r = _post_gql(
             client,
             req_body,
@@ -403,15 +438,29 @@ def _fetch_vod_comments(
         if not isinstance(doc, dict):
             raise VodExportError("Twitch GQL comments returned an unexpected response shape")
         errors = doc.get("errors")
-        if _is_integrity_error(errors):
-            if use_cursor:
-                use_cursor = False
-                cursor = None
-                offset_s = last_offset_s + 1
-                continue
-            raise VodExportError("Twitch GQL refused VOD comments with an integrity error")
         if errors:
-            raise VodExportError("Twitch GQL returned an error while fetching VOD comments")
+            code = _classify_gql_error(errors)
+            if code == "integrity":
+                if use_cursor:
+                    use_cursor = False
+                    cursor = None
+                    offset_s = last_offset_s + 1
+                    continue
+                raise VodExportError(
+                    "Twitch GQL refused VOD comments with an integrity error"
+                    " (use --from-json with a local TwitchDownloaderCLI chat JSON)"
+                )
+            if code == "PersistedQueryNotFound" and not use_inline_query:
+                use_inline_query = True
+                continue
+            if code in ("service_timeout", "service_error") and gql_retries < max_retries:
+                delay = _retry_delay_s(None, gql_retries, retry_base_s)
+                gql_retries += 1
+                if delay > 0:
+                    sleep(delay)
+                continue
+            raise VodExportError(f"Twitch GQL returned an error while fetching VOD comments ({code})")
+        gql_retries = 0
 
         data = doc.get("data")
         video = data.get("video") if isinstance(data, dict) else None

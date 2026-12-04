@@ -720,3 +720,45 @@ def test_gql_client_posts_exact_path_without_trailing_slash() -> None:
         meta = vod_export.fetch_vod_metadata(client, "123456789")
         assert meta.channel == "fakechan01"
     assert seen_urls == ["https://gql.twitch.tv/gql"]
+
+
+def test_gql_comments_retries_service_timeout_and_falls_back_on_persisted_query_not_found() -> None:
+    """Transient HTTP-200 GQL timeouts retry; PersistedQueryNotFound falls back to inline query; raw text never leaks."""
+    calls: list[dict[str, Any]] = []
+    edge = {
+        "cursor": "c1",
+        "node": {
+            "id": "m1",
+            "contentOffsetSeconds": 10,
+            "commenter": {"id": "u1", "login": "fakeviewer1"},
+            "message": {"fragments": [{"text": "PogU"}]},
+        },
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"errors": [{"message": "service timeout"}]})
+        if len(calls) == 2:
+            return httpx.Response(200, json={"errors": [{"message": "PersistedQueryNotFound"}]})
+        assert "query" in body and "comments(" in body["query"]
+        return httpx.Response(
+            200,
+            json={"data": {"video": {"comments": {"edges": [edge], "pageInfo": {"hasNextPage": False}}}}},
+        )
+
+    with vod_export.make_gql_client(transport=httpx.MockTransport(handler)) as client:
+        rows = vod_export.fetch_vod_comments(client, "123456789", sleep=lambda _s: None)
+    assert len(rows) == 1 and rows[0].text == "PogU"
+    assert len(calls) == 3
+
+    # Unknown error reports fixed safe tag only (never echoes raw sentinel text)
+    sentinel = "SECRET_LEAK_TOKEN_999"
+    with vod_export.make_gql_client(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"errors": [{"message": f"weird {sentinel}"}]}))
+    ) as client:
+        with pytest.raises(vod_export.VodExportError) as exc_info:
+            vod_export.fetch_vod_comments(client, "123456789", sleep=lambda _s: None)
+    assert "(gql_error)" in str(exc_info.value)
+    assert sentinel not in str(exc_info.value)

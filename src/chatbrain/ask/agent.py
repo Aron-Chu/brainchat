@@ -775,6 +775,7 @@ class AgentOutcome:
     follow_ups: list[str] = field(default_factory=list)
     steps: list[dict[str, Any]] = field(default_factory=list)
     model: str | None = None
+    tools_used: list[str] = field(default_factory=list)
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -885,29 +886,30 @@ def run_agent(
     deadline = started + AGENT_TIMEOUT_S
     steps: list[dict[str, Any]] = []
     touched: set[str] = set()
+    tools_used: list[str] = []
     tool_calls = 0
 
     for _turn in range(MAX_TOOL_CALLS + 1):
         if ev.is_set():
-            return AgentOutcome(status="stopped", steps=steps)
+            return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
             log.info("agent outcome=timeout tools=%d ms=%d", tool_calls, round((time.monotonic() - started) * 1000))
             steps.append({"text": "Timed out before finishing", "state": "failed", "ms": None})
-            return AgentOutcome(status="fallback", reason="timeout", steps=steps)
+            return AgentOutcome(status="fallback", reason="timeout", steps=steps, tools_used=tools_used)
 
         call_started = time.monotonic()
         try:
             doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=min(remaining, 15.0))
         except nar.Stopped:
-            return AgentOutcome(status="stopped", steps=steps)
+            return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         except nar.StepTimeout:
             nr.note_timeout()
             steps.append({"text": "Model timed out", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
-            return AgentOutcome(status="fallback", reason="timeout", steps=steps)
+            return AgentOutcome(status="fallback", reason="timeout", steps=steps, tools_used=tools_used)
         except (nar.StepFailed, *PROVIDER_ERRORS):
             steps.append({"text": "Model step failed", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
-            return AgentOutcome(status="fallback", reason="failed", steps=steps)
+            return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
 
         call_ms = round((time.monotonic() - call_started) * 1000)
         action = doc.get("action") if isinstance(doc, dict) else None
@@ -920,12 +922,14 @@ def run_agent(
             clean_msg = _sanitize_answer(msg) if isinstance(msg, str) and msg.strip() else REFUSAL_MESSAGES[reason]
             steps.append({"text": "Checked request scope", "state": "done", "ms": call_ms})
             log.info("agent outcome=refused reason=%s tools=%d ms=%d", reason, tool_calls, round((time.monotonic() - started) * 1000))
-            return AgentOutcome(status="refused", answer=clean_msg, reason=reason, steps=steps, model=nr.model)
+            return AgentOutcome(
+                status="refused", answer=clean_msg, reason=reason, steps=steps, model=nr.model, tools_used=tools_used
+            )
 
         if action == "answer":
             raw_ans = doc.get("answer")
             if not isinstance(raw_ans, str) or not raw_ans.strip():
-                return AgentOutcome(status="fallback", reason="failed", steps=steps)
+                return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
             clean_ans = _sanitize_answer(raw_ans)
             raw_wids = doc.get("window_ids") if isinstance(doc.get("window_ids"), list) else []
             cited: list[str] = []
@@ -960,6 +964,7 @@ def run_agent(
                 follow_ups=follow_ups,
                 steps=steps,
                 model=nr.model,
+                tools_used=tools_used,
             )
 
         if action == "tool" and tool_calls < MAX_TOOL_CALLS:
@@ -973,6 +978,7 @@ def run_agent(
             )
             t0 = time.monotonic()
             tool_calls += 1
+            tools_used.append(tool_name)
             if tool_name == "get_stream_overview":
                 res, used_wids = _tool_get_stream_overview(page, tool_args, default_stream_id=default_stream_id)
             elif tool_name == "top_emotes":
@@ -1006,6 +1012,6 @@ def run_agent(
 
         # Malformed action or exceeded tool budget without answering
         log.info("agent outcome=bad_action tools=%d", tool_calls)
-        return AgentOutcome(status="fallback", reason="failed", steps=steps)
+        return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
 
-    return AgentOutcome(status="fallback", reason="failed", steps=steps)
+    return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)

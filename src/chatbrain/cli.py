@@ -131,6 +131,8 @@ PAGE_HOST = "127.0.0.1"  # = page.app.HOST; the page module (FastAPI, uvicorn) l
 PAGE_HOSTS = ("127.0.0.1", "localhost")
 PAGE_PORT = 14612
 ASK_QUESTIONS = paths.REPO_ROOT / "tests" / "data" / "ask_questions.json"
+AGENT_PROMPT_BANK = paths.REPO_ROOT / "tests" / "data" / "agent_prompt_bank.json"
+_AGENT_EVAL_CATEGORIES = ("overview", "clips", "emotes", "clipping", "search", "honesty", "guardrails")
 DEMO_DIR = "demo"  # under the data folder
 DEMO_MOMENTS, DEMO_ORDINARY = 480, 120
 DEMO_DROPS = 3  # messages the made-up deletion check drops
@@ -156,7 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         return _export_vod_standalone(now, args)
     if (
         args.name == "ask-eval"
-        and args.provider == "modelgateway"
+        and args.stream is None
+        and not args.report
+        and (args.provider == "modelgateway" or args.mode == "agent")
         and args.data_dir is None
         and not os.environ.get(paths.ENV_VAR)
     ):
@@ -284,7 +288,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call a model")
     p.set_defaults(command=_page)
 
-    p = sub.add_parser("ask-eval", help="score the model's reading of the 60 test questions (rates only)")
+    p = sub.add_parser("ask-eval", help="score the model on the classic 60-question set or the agent prompt bank (rates only)")
+    p.add_argument(
+        "--mode", default="classic", choices=("classic", "agent"),
+        help="classic (60 fixed-intent questions) or agent (streaming/ReplayForge prompt database)",
+    )  # fmt: skip
     p.add_argument(
         "--provider", default="ollama", choices=("ollama", "modelgateway"),
         help="model provider (default: ollama)",
@@ -298,7 +306,30 @@ def _parser() -> argparse.ArgumentParser:
         help="with --provider modelgateway, pin to --model without automatic failover",
     )  # fmt: skip
     p.add_argument("--limit", type=_limit, default=None, metavar="N", help="evaluate only the first N questions")
-    p.add_argument("--questions", type=Path, default=ASK_QUESTIONS, metavar="PATH", help="the question file")
+    p.add_argument(
+        "--questions", type=Path, default=None, metavar="PATH",
+        help="the question file (default: ask_questions.json for classic, agent_prompt_bank.json for agent)",
+    )  # fmt: skip
+    p.add_argument(
+        "--stream", default=None, metavar="STREAM_ID",
+        help="with --mode agent, run stream-agnostic checks on a stored stream (or 'latest') instead of synthetic data",
+    )  # fmt: skip
+    p.add_argument(
+        "--category", action="append", default=None, choices=_AGENT_EVAL_CATEGORIES,
+        help="with --mode agent, evaluate only selected category(ies) (repeatable)",
+    )  # fmt: skip
+    p.add_argument(
+        "--min-pass-rate", type=float, default=0.85, metavar="R",
+        help="with --mode agent, minimum overall pass rate to exit 0 (default: 0.85)",
+    )  # fmt: skip
+    p.add_argument(
+        "--report", action="store_true",
+        help="with --mode agent, write a local HTML+JSON scorecard under <data>/evals/",
+    )  # fmt: skip
+    p.add_argument(
+        "--report-out", type=Path, default=None, metavar="PATH",
+        help="with --mode agent, write the HTML+JSON scorecard to PATH",
+    )  # fmt: skip
     p.set_defaults(command=_ask_eval)
 
     p = sub.add_parser(
@@ -1115,8 +1146,47 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     return 0
 
 
-def _ask_eval_standalone(now: datetime, args: argparse.Namespace) -> int:
-    from .ask import evaluate  # the ask package loads the page module (FastAPI, Jinja)
+def _run_ask_eval(
+    now: datetime,
+    args: argparse.Namespace,
+    *,
+    store: Store | None = None,
+    data: Path | None = None,
+) -> int:
+    from .ask import agent_eval, evaluate  # the ask package loads the page module (FastAPI, Jinja)
+
+    mode = getattr(args, "mode", "classic")
+    if mode == "classic" and getattr(args, "stream", None) is not None:
+        print("ask-eval: --stream requires --mode agent")
+        return 1
+
+    report_path: Path | None = getattr(args, "report_out", None)
+    if report_path is None and getattr(args, "report", False):
+        if data is None:
+            print("ask-eval: --report needs a data folder (or pass --report-out PATH)")
+            return 1
+        report_path = data / "evals" / f"agent-eval-{now:%Y%m%d-%H%M%S}.html"
+
+    def _invoke(nr: object) -> int:
+        if mode == "agent":
+            bank = args.questions if args.questions is not None else AGENT_PROMPT_BANK
+            use_store = store if getattr(args, "stream", None) is not None else None
+            return agent_eval.run(
+                nr,
+                scheme_module.load(),
+                bank,
+                now,
+                print,
+                store=use_store,
+                data_dir=data if use_store is not None else None,
+                stream_id=getattr(args, "stream", None),
+                categories=getattr(args, "category", None),
+                limit=args.limit,
+                min_pass_rate=getattr(args, "min_pass_rate", agent_eval.DEFAULT_MIN_PASS_RATE),
+                report_path=report_path,
+            )
+        questions = args.questions if args.questions is not None else ASK_QUESTIONS
+        return evaluate.run(nr, scheme_module.load(), questions, now, print, limit=args.limit)
 
     if args.provider == "modelgateway":
         model_spec = args.model or "auto"
@@ -1127,26 +1197,23 @@ def _ask_eval_standalone(now: datetime, args: argparse.Namespace) -> int:
             transport=_gateway_transport(),
         )
         try:
-            return evaluate.run(nr, scheme_module.load(), args.questions, now, print, limit=args.limit)
+            return _invoke(nr)
         finally:
             nr.close()
     client = _ollama_client()
     model_name = args.model or narrator.DEFAULT_MODEL
     try:
-        return evaluate.run(
-            narrator.Narrator(client, model=model_name),
-            scheme_module.load(),
-            args.questions,
-            now,
-            print,
-            limit=args.limit,
-        )
+        return _invoke(narrator.Narrator(client, model=model_name))
     finally:
         client.close()
 
 
+def _ask_eval_standalone(now: datetime, args: argparse.Namespace) -> int:
+    return _run_ask_eval(now, args)
+
+
 def _ask_eval(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
-    return _ask_eval_standalone(now, args)
+    return _run_ask_eval(now, args, store=store, data=data)
 
 
 def _fmt_health_row(item: gateway.RankedModel) -> str:

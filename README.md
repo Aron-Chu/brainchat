@@ -63,11 +63,13 @@ to private design notes that are not part of this repo.
    uv run chatbrain pick-rare WINDOW_ID...          # marks windows picked on purpose for rare values
    ```
 
-   `export-vod` builds a strict `chatbrain-export/2` file from a public Twitch VOD (reading
+   `export-vod` builds a strict `chatbrain-export/3` file from a public Twitch VOD (reading
    `https://gql.twitch.tv/gql` plus optional 7TV/BTTV/FFZ emote catalogs on `7tv.io`,
-   `api.betterttv.net` and `api.frankerfacez.com`) or from a local VOD JSON (`--from-json`,
-   no network calls). It strips commenter IDs, logins and display names per window (`s1`…,
-   `@mentions` rewritten to `@s<N>` or `@user`) before writing. Every command runs expiry
+   `api.betterttv.net` and `api.frankerfacez.com`), or a `/2` file from a local VOD JSON
+   (`--from-json`, no network calls) or with `--no-clips`. It strips commenter IDs, logins
+   and display names per window (`s1`…, `@mentions` rewritten to `@s<N>` or `@user`) before
+   writing. A `/3` file also carries the VOD's viewer clip titles (title, offset and view
+   count only, every `@mention` as `@user`), which Ask's stream overview shows. Every command runs expiry
    first and prints counts and status only. `--data-dir PATH` overrides `CHATBRAIN_DATA`
    for one run; `expire --now ISO` sets the clock for checks on made-up data.
 
@@ -241,7 +243,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/lstudio/sync.py`: push, pull with provenance, and adoption of tasks the store lost track of.
 - `src/chatbrain/ollama.py`: the one gate in front of Ollama: a loopback-only client with no proxies or redirects, and the 0.31.2 version check.
 - `src/chatbrain/gateway.py`: ModelGateway (`https://www.modelgateway.co` only) recent-model selector, live health ranker, probe and failover narrator (`--provider modelgateway`).
-- `src/chatbrain/vod_export.py`: privacy-hardened public Twitch VOD exporter (`https://gql.twitch.tv/gql` + optional 7TV/BTTV/FFZ emote catalogs, or `--from-json`) producing validated `chatbrain-export/2` files.
+- `src/chatbrain/vod_export.py`: privacy-hardened public Twitch VOD exporter (`https://gql.twitch.tv/gql` + optional 7TV/BTTV/FFZ emote catalogs, or `--from-json`) producing validated `chatbrain-export/3` files (`/2` offline or with `--no-clips`).
 - `src/chatbrain/teacher.py`: teacher suggestions: the JSON schema, the prompt, reading the reply, and the batch over suggested windows.
 - `src/chatbrain/features.py`: model inputs: counted numbers and emote-ID counts (rung 0), one document per window (rung 1).
 - `src/chatbrain/metrics.py`: Wilson intervals, per-question reports, label reading and the owner's own repeat consistency.

@@ -24,7 +24,9 @@ never bring swept counts back. A stream with no stored window (none in any file,
 skipped ones) gets no line and no marker; its counts are only counted as skipped when
 they already expired. The import also logs every stream the file carried in
 ``imported_streams`` under the same path (E9), so expiry never deletes a file at a
-logged path before its streams were read. A stream
+logged path before its streams were read. A ``chatbrain-export/3`` file also carries each
+stream's viewer clip titles: when its line is written (the file is the stream's newest),
+``Store.put_stream_clips`` replaces the stream's stored set; a ``/2`` file leaves it alone. A stream
 whose channel differs from a window of the same stream, in the file or already stored,
 refuses the whole file (C22). A path's ``imported_streams`` rows go when its last open
 ``imported_files`` row is closed.
@@ -68,6 +70,7 @@ from .export_format import (
     DELETION_CHECK_FORMAT,
     EXPORT_FORMAT,
     EXPORT_FORMAT_V2,
+    EXPORT_FORMAT_V3,
     EXPORT_FORMATS,
     WINDOW_LIST_FORMAT,
     DeletionCheck,
@@ -103,6 +106,8 @@ class ImportResult:
     # stream no stored window names whose counts have not expired, counts in neither.
     streams_written: int = 0
     streams_expired_skipped: int = 0
+    # Viewer clip titles stored from a /3 file's newly written streams.
+    clips_written: int = 0
 
 
 @dataclass(frozen=True)
@@ -148,7 +153,7 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
 
     covered_at = iso(min(export.exported_at, now))  # B7: an export is coverage as of when it was made
     added = duplicate = skipped_language = skipped_expired = 0
-    streams_written = streams_expired = 0
+    streams_written = streams_expired = clips_written = 0
     with store.transaction() as conn:
         for i, s in enumerate(export.streams):  # C22, against windows already stored
             if conn.execute(
@@ -178,6 +183,8 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
             put: ActivityPut | None
             if conn.execute("SELECT 1 FROM windows WHERE stream_id = ? LIMIT 1", (s.stream_id,)).fetchone():
                 put = store.put_stream_activity(s, export.exported_at, now)
+                if put == "written" and export.format == EXPORT_FORMAT_V3:
+                    clips_written += store.put_stream_clips(s.stream_id, s.clips, s.ended_at, now)
             else:
                 put = "expired" if s.started_at + ACTIVITY_LIFETIME <= now else None
             streams_written += put == "written"
@@ -208,6 +215,7 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
         source_deleted=deleted,
         streams_written=streams_written,
         streams_expired_skipped=streams_expired,
+        clips_written=clips_written,
     )
 
 
@@ -388,6 +396,7 @@ def inbox_files(inbox: Path) -> dict[str, list[Path]]:
     names = {
         EXPORT_FORMAT: "export",
         EXPORT_FORMAT_V2: "export",
+        EXPORT_FORMAT_V3: "export",
         DELETION_CHECK_FORMAT: "deletion-check",
         WINDOW_LIST_FORMAT: "window-list",
     }

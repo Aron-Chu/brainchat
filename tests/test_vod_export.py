@@ -173,9 +173,11 @@ def test_gql_export_privacy_mentions_emotes_and_integrity_fallback() -> None:
 
     # Must strictly pass BrainChat's own fail-closed parser
     parsed = export_format.parse_export(res.payload)
-    assert parsed.format == export_format.EXPORT_FORMAT_V2
+    # A live export looks clips up, so it is /3 even when the VOD has none (this mock serves none).
+    assert parsed.format == export_format.EXPORT_FORMAT_V3
     assert len(parsed.streams) == 1
     assert parsed.streams[0].title == "Fake Stream With Control Chars"
+    assert parsed.streams[0].clips == () and res.clips == 0
 
     # ZERO raw usernames / user IDs anywhere in exported bytes
     raw_text = res.payload.decode("utf-8")
@@ -244,8 +246,10 @@ def test_export_from_local_json_standalone_cli(
     assert out.is_file()
     assert "viewer0" not in out.read_text(encoding="utf-8")
     parsed = export_format.parse_export(out.read_bytes())
+    assert parsed.format == export_format.EXPORT_FORMAT_V2  # no clip lookup offline: /2 never wipes stored clips
     assert parsed.streams[0].channel == "fakechan02"
     assert any(w.anchor_kind == "moment" for w in parsed.windows)
+    assert "viewer clip" not in stdout
 
 
 # --- 4. Full offline product loop: export-vod --import -> suggest --all-moments -> page --show-suggestions ---
@@ -427,6 +431,54 @@ def test_fetch_third_party_emotes_precedence_and_fault_tolerance() -> None:
 
     partial = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(flaky_handler))
     assert partial == {"KEKW": export_format.Emote(id="7tv-ok7", name="KEKW")}
+
+
+@pytest.mark.parametrize(
+    "user_doc",
+    [
+        {"emote_set_id": "01FAKESET7TV"},  # no embedded set at all
+        {"emote_set": {"id": "01FAKESET7TV"}},  # embedded set without its emotes
+        {"emote_set": None, "emote_set_id": "01FAKESET7TV"},
+    ],
+)
+def test_fetch_7tv_channel_falls_back_to_emote_set_id(user_doc: dict[str, object]) -> None:
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        seen.append(url)
+        if url == "https://7tv.io/v3/users/twitch/555444333":
+            return httpx.Response(200, json=user_doc)
+        if url == "https://7tv.io/v3/emote-sets/01FAKESET7TV":
+            return httpx.Response(200, json={"emotes": [{"id": "schan9", "name": "fake-chanemote"}]})
+        return httpx.Response(404)
+
+    emotes = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(handler))
+    assert emotes == {"fake-chanemote": export_format.Emote(id="7tv-schan9", name="fake-chanemote")}
+    assert seen.count("https://7tv.io/v3/emote-sets/01FAKESET7TV") == 1
+
+
+def test_fetch_7tv_channel_skips_fallback_when_embedded_or_unsafe() -> None:
+    seen: list[str] = []
+    docs = iter(
+        [
+            {"emote_set": {"id": "01FAKESET7TV", "emotes": [{"id": "e1", "name": "fake-embedded"}]}},
+            {"emote_set_id": "../users/me"},
+        ]
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        seen.append(url)
+        if url == "https://7tv.io/v3/users/twitch/555444333":
+            return httpx.Response(200, json=next(docs))
+        return httpx.Response(404)
+
+    embedded = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(handler))
+    assert embedded == {"fake-embedded": export_format.Emote(id="7tv-e1", name="fake-embedded")}
+    unsafe = vod_export.fetch_third_party_emotes("555444333", transport=httpx.MockTransport(handler))
+    assert unsafe == {}
+    assert not any("/emote-sets/" in u and not u.endswith("/global") for u in seen)
 
 
 def test_export_vod_tags_third_party_emotes_in_order_and_hides_owner_id() -> None:
@@ -893,3 +945,159 @@ def test_vod_metadata_game_embedded_in_activity_title() -> None:
     )
     act_none = vod_export.build_activity(meta_none, comments, duration_s=600)
     assert act_none.title == "Chill Stream"
+
+
+# --- Viewer clip titles (format /3) -----------------------------------------------------------------
+
+
+def _clip_node(offset: Any, title: Any, views: Any = 5) -> dict[str, Any]:
+    return {"videoOffsetSeconds": offset, "title": title, "viewCount": views}
+
+
+def _clip_transport(
+    pages: list[list[dict[str, Any]]],
+    seen: list[dict[str, Any]],
+    *,
+    inner: httpx.MockTransport | None = None,
+    fail: dict[int, httpx.Response] | None = None,
+) -> httpx.MockTransport:
+    """Serve the clips query page by page (cursor ``c<page>-<i>``); hand anything else to ``inner``."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if "clips(" not in body.get("query", ""):
+            assert inner is not None, "unexpected request"
+            return inner.handle_request(req)
+        seen.append(body)
+        after = body["variables"]["after"]
+        n = 0 if after is None else int(after[1 : after.index("-")]) + 1
+        if fail and n in fail:
+            return fail[n]
+        edges = [{"cursor": f"c{n}-{i}", "node": node} for i, node in enumerate(pages[n])]
+        clips = {"edges": edges, "pageInfo": {"hasNextPage": n + 1 < len(pages)}}
+        return httpx.Response(200, json={"data": {"video": {"clips": clips}}})
+
+    return httpx.MockTransport(handler)
+
+
+def test_fetch_vod_clips_pages_rewrites_mentions_and_bounds_titles() -> None:
+    long_words = "what a play " * 13  # 156 characters: cut between words
+    long_mention = "x" * 137 + " @FakeClipper"  # the cut would land inside the mention
+    long_solid = "y" * 138 + "@FakeClipper"  # no space at all: the partial mention is dropped
+    pages = [
+        [
+            _clip_node(10, "@FakeClipper what a PLAY @fake_mod2", 50),
+            _clip_node(20, "line\nbreak\tand\u2028sep", 7),
+            _clip_node(1200, "at the end: dropped", 999),
+            _clip_node(-1, "before the start: dropped", 999),
+            _clip_node(30, None, 999),
+            _clip_node(40, "   ", 999),
+            _clip_node("50", "string offset: dropped", 999),
+        ],
+        [
+            _clip_node(60, long_words, 10**15),
+            _clip_node(70, long_mention, -3),
+            _clip_node(80, long_solid, None),
+            "not a node",
+            _clip_node(90, "tie on views, later offset", 7),
+        ],
+    ]
+    seen: list[dict[str, Any]] = []
+    with vod_export.make_gql_client(transport=_clip_transport(pages, seen)) as client:
+        clips = vod_export.fetch_vod_clips(client, "999000111", duration_s=1200, sleep=lambda _s: None)
+
+    assert [s["variables"] for s in seen] == [{"id": "999000111", "after": None}, {"id": "999000111", "after": "c0-6"}]
+    query = seen[0]["query"]
+    for field in ("curator", "creator", "broadcaster", "login", "displayName", "slug", "url", "thumbnail"):
+        assert field not in query
+    by_offset = {c.offset_s: c for c in clips}
+    assert set(by_offset) == {10, 20, 60, 70, 80, 90}
+    assert [c.offset_s for c in clips] == [60, 10, 20, 90, 70, 80]  # most viewed first, then by offset
+    assert by_offset[10].title == "@user what a PLAY @user" and by_offset[10].views == 50
+    assert by_offset[20].title == "line break and sep"
+    assert by_offset[60].views == export_format.MAX_CLIP_VIEWS
+    assert by_offset[60].title == "what a play " * 11 + "what a"  # 138 characters
+    assert by_offset[70].title == "x" * 137 and by_offset[70].views == 0
+    assert by_offset[80].title == "y" * 138 and by_offset[80].views == 0
+    for c in clips:
+        assert len(c.title) <= export_format.MAX_TITLE_CHARS
+        assert "Fake" not in c.title and "fake_mod2" not in c.title
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [
+        {1: httpx.Response(200, json={"errors": [{"message": "service error"}]})},
+        {1: httpx.Response(403)},
+        {1: httpx.Response(500)},
+        {1: httpx.Response(200, content=b"not json")},
+        {1: httpx.Response(200, json={"data": {"video": None}})},
+    ],
+    ids=["gql_error", "refused", "server_error", "not_json", "no_video"],
+)
+def test_fetch_vod_clips_keeps_what_it_read_when_a_page_fails(fail: dict[int, httpx.Response]) -> None:
+    pages = [[_clip_node(10, "first page", 3)], [_clip_node(20, "second page", 9)]]
+    seen: list[dict[str, Any]] = []
+    with vod_export.make_gql_client(transport=_clip_transport(pages, seen, fail=fail)) as client:
+        clips = vod_export.fetch_vod_clips(client, "999000111", duration_s=1200, max_retries=1, sleep=lambda _s: None)
+    assert clips == (export_format.Clip(offset_s=10, title="first page", views=3),)
+
+
+def test_fetch_vod_clips_stops_at_max_pages_and_caps_count() -> None:
+    pages = [[_clip_node(i, f"clip {i}", i) for i in range(p * 100, p * 100 + 100)] for p in range(7)]
+    seen: list[dict[str, Any]] = []
+    with vod_export.make_gql_client(transport=_clip_transport(pages, seen)) as client:
+        clips = vod_export.fetch_vod_clips(client, "999000111", duration_s=1200, max_pages=6, sleep=lambda _s: None)
+    assert len(seen) == 6
+    assert len(clips) == export_format.MAX_CLIPS
+    assert clips[0].offset_s == 599 and clips[-1].offset_s == 100  # the 500 most viewed
+
+
+def test_export_vod_writes_v3_with_viewer_clips_and_v2_without() -> None:
+    now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    started_at = now - timedelta(hours=3)
+    pages = [[_clip_node(300, "fake clip for @FakeClipper", 12), _clip_node(1500, "past the VOD's end", 99)]]
+
+    def run(viewer_clips: bool) -> tuple[vod_export.VodExportResult, list[dict[str, Any]]]:
+        inner = _mock_twitch_transport(started_at=started_at, duration_s=1200, edges=_synthetic_gql_comments(1200))
+        seen: list[dict[str, Any]] = []
+        res = vod_export.export_vod(
+            "999000111",
+            now=now,
+            max_moments=3,
+            ordinary=1,
+            transport=_clip_transport(pages, seen, inner=inner),
+            emote_transport=_empty_emote_transport(),
+            viewer_clips=viewer_clips,
+        )
+        return res, seen
+
+    res, seen = run(True)
+    parsed = export_format.parse_export(res.payload)
+    assert parsed.format == export_format.EXPORT_FORMAT_V3 and len(seen) == 1
+    assert res.clips == 1
+    assert parsed.streams[0].clips == (export_format.Clip(offset_s=300, title="fake clip for @user", views=12),)
+    assert b"FakeClipper" not in res.payload
+
+    res, seen = run(False)
+    parsed = export_format.parse_export(res.payload)
+    assert parsed.format == export_format.EXPORT_FORMAT_V2 and seen == []
+    assert res.clips == 0 and parsed.streams[0].clips == ()
+
+
+def test_build_keeps_only_clips_inside_the_48_hour_activity_line() -> None:
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
+    cap = export_format.MAX_ACTIVITY_BINS * export_format.ACTIVITY_BIN_S  # 48 h of counts
+    meta = vod_export.VodMeta(
+        vod_id="888777666", channel="fakechan01", title="Long fake VOD",
+        started_at=now - timedelta(seconds=cap + 3 * 3600), duration_s=cap + 600,
+    )  # fmt: skip
+    comments = [vod_export.RawComment(f"c{i}", (60 + i) * 1000, f"u{i}", None, "hi chat") for i in range(10)]
+    clips = [
+        export_format.Clip(offset_s=cap - 1, title="last second of the counts", views=3),
+        export_format.Clip(offset_s=cap + 30, title="past the counts", views=9),
+    ]
+    res = vod_export.build_vod_export(meta, comments, now=now, clips=clips)
+    exp = export_format.parse_export(res.payload)
+    assert res.clips == 1
+    assert [c.title for c in exp.streams[0].clips] == ["last second of the counts"]

@@ -5,11 +5,12 @@ This is the contract between the read-only export script on the StreamPulse serv
 `src/chatbrain/export_format.py`. If the two disagree, the PC refuses the whole
 file and imports nothing.
 
-Three formats cross the line:
+These formats cross the line:
 
 | Format | Direction | What it carries |
 |---|---|---|
 | `chatbrain-export/1` | server → PC | windows of chat around Moments and ordinary minutes |
+| `chatbrain-export/2`, `/3` | server or `export-vod` → PC | `/1` plus each stream's activity counts (`/2`), plus its viewer clip titles (`/3`) |
 | `chatbrain-window-list/1` | PC → server | the windows the PC holds: IDs and bounds, no text |
 | `chatbrain-deletion-check/1` | server → PC | which of those windows' messages still exist |
 
@@ -163,6 +164,40 @@ days of the stream's start.
 The owner's export script moves to `/2` once it can count. Until then `/1` keeps
 working, and the PC reads it exactly as before (with no streams).
 
+## Viewer clip titles (format /3)
+
+`chatbrain-export/3` is `/2` with one more required key in every stream, `clips`: a
+list, empty when the stream has none. Everything else is exactly as in `/2`. A `/2`
+stream with a `clips` key is refused, and a `/3` stream without one is refused.
+
+```json
+"clips": [
+  {"offset_s": 12, "title": "fake clip that was so bad @user", "views": 40}
+]
+```
+
+| Field | Type | Rule |
+|---|---|---|
+| `offset_s` | integer | Seconds from `started_at` to the clip's start: `0 <= offset_s < ended_at − started_at`. |
+| `title` | string | The title a viewer gave the clip. The stream `title` rule (1 to 140 characters, no control character or line separator), and every `@mention` must be exactly `@user`. |
+| `views` | integer | 0 to 10^12. |
+
+At most 500 clips per stream. Nothing else about a clip is exported: never who made
+it, its slug, URL or thumbnail.
+
+`chatbrain export-vod` writes `/3` when it fetched the VOD live: it asks Twitch's GQL
+for each clip's title, offset and view count, rewrites every `@name` in a title to
+`@user`, cuts a title over 140 characters between words, and keeps the 500 most
+viewed. A clip fetch that fails leaves the export without clips (an empty list),
+never failing it. `--no-clips` skips the lookup and writes `/2`. An offline export
+(`--from-json`) writes `/2`.
+
+On import, only a `/3` that is the newest export of its stream (the same rule as its
+activity counts) replaces the stream's stored clip titles; a `/2` leaves them alone,
+so an offline re-export never wipes them. Titles are viewer text, so they keep chat
+text's limit: they expire 14 days after `ended_at`, or with the stream's counts if
+those go first, and a stream whose counts expired keeps none.
+
 ## `chatbrain-window-list/1` (PC → server)
 
 The request for a deletion check, written by the PC from the windows it holds.
@@ -246,7 +281,7 @@ The PC refuses the whole file when:
 1. it is not UTF-8 JSON, is not one object, repeats a key inside an object, holds `NaN`/`Infinity`,
    or holds an integer literal longer than Python converts (over 4300 digits);
 2. any identity key (listed above) appears anywhere, in any spelling;
-3. `format` is not the expected string (`/1` or `/2`), or any key is missing or unknown;
+3. `format` is not the expected string (`/1`, `/2` or `/3`), or any key is missing or unknown;
 4. a time is not RFC 3339 with an explicit offset (a naive time);
 5. `source`, `anchor_kind`, `channel`, `language` or an ID breaks its rule;
 6. `end_at − start_at` is not exactly 120 s, or `anchor_at − start_at` is not exactly 30 s;
@@ -262,3 +297,6 @@ The PC refuses the whole file when:
     an entry is not `null` or an integer from 0 to 100,000, `ended_at` is not after
     `started_at` or is after `exported_at`, the `title` breaks its rule, or a
     `stream_id` repeats.
+14. in a `/3` stream: more than 500 clips, a clip's `offset_s` is not an integer inside
+    the stream, its `title` breaks the title rule or holds an `@mention` other than
+    `@user`, or `views` is not an integer from 0 to 10^12.

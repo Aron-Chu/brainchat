@@ -15,6 +15,7 @@ Security & privacy invariants (matching ``docs/export-format.md`` and ``AGENTS.m
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -35,14 +36,18 @@ import httpx
 from .export_format import (
     ACTIVITY_BIN_S,
     EXPORT_FORMAT_V2,
+    EXPORT_FORMAT_V3,
     MAX_ACTIVITY_BINS,
     MAX_CHATTERS,
+    MAX_CLIP_VIEWS,
+    MAX_CLIPS,
     MAX_TEXT_LIFETIME,
     MAX_TITLE_CHARS,
     MIN_MESSAGE_AGE,
     WINDOW_BEFORE,
     WINDOW_LENGTH,
     WINDOW_MS,
+    Clip,
     Emote,
     Export,
     Message,
@@ -64,6 +69,7 @@ COMMENTS_SHA256 = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76ad
 
 _VOD_ID_RE = re.compile(r"^[0-9]{4,20}$")
 _OWNER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_7TV_SET_ID_RE = re.compile(r"[A-Za-z0-9]{1,64}")
 _VOD_URL_PATH_RE = re.compile(r"^/videos/([0-9]{4,20})(?:/.*)?$")
 _TWITCH_HOSTS = frozenset({"twitch.tv", "www.twitch.tv", "m.twitch.tv"})
 _CHANNEL_RE = re.compile(r"[a-z0-9_]{1,25}")
@@ -74,6 +80,12 @@ _MENTION_RE = re.compile(r"@([A-Za-z0-9_]+)")
 _META_QUERY = (
     "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language game { name } owner { id login } } }"
 )
+# Viewer clips of one VOD: title, start offset and views only. Never the clip ID, slug or curator.
+_CLIPS_QUERY = (
+    "query($id: ID!, $after: Cursor) { video(id: $id) { clips(first: 100, after: $after) {"
+    " edges { cursor node { title videoOffsetSeconds viewCount } } pageInfo { hasNextPage } } } }"
+)
+_TRAILING_MENTION_RE = re.compile(r"@[A-Za-z0-9_]*$")
 _COMMENTS_QUERY_OFFSET = (
     "query($videoID: ID!, $contentOffsetSeconds: Int) {"
     " video(id: $videoID) { comments(contentOffsetSeconds: $contentOffsetSeconds) {"
@@ -130,6 +142,7 @@ class VodExportResult:
     payload: bytes
     third_party_emotes: int = 0
     truncated: bool = False
+    clips: int = 0
 
 
 # --- Input parsing & GQL client -----------------------------------------------------------------
@@ -659,6 +672,70 @@ def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
     return meta, comments
 
 
+# --- Viewer clip titles (format /3) -------------------------------------------------------------
+
+
+def _clean_clip_title(raw: Any) -> str | None:
+    """One line of at most ``MAX_TITLE_CHARS``, every ``@name`` as ``@user``, cut between words."""
+    if not isinstance(raw, str):
+        return None
+    text = _MENTION_RE.sub("@user", raw)
+    text = "".join(" " if (unicodedata.category(ch) == "Cc" or ch in "  ") else ch for ch in text)
+    text = " ".join(text.split())
+    if len(text) > MAX_TITLE_CHARS:
+        cut = text[: MAX_TITLE_CHARS + 1]
+        text = cut.rsplit(" ", 1)[0] if " " in cut else _TRAILING_MENTION_RE.sub("", cut[:MAX_TITLE_CHARS])
+    return text.strip() or None
+
+
+def fetch_vod_clips(
+    client: httpx.Client,
+    vod_id: str,
+    *,
+    duration_s: int,
+    max_pages: int = 5,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[Clip, ...]:
+    """Best-effort: the VOD's viewer clips inside ``[0, duration_s)``, most viewed first.
+
+    Any refusal, error or odd page stops the walk and keeps what was read, so clips never fail
+    an export. At most ``MAX_CLIPS``.
+    """
+    found: list[Clip] = []
+    after: str | None = None
+    for _ in range(max_pages):
+        payload = {"query": _CLIPS_QUERY, "variables": {"id": vod_id, "after": after}}
+        try:
+            r = _post_gql(client, payload, label="clips", max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep)
+            doc = r.json()
+        except (VodExportError, ValueError):
+            break
+        video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) and not doc.get("errors") else None
+        clips = video.get("clips") if isinstance(video, dict) else None
+        edges = clips.get("edges") if isinstance(clips, dict) else None
+        if not isinstance(edges, list):
+            break
+        for edge in edges:
+            node = edge.get("node") if isinstance(edge, dict) else None
+            if not isinstance(node, dict):
+                continue
+            offset, views = node.get("videoOffsetSeconds"), node.get("viewCount")
+            title = _clean_clip_title(node.get("title"))
+            if type(offset) is not int or not 0 <= offset < duration_s or title is None:
+                continue
+            views = min(views, MAX_CLIP_VIEWS) if type(views) is int and views >= 0 else 0
+            found.append(Clip(offset_s=offset, title=title, views=views))
+        page_info = clips.get("pageInfo") if isinstance(clips, dict) else None
+        last = edges[-1] if edges else None
+        after = last.get("cursor") if isinstance(last, dict) else None
+        if not (isinstance(page_info, dict) and page_info.get("hasNextPage") is True and isinstance(after, str) and after):
+            break
+    found.sort(key=lambda c: (-c.views, c.offset_s))
+    return tuple(found[:MAX_CLIPS])
+
+
 # --- Third-party emote fetchers & tagging (7TV / BTTV / FFZ) ------------------------------------
 
 
@@ -775,10 +852,22 @@ def fetch_third_party_emotes(
                 _add_bttv_list(bttv_chan.get("sharedEmotes"), out)
             stv_chan = _get_emote_json(client, f"{SEVENTV_URL}/users/twitch/{oid}")
             if isinstance(stv_chan, dict):
-                emote_set = stv_chan.get("emote_set")
-                if isinstance(emote_set, dict):
-                    _add_7tv_list(emote_set.get("emotes"), out)
+                _add_7tv_list(_7tv_channel_emotes(client, stv_chan), out)
     return out
+
+
+def _7tv_channel_emotes(client: httpx.Client, stv_chan: dict[str, Any]) -> Any:
+    """The channel set's emotes: embedded when 7TV sends them, else fetched by ``emote_set_id``."""
+    emote_set = stv_chan.get("emote_set")
+    if isinstance(emote_set, dict) and isinstance(emote_set.get("emotes"), list):
+        return emote_set["emotes"]
+    set_id = stv_chan.get("emote_set_id")
+    if set_id is None and isinstance(emote_set, dict):
+        set_id = emote_set.get("id")
+    if not isinstance(set_id, str) or not _7TV_SET_ID_RE.fullmatch(set_id):
+        return None
+    fetched = _get_emote_json(client, f"{SEVENTV_URL}/emote-sets/{set_id}")
+    return fetched.get("emotes") if isinstance(fetched, dict) else None
 
 
 def apply_third_party_emotes(
@@ -1078,8 +1167,13 @@ def build_vod_export(
     third_party_emotes: int = 0,
     truncated: bool = False,
     full_chat: bool = False,
+    clips: Sequence[Clip] | None = None,
 ) -> VodExportResult:
-    """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments."""
+    """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments.
+
+    With ``clips`` (even empty: they were looked up) the payload is ``chatbrain-export/3`` and
+    carries them on the stream; ``None`` means nobody looked, so it stays ``/2``.
+    """
     if language is not None:
         meta = VodMeta(
             vod_id=meta.vod_id,
@@ -1135,8 +1229,13 @@ def build_vod_export(
             )
         )
 
+    kept_clips: tuple[Clip, ...] = ()
+    if clips is not None:
+        span_s = (activity.ended_at - activity.started_at).total_seconds()  # capped at 48 h, like the counts
+        kept_clips = tuple(c for c in clips if 0 <= c.offset_s < span_s)[:MAX_CLIPS]
+        activity = dataclasses.replace(activity, clips=kept_clips)
     exp = Export(
-        format=EXPORT_FORMAT_V2,
+        format=EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V3,
         exported_at=exported_at,
         source="vod",
         windows=tuple(windows),
@@ -1154,6 +1253,7 @@ def build_vod_export(
         payload=payload,
         third_party_emotes=third_party_emotes,
         truncated=truncated,
+        clips=len(kept_clips),
     )
 
 
@@ -1175,9 +1275,15 @@ def export_vod(
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
     full_chat: bool = False,
+    viewer_clips: bool = True,
 ) -> VodExportResult:
-    """Fetch a Twitch VOD (or load a local JSON dump) and return a validated ``chatbrain-export/2``."""
+    """Fetch a Twitch VOD (or load a local JSON dump) and return a validated export.
+
+    A live fetch also reads the VOD's viewer clip titles (unless ``viewer_clips`` is False) and
+    writes ``chatbrain-export/3``; a local JSON dump writes ``/2``.
+    """
     truncated = False
+    clips: tuple[Clip, ...] | None = None
     if from_json is not None:
         meta, comments = load_vod_json(from_json)
     elif vod_spec:
@@ -1198,6 +1304,10 @@ def export_vod(
                 retry_base_s=retry_base_s,
                 sleep=sleep,
             )
+            if viewer_clips:
+                clips = fetch_vod_clips(
+                    client, vod_id, duration_s=duration_s, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
+                )
     else:
         raise VodExportError("Provide a Twitch VOD ID/URL or --from-json PATH")
 
@@ -1220,4 +1330,5 @@ def export_vod(
         third_party_emotes=tp_count,
         truncated=truncated,
         full_chat=full_chat,
+        clips=clips,
     )

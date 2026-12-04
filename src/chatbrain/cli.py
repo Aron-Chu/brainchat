@@ -322,7 +322,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "export-vod",
-        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/2 file",
+        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/3 (or /2 offline) file",
     )
     p.add_argument("vod", nargs="?", default=None, metavar="VOD", help="Twitch VOD ID or URL")
     p.add_argument("--from-json", type=Path, default=None, metavar="PATH", help="convert a local VOD JSON file offline")
@@ -341,6 +341,11 @@ def _parser() -> argparse.ArgumentParser:
         "--full-chat",
         action="store_true",
         help="tile all active 2-minute intervals outside Moments as ordinary windows for full-stream chat search",
+    )
+    p.add_argument(
+        "--no-clips",
+        action="store_true",
+        help="skip reading the VOD's viewer clip titles (title, offset and views only) on live exports",
     )
     p.set_defaults(command=_export_vod)
 
@@ -613,6 +618,8 @@ def _import(store: Store, data: Path, now: datetime, args: argparse.Namespace) -
             f"streams: {n} activity {'line' if n == 1 else 'lines'} stored,"
             f" {r.streams_expired_skipped} skipped (expired)"
         )
+        if r.clips_written:
+            print(f"clips: {r.clips_written} viewer clip title(s) stored")
     for path in unknown:
         print(f"{path.name}: refused, not a BrainChat file")
         code = 1
@@ -994,6 +1001,7 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
             third_party_emotes=(False if args.no_third_party_emotes else None),
             emote_transport=_emote_transport(),
             full_chat=bool(getattr(args, "full_chat", False)),
+            viewer_clips=not getattr(args, "no_clips", False),
         )
     except (vod_export.VodExportError, ExportRejected) as exc:
         print(f"export-vod: {exc}")
@@ -1008,6 +1016,8 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
         f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
         f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"
     )
+    if res.clips:
+        print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
     return 0
@@ -1028,6 +1038,7 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
             third_party_emotes=(False if args.no_third_party_emotes else None),
             emote_transport=_emote_transport(),
             full_chat=bool(getattr(args, "full_chat", False)),
+            viewer_clips=not getattr(args, "no_clips", False),
         )
     except (vod_export.VodExportError, ExportRejected) as exc:
         print(f"export-vod: {exc}")
@@ -1042,6 +1053,8 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
         f"export-vod: {res.duration_s} s, {res.bins} bin(s), {res.comments_read} comment(s) read,"
         f" {res.moments} moment(s), {res.ordinary} ordinary window(s) -> {out_path}"
     )
+    if res.clips:
+        print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
     if args.do_import:

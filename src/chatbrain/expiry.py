@@ -14,7 +14,8 @@
    ``imported_streams`` rows whose path has no open ``imported_files`` row (E9's safety
    net). Activity counts that have not expired stay, even after their windows' text expired.
    Each Moment's top emote (``moment_emotes``, glance F1) goes once its ``expires_at <= now``
-   or its stream has a marker; until then it stays, after the text too.
+   or its stream has a marker; until then it stays, after the text too. A ``/3`` stream's viewer
+   clip titles (``stream_clips``) go the same way, at the stream's end + 14 days at the latest.
 2. Files (ruling C3): retry deleting import sources the importer could not delete,
    and empty ``imported_dir``. A file found at a logged path is deleted only when it
    is an export whose windows are all in that import's log and, for a ``/2`` file, whose
@@ -200,6 +201,12 @@ def run(
         # F1: a Moment's top emote goes with its stream's counts, and with any marked stream.
         conn.execute("DELETE FROM moment_emotes WHERE expires_at <= ?", (now_s,))
         conn.execute("DELETE FROM moment_emotes WHERE stream_id IN (SELECT stream_id FROM stream_activity_expired)")
+        # /3: viewer clip titles go at the stream's end + 14 days, with its counts, and with any marked stream.
+        conn.execute(
+            "DELETE FROM stream_clips WHERE expires_at <= ?"
+            " OR stream_id IN (SELECT stream_id FROM stream_activity_expired)",
+            (now_s,),
+        )
         conn.execute("DELETE FROM stream_activity_expired WHERE stream_id NOT IN (SELECT stream_id FROM windows)")
         conn.execute(  # E9's safety net: no stream ID or export time outlives the source it guards
             "DELETE FROM imported_streams WHERE path NOT IN (SELECT path FROM imported_files WHERE deleted_at IS NULL)"

@@ -5,6 +5,8 @@ Three JSON formats cross the line, all described field by field in
 
 - ``chatbrain-export/1`` (server -> PC): windows of made-up or real chat;
   ``chatbrain-export/2`` adds ``streams``: per-stream activity counts (numbers only);
+  ``chatbrain-export/3`` adds ``clips`` to each stream: viewer clip titles with their
+  offset and view count, no clip ID and nothing about who clipped;
 - ``chatbrain-window-list/1`` (PC -> server): the windows the PC holds, no text;
 - ``chatbrain-deletion-check/1`` (server -> PC): which of those messages still exist.
 
@@ -35,7 +37,9 @@ R = TypeVar("R")
 
 EXPORT_FORMAT = "chatbrain-export/1"
 EXPORT_FORMAT_V2 = "chatbrain-export/2"
-EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2)
+EXPORT_FORMAT_V3 = "chatbrain-export/3"
+EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2, EXPORT_FORMAT_V3)
+_STREAM_FORMATS = (EXPORT_FORMAT_V2, EXPORT_FORMAT_V3)
 DELETION_CHECK_FORMAT = "chatbrain-deletion-check/1"
 WINDOW_LIST_FORMAT = "chatbrain-window-list/1"
 
@@ -49,6 +53,8 @@ ACTIVITY_BIN_S = 10
 MAX_ACTIVITY_BINS = 17_280  # 48 h of 10 s bins
 MAX_CHATTERS = 100_000
 MAX_TITLE_CHARS = 140
+MAX_CLIPS = 500  # per stream
+MAX_CLIP_VIEWS = 10**12
 
 AnchorKind = Literal["moment", "ordinary"]
 Source = Literal["vod", "live"]
@@ -72,6 +78,8 @@ _DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\
 _EXPORT_KEYS = {"format", "exported_at", "source", "windows"}
 _EXPORT_KEYS_V2 = _EXPORT_KEYS | {"streams"}
 _STREAM_KEYS = {"stream_id", "channel", "started_at", "ended_at", "title", "bin_s", "chatters"}
+_STREAM_KEYS_V3 = _STREAM_KEYS | {"clips"}
+_CLIP_KEYS = {"offset_s", "title", "views"}
 _WINDOW_KEYS = {
     "window_id",
     "channel",
@@ -124,8 +132,20 @@ class Window:
 
 
 @dataclass(frozen=True)
+class Clip:
+    """A viewer's clip of the stream: where it starts, its title (``@mentions`` read ``@user``), views."""
+
+    offset_s: int
+    title: str
+    views: int
+
+
+@dataclass(frozen=True)
 class StreamActivity:
-    """People chatting per 10 s bin across one stream: counts only, no chat text or IDs."""
+    """People chatting per 10 s bin across one stream: counts only, no chat text or IDs.
+
+    A ``/3`` export also carries the stream's viewer clip titles in ``clips``.
+    """
 
     stream_id: str
     channel: str
@@ -134,6 +154,7 @@ class StreamActivity:
     title: str | None
     bin_s: int
     chatters: tuple[int | None, ...]  # None = that bin was not recorded
+    clips: tuple[Clip, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,13 +219,15 @@ def _fail_closed(fn: Callable[P, R]) -> Callable[P, R]:
 
 @_fail_closed
 def parse_export(raw: bytes) -> Export:
-    """Parse and check a ``chatbrain-export/1`` or ``/2`` file. Raises ``ExportRejected``."""
+    """Parse and check a ``chatbrain-export/1``, ``/2`` or ``/3`` file. Raises ``ExportRejected``."""
     doc = _load(raw)
-    # The format string picks the key set; anything but /2 is held to /1's keys and messages.
-    v2 = isinstance(doc, dict) and doc.get("format") == EXPORT_FORMAT_V2
+    # The format string picks the key set; anything but /2 or /3 is held to /1's keys and messages.
+    fmt = doc.get("format") if isinstance(doc, dict) else None
+    fmt = fmt if fmt in _STREAM_FORMATS else EXPORT_FORMAT
+    v2 = fmt in _STREAM_FORMATS
     _refuse_identity(doc, "export", v2)
     obj = _object(doc, _EXPORT_KEYS_V2 if v2 else _EXPORT_KEYS, "export")
-    if obj["format"] != (EXPORT_FORMAT_V2 if v2 else EXPORT_FORMAT):
+    if obj["format"] != fmt:
         raise ExportRejected(f"export.format: must be {EXPORT_FORMAT!r}")
     exported_at = parse_dt(obj["exported_at"], "export.exported_at")
     source = obj["source"]
@@ -220,9 +243,9 @@ def parse_export(raw: bytes) -> Export:
             raise ExportRejected(f"export.windows[{i}].window_id: repeats an earlier window")
         seen.add(w.window_id)
         parsed.append(w)
-    streams = _streams(obj["streams"], exported_at) if v2 else ()
+    streams = _streams(obj["streams"], exported_at, fmt == EXPORT_FORMAT_V3) if v2 else ()
     return Export(
-        format=EXPORT_FORMAT_V2 if v2 else EXPORT_FORMAT,
+        format=fmt,
         exported_at=exported_at,
         source=source,
         windows=tuple(parsed),
@@ -231,9 +254,11 @@ def parse_export(raw: bytes) -> Export:
 
 
 def dump_export(export: Export) -> bytes:
-    """Write an ``Export`` as ``chatbrain-export/1`` or ``/2`` bytes, checked by ``parse_export`` first."""
-    if export.format != EXPORT_FORMAT_V2 and export.streams:
-        raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V2!r} carries streams")
+    """Write an ``Export`` as ``chatbrain-export/1``, ``/2`` or ``/3`` bytes, checked by ``parse_export`` first."""
+    if export.format not in _STREAM_FORMATS and export.streams:
+        raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V2!r} and later carry streams")
+    if export.format != EXPORT_FORMAT_V3 and any(s.clips for s in export.streams):
+        raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V3!r} carries clips")
     doc: dict[str, Any] = {
         "format": export.format,
         "exported_at": iso(export.exported_at),
@@ -263,9 +288,10 @@ def dump_export(export: Export) -> bytes:
             for w in export.windows
         ],
     }
-    if export.format == EXPORT_FORMAT_V2:
-        doc["streams"] = [
-            {
+    if export.format in _STREAM_FORMATS:
+        doc["streams"] = []
+        for s in export.streams:
+            stream: dict[str, Any] = {
                 "stream_id": s.stream_id,
                 "channel": s.channel,
                 "started_at": iso(s.started_at),
@@ -274,18 +300,19 @@ def dump_export(export: Export) -> bytes:
                 "bin_s": s.bin_s,
                 "chatters": list(s.chatters),
             }
-            for s in export.streams
-        ]
+            if export.format == EXPORT_FORMAT_V3:
+                stream["clips"] = [{"offset_s": c.offset_s, "title": c.title, "views": c.views} for c in s.clips]
+            doc["streams"].append(stream)
     raw = _dump(doc)
     parse_export(raw)  # never write a file this PC would refuse to read
     return raw
 
 
-def _streams(raw: Any, exported_at: datetime) -> tuple[StreamActivity, ...]:
+def _streams(raw: Any, exported_at: datetime, v3: bool = False) -> tuple[StreamActivity, ...]:
     out: list[StreamActivity] = []
     seen: set[str] = set()
     for i, raw_stream in enumerate(_list(raw, "export.streams")):
-        s = _stream(raw_stream, exported_at, f"export.streams[{i}]")
+        s = _stream(raw_stream, exported_at, f"export.streams[{i}]", v3)
         if s.stream_id in seen:
             raise ExportRejected(f"export.streams[{i}].stream_id: repeats an earlier stream")
         seen.add(s.stream_id)
@@ -293,8 +320,8 @@ def _streams(raw: Any, exported_at: datetime) -> tuple[StreamActivity, ...]:
     return tuple(out)
 
 
-def _stream(raw: Any, exported_at: datetime, where: str) -> StreamActivity:
-    obj = _object(raw, _STREAM_KEYS, where)
+def _stream(raw: Any, exported_at: datetime, where: str, v3: bool = False) -> StreamActivity:
+    obj = _object(raw, _STREAM_KEYS_V3 if v3 else _STREAM_KEYS, where)
     stream_id = _match(obj["stream_id"], _ID, f"{where}.stream_id", "an ID of letters, digits and . _ : -")
     channel = _match(obj["channel"], _CHANNEL, f"{where}.channel", "a lowercase channel name")
     started_at = parse_dt(obj["started_at"], f"{where}.started_at")
@@ -305,12 +332,7 @@ def _stream(raw: Any, exported_at: datetime, where: str) -> StreamActivity:
         raise ExportRejected(f"{where}.ended_at: must not be after exported_at")
     title = obj["title"]
     if title is not None:
-        bad = (
-            not isinstance(title, str)
-            or any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in title)
-            or not 1 <= len(title.strip()) <= MAX_TITLE_CHARS
-        )
-        if bad:
+        if not _is_title(title):
             raise ExportRejected(f"{where}.title: must be null or 1-{MAX_TITLE_CHARS} characters with no control character or line separator")
         title = title.strip()
     bin_s = obj["bin_s"]
@@ -325,6 +347,7 @@ def _stream(raw: Any, exported_at: datetime, where: str) -> StreamActivity:
     for j, v in enumerate(values):
         if v is not None and (type(v) is not int or not 0 <= v <= MAX_CHATTERS):
             raise ExportRejected(f"{where}.chatters[{j}]: must be null or a whole number 0 to {MAX_CHATTERS}")
+    clips = _clips(obj["clips"], (ended_at - started_at).total_seconds(), f"{where}.clips") if v3 else ()
     return StreamActivity(
         stream_id=stream_id,
         channel=channel,
@@ -333,7 +356,38 @@ def _stream(raw: Any, exported_at: datetime, where: str) -> StreamActivity:
         title=title,
         bin_s=bin_s,
         chatters=tuple(values),
+        clips=clips,
     )
+
+
+def _is_title(text: Any) -> bool:
+    return (
+        isinstance(text, str)
+        and not any(unicodedata.category(ch) == "Cc" or ch in "  " for ch in text)
+        and 1 <= len(text.strip()) <= MAX_TITLE_CHARS
+    )
+
+
+def _clips(raw: Any, span_s: float, where: str) -> tuple[Clip, ...]:
+    """A ``/3`` stream's clips: each starts inside the stream, and its title names nobody (only ``@user``)."""
+    items = _list(raw, where)
+    if len(items) > MAX_CLIPS:
+        raise ExportRejected(f"{where}: at most {MAX_CLIPS} clips per stream")
+    out: list[Clip] = []
+    for k, raw_clip in enumerate(items):
+        at = f"{where}[{k}]"
+        c = _object(raw_clip, _CLIP_KEYS, at)
+        offset_s, title, views = c["offset_s"], c["title"], c["views"]
+        if type(offset_s) is not int or not 0 <= offset_s < span_s:
+            raise ExportRejected(f"{at}.offset_s: must be a whole number of seconds inside the stream")
+        if not _is_title(title):
+            raise ExportRejected(f"{at}.title: must be 1-{MAX_TITLE_CHARS} characters with no control character or line separator")
+        if any(name != "user" for name in _MENTION.findall(title)):
+            raise ExportRejected(f"{at}.title: @mention not rewritten to @user")
+        if type(views) is not int or not 0 <= views <= MAX_CLIP_VIEWS:
+            raise ExportRejected(f"{at}.views: must be a whole number 0 to {MAX_CLIP_VIEWS}")
+        out.append(Clip(offset_s=offset_s, title=title.strip(), views=views))
+    return tuple(out)
 
 
 def _window(raw: Any, exported_at: datetime, where: str) -> Window:
@@ -553,8 +607,8 @@ def _unicode(text: str, where: str) -> None:
 
 
 _SCHEMA_KEYS = frozenset(_EXPORT_KEYS | _WINDOW_KEYS | _MESSAGE_KEYS | _EMOTE_KEYS | _CHECK_KEYS | _CHECK_WINDOW_KEYS)
-# A /2 file also knows the stream keys; a /1 file keeps exactly its /1 key names (and messages).
-_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS)
+# A /2 or /3 file also knows the stream (and clip) keys; a /1 file keeps exactly its /1 key names.
+_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS_V3 | _CLIP_KEYS)
 
 
 def _safe_key(key: str, v2: bool = False) -> str:

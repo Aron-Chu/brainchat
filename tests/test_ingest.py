@@ -10,7 +10,9 @@ from chatbrain import expiry, fake, ingest, spread
 from chatbrain.export_format import (
     EXPORT_FORMAT,
     EXPORT_FORMAT_V2,
+    EXPORT_FORMAT_V3,
     WINDOW_LIST_FORMAT,
+    Clip,
     DeletionCheck,
     Emote,
     Export,
@@ -969,3 +971,97 @@ def test_deletion_check_recomputes(tmp_path):
     ingest.apply_deletion_check(store, _check(at, w_1={"w-1-m6"}))
     assert _face_rows(store) == [("w-3", "fake-kekw", 2, 2, 2, due)]
     assert store.backfill_moment_emotes(at) == 0  # nothing to count in w-1 any more
+
+
+# --- viewer clip titles (format /3) ---------------------------------------------------------------
+
+
+CLIPS = (Clip(30, "fake clip one @user", 12), Clip(90, "fake clip two", 40))
+
+
+def _import_v3(store, tmp_path, windows=(), streams=(), *, name="e3.json", now=NOW, exported_at=NOW):
+    src = tmp_path / "inbox" / name
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(dump_export(Export(EXPORT_FORMAT_V3, exported_at, "vod", tuple(windows), tuple(streams))))
+    return ingest.import_export(store, src, tmp_path / "imported", now)
+
+
+def _clip_rows(store) -> list[tuple]:
+    return store.conn.execute("SELECT stream_id, offset_s, title, views, expires_at FROM stream_clips ORDER BY rowid").fetchall()
+
+
+def test_v3_import_stores_clips_until_14_days_after_the_stream(tmp_path):
+    store = Store(tmp_path / "cb.db")
+    a = dataclasses.replace(_stream("fs-01"), clips=CLIPS)
+    r = _import_v3(store, tmp_path, (_win("w-1"),), (a,))
+    assert (r.windows_added, r.streams_written, r.clips_written) == (1, 1, 2)
+    due = a.ended_at + timedelta(days=14)  # chat text's limit, well before the counts' 30 days
+    assert _clip_rows(store) == [
+        ("fs-01", 30, "fake clip one @user", 12, iso(due)),
+        ("fs-01", 90, "fake clip two", 40, iso(due)),
+    ]
+    assert store.stream_activity("fs-01", now=NOW) == dataclasses.replace(a, clips=())  # titles are read on their own
+    assert store.stream_clips("fs-01", now=NOW) == [CLIPS[1], CLIPS[0]]  # most viewed first
+    assert store.stream_clips("fs-01", now=due) == []
+    assert store.stream_clips("fs-02", now=NOW) == []
+
+    expiry.run(store, due - timedelta(seconds=1), tmp_path / "imported")
+    assert len(_clip_rows(store)) == 2
+    expiry.run(store, due, tmp_path / "imported")
+    assert _clip_rows(store) == []
+    assert store.stream_activity("fs-01", now=due) is not None  # the counts keep their own 30 days
+
+
+def test_only_the_newest_v3_replaces_a_streams_clips(tmp_path):
+    store = Store(tmp_path / "cb.db")
+    _import_v3(store, tmp_path, (_win("w-1"),), (dataclasses.replace(_stream("fs-01"), clips=CLIPS),))
+    later = NOW + timedelta(minutes=1)
+    # A newer /2 (an offline re-export, with no clip lookup) keeps the stored set.
+    r = _import_v2(store, tmp_path, (), (_stream("fs-01"),), name="b.json", exported_at=later, now=later)
+    assert (r.streams_written, r.clips_written) == (1, 0)
+    assert store.stream_clips("fs-01", now=later) == [CLIPS[1], CLIPS[0]]
+    # An older /3 never replaces it.
+    older = dataclasses.replace(_stream("fs-01"), clips=(Clip(5, "older set", 999),))
+    r = _import_v3(store, tmp_path, (), (older,), name="c.json", exported_at=NOW - timedelta(minutes=1), now=later)
+    assert (r.streams_written, r.clips_written) == (0, 0)
+    assert store.stream_clips("fs-01", now=later) == [CLIPS[1], CLIPS[0]]
+    # A newer /3 replaces it, an empty set included.
+    newest = NOW + timedelta(minutes=2)
+    r = _import_v3(store, tmp_path, (), (_stream("fs-01"),), name="d.json", exported_at=newest, now=newest)
+    assert (r.streams_written, r.clips_written) == (1, 0)
+    assert _clip_rows(store) == []
+
+
+def test_clips_past_their_deadline_or_on_an_expired_stream_are_never_kept(tmp_path):
+    store = Store(tmp_path / "cb.db")
+    a = dataclasses.replace(_stream("fs-01"), clips=CLIPS)
+    _import_v3(store, tmp_path, (_win("w-1"),), (a,))
+    # A newer /3 read after the 14 days: its counts are still live, its titles are not.
+    due = a.ended_at + timedelta(days=14)
+    r = _import_v3(store, tmp_path, (), (a,), name="late.json", exported_at=due, now=due)
+    assert (r.streams_written, r.clips_written) == (1, 0)
+    assert _clip_rows(store) == []
+
+    # Counts past 30 days mark the stream: its titles go with them, and none come back.
+    other = Store(tmp_path / "other.db")
+    _import_v3(other, tmp_path, (_win("w-1"),), (a,), name="x.json")
+    assert len(_clip_rows(other)) == 2
+    old = dataclasses.replace(_stream("fs-01", started_at=NOW - timedelta(days=31)), clips=CLIPS)
+    later = NOW + timedelta(minutes=1)
+    r = _import_v3(other, tmp_path, (), (old,), name="y.json", exported_at=later, now=later)
+    assert (r.streams_expired_skipped, r.clips_written) == (1, 0)
+    assert _clip_rows(other) == []
+    newest = NOW + timedelta(minutes=2)
+    r = _import_v3(other, tmp_path, (), (a,), name="z.json", exported_at=newest, now=newest)
+    assert (r.streams_written, r.clips_written) == (0, 0)
+    assert other.stream_clips("fs-01", now=newest) == []
+
+
+def test_expiry_sweeps_clips_of_a_marked_stream(tmp_path):
+    store = Store(tmp_path / "cb.db")
+    _import_v3(store, tmp_path, (_win("w-1"),), (dataclasses.replace(_stream("fs-01"), clips=CLIPS),))
+    with store.transaction():
+        store.conn.execute("INSERT INTO stream_activity_expired (stream_id) VALUES ('fs-01')")
+    assert store.stream_clips("fs-01", now=NOW) == []  # hidden at once
+    expiry.run(store, NOW, tmp_path / "imported")
+    assert _clip_rows(store) == []  # and gone at the next sweep

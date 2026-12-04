@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from chatbrain.export_format import (
+    Clip,
     DeletionCheck,
     Emote,
     Export,
@@ -690,3 +691,96 @@ def test_v1_file_with_a_streams_key_keeps_its_v1_messages():
     with pytest.raises(ExportRejected) as err:
         parse_export(_raw(d))
     assert str(err.value) == "export.?[0]: a string is not valid Unicode"
+
+
+# --- format /3: viewer clip titles --------------------------------------------------
+
+
+def _v3_dict() -> dict:
+    d = _v2_dict()
+    d["format"] = "chatbrain-export/3"
+    d["streams"][0]["clips"] = [
+        {"offset_s": 12, "title": "fake clip that was so bad @user", "views": 40},
+        {"offset_s": 0, "title": "  fake opener  ", "views": 0},
+    ]
+    d["streams"][1]["clips"] = []
+    return d
+
+
+def test_v3_parses_clips_and_round_trips():
+    e = parse_export(_raw(_v3_dict()))
+    assert e.format == "chatbrain-export/3"
+    assert e.streams[0].clips == (
+        Clip(offset_s=12, title="fake clip that was so bad @user", views=40),
+        Clip(offset_s=0, title="fake opener", views=0),
+    )
+    assert e.streams[1].clips == ()
+    assert parse_export(dump_export(e)) == e
+
+
+def test_v3_needs_clips_key_and_v2_refuses_it():
+    d = _v3_dict()
+    del d["streams"][1]["clips"]
+    with pytest.raises(ExportRejected, match=r"export\.streams\[1\]: missing keys \['clips'\]"):
+        parse_export(_raw(d))
+    d = _v3_dict()
+    d["format"] = "chatbrain-export/2"
+    with pytest.raises(ExportRejected, match=r"export\.streams\[0\]"):
+        parse_export(_raw(d))
+
+
+def test_v2_dump_refuses_clips():
+    e = parse_export(_raw(_v3_dict()))
+    v2 = Export(format="chatbrain-export/2", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=e.streams)
+    with pytest.raises(ExportRejected, match="carries clips"):
+        dump_export(v2)
+
+
+def _clip(update):
+    def apply(d):
+        update(d["streams"][0]["clips"][0])
+        return d
+
+    return apply
+
+
+CLIP_CASES = [
+    ("raw_mention", _clip(lambda c: c.update(title="clip of @fakechatter")), "clips[0].title"),
+    ("speaker_mention", _clip(lambda c: c.update(title="clip of @s1")), "clips[0].title"),
+    ("offset_at_end", _clip(lambda c: c.update(offset_s=45)), "clips[0].offset_s"),
+    ("offset_negative", _clip(lambda c: c.update(offset_s=-1)), "clips[0].offset_s"),
+    ("offset_float", _clip(lambda c: c.update(offset_s=1.5)), "clips[0].offset_s"),
+    ("offset_bool", _clip(lambda c: c.update(offset_s=True)), "clips[0].offset_s"),
+    ("views_negative", _clip(lambda c: c.update(views=-1)), "clips[0].views"),
+    ("views_over_cap", _clip(lambda c: c.update(views=10**12 + 1)), "clips[0].views"),
+    ("title_newline", _clip(lambda c: c.update(title="a\nb")), "clips[0].title"),
+    ("title_blank", _clip(lambda c: c.update(title=" ")), "clips[0].title"),
+    ("title_null", _clip(lambda c: c.update(title=None)), "clips[0].title"),
+    ("title_141", _clip(lambda c: c.update(title="x" * 141)), "clips[0].title"),
+    ("extra_key", _clip(lambda c: c.update(slug="FakeSlug")), "clips[0]"),
+    ("missing_key", _clip(lambda c: c.pop("views")), "clips[0]"),
+    ("not_a_list", _set(lambda s: s.update(clips={})), "clips"),
+    ("too_many", _set(lambda s: s.update(clips=[{"offset_s": 1, "title": "x", "views": 0}] * 501)), "clips"),
+]
+
+
+@pytest.mark.parametrize("mutate,field", [(c[1], c[2]) for c in CLIP_CASES], ids=[c[0] for c in CLIP_CASES])
+def test_clip_rejects(mutate, field):
+    d = mutate(_v3_dict())
+    with pytest.raises(ExportRejected) as err:
+        parse_export(_raw(d))
+    assert f"export.streams[0].{field}" in str(err.value)
+    assert "fakechatter" not in str(err.value)
+
+
+def test_clip_identity_refused_still():
+    d = _v3_dict()
+    d["streams"][0]["clips"][0]["curator"] = "x"
+    with pytest.raises(ExportRejected, match="identity field|unknown key"):
+        parse_export(_raw(d))
+
+
+def test_500_clips_ok():
+    d = _v3_dict()
+    d["streams"][0]["clips"] = [{"offset_s": 1, "title": "x", "views": 0}] * 500
+    assert len(parse_export(_raw(d)).streams[0].clips) == 500

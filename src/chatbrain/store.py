@@ -65,6 +65,14 @@ Per-stream activity (Slice 1, Task 2; Q10):
   path before its streams were read. A path's rows live only while one of its
   ``imported_files`` rows is open.
 
+Viewer clip titles (format /3):
+
+- ``stream_clips`` holds, per stream, the clip titles of its newest ``/3`` export (offset,
+  title with ``@mentions`` as ``@user``, views): no clip ID, nothing about who clipped. They are
+  viewer-written text, so ``expires_at`` is the earlier of the stream's end + 14 days and its
+  activity deadline, lowered with that deadline; a marked stream's rows are deleted and never
+  read. Reads leave out an expired row before any sweep; ``expiry.run`` deletes it.
+
 Moment faces (glance F1, call 2):
 
 - ``moment_emotes`` holds, per Moment window, its top emote from ``faces.top_emote``: the exact
@@ -92,7 +100,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
-from .export_format import SOURCES, Emote, Message, StreamActivity, Window, iso, parse_dt
+from .export_format import MAX_TEXT_LIFETIME, SOURCES, Clip, Emote, Message, StreamActivity, Window, iso, parse_dt
 from .faces import Tally, top_emote
 
 P = ParamSpec("P")
@@ -316,6 +324,18 @@ CREATE TABLE IF NOT EXISTS moment_emotes (
     expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS moment_emotes_expires ON moment_emotes (expires_at);
+
+-- Viewer clip titles from a chatbrain-export/3 file: the set from the stream's newest export.
+-- Viewer-written text, so it expires like chat text (the stream's end + 14 days) and never
+-- outlives the stream's counts. No clip ID, nothing about who clipped.
+CREATE TABLE IF NOT EXISTS stream_clips (
+    stream_id  TEXT NOT NULL,
+    offset_s   INTEGER NOT NULL CHECK (offset_s >= 0),
+    title      TEXT NOT NULL,
+    views      INTEGER NOT NULL CHECK (views >= 0),
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stream_clips_stream ON stream_clips (stream_id);
 """
 
 _DATETIME_COLUMNS = ("anchor_at", "start_at", "end_at", "text_expires_at", "imported_at")
@@ -603,9 +623,14 @@ class Store:
         self.conn.execute(
             "UPDATE moment_emotes SET expires_at = MIN(expires_at, ?) WHERE stream_id = ?", (deadline, a.stream_id)
         )
+        # Its clip titles neither (/3).
+        self.conn.execute(
+            "UPDATE stream_clips SET expires_at = MIN(expires_at, ?) WHERE stream_id = ?", (deadline, a.stream_id)
+        )
         if marked or deadline <= now_s:
             self.conn.execute("DELETE FROM stream_activity WHERE stream_id = ?", (a.stream_id,))
             self.conn.execute("DELETE FROM moment_emotes WHERE stream_id = ?", (a.stream_id,))
+            self.conn.execute("DELETE FROM stream_clips WHERE stream_id = ?", (a.stream_id,))
             self.conn.execute("INSERT OR IGNORE INTO stream_activity_expired (stream_id) VALUES (?)", (a.stream_id,))
             return "expired"
         if row is None or row[0] < exported_s:
@@ -622,6 +647,40 @@ class Store:
             return "written"
         self.conn.execute("UPDATE stream_activity SET expires_at = ? WHERE stream_id = ?", (deadline, a.stream_id))
         return "kept"
+
+    def put_stream_clips(self, stream_id: str, clips: Sequence[Clip], ended_at: datetime, now: datetime) -> int:
+        """Replace the stream's clip titles with one ``/3`` export's set; returns how many were kept.
+
+        Runs inside a ``transaction()``, after ``put_stream_activity`` wrote that export's line
+        (``"written"``: it is the stream's newest). The deadline is the earlier of ``ended_at`` +
+        14 days (chat text's limit) and the stream's activity deadline; a set already past it
+        leaves the stream with no clips.
+        """
+        if not self.conn.in_transaction:
+            raise RuntimeError("Store.put_stream_clips runs inside Store.transaction()")
+        self.conn.execute("DELETE FROM stream_clips WHERE stream_id = ?", (stream_id,))
+        deadline = iso(ended_at + MAX_TEXT_LIFETIME)
+        row = self.conn.execute("SELECT expires_at FROM stream_activity WHERE stream_id = ?", (stream_id,)).fetchone()
+        if row is not None:
+            deadline = min(deadline, row[0])
+        if deadline <= iso(now) or not clips:
+            return 0
+        self.conn.executemany(
+            "INSERT INTO stream_clips (stream_id, offset_s, title, views, expires_at) VALUES (?, ?, ?, ?, ?)",
+            [(stream_id, c.offset_s, c.title, c.views, deadline) for c in clips],
+        )
+        return len(clips)
+
+    @_locked
+    def stream_clips(self, stream_id: str, *, now: datetime) -> list[Clip]:
+        """The stream's clip titles live at ``now``, most viewed first; none for a marked stream."""
+        rows = self.conn.execute(
+            "SELECT offset_s, title, views FROM stream_clips c WHERE c.stream_id = ? AND c.expires_at > ?"
+            " AND NOT EXISTS (SELECT 1 FROM stream_activity_expired x WHERE x.stream_id = c.stream_id)"
+            " ORDER BY views DESC, offset_s, rowid",
+            (stream_id, iso(now)),
+        ).fetchall()
+        return [Clip(offset_s=o, title=t, views=v) for o, t, v in rows]
 
     @_locked
     def stream_activity(self, stream_id: str, *, now: datetime) -> StreamActivity | None:

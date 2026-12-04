@@ -762,3 +762,35 @@ def test_gql_comments_retries_service_timeout_and_falls_back_on_persisted_query_
             vod_export.fetch_vod_comments(client, "123456789", sleep=lambda _s: None)
     assert "(gql_error)" in str(exc_info.value)
     assert sentinel not in str(exc_info.value)
+
+
+def test_gql_offset_mode_stays_sticky_and_skips_bucket_overlap() -> None:
+    """After cursor integrity fallback, stay in offset mode and step cleanly past bucketed duplicate chunks."""
+    seen_vars: list[dict[str, Any]] = []
+    chunk1 = [
+        {"cursor": "cur-1", "node": {"id": "m1", "contentOffsetSeconds": 5, "commenter": {"id": "u1", "login": "v1"}, "message": {"fragments": [{"text": "hi"}]}}},
+        {"cursor": "cur-1", "node": {"id": "m2", "contentOffsetSeconds": 12, "commenter": {"id": "u2", "login": "v2"}, "message": {"fragments": [{"text": "PogU"}]}}},
+    ]
+    chunk2 = [
+        {"cursor": "cur-2", "node": {"id": "m3", "contentOffsetSeconds": 22, "commenter": {"id": "u3", "login": "v3"}, "message": {"fragments": [{"text": "KEKW"}]}}},
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        v = json.loads(req.content)["variables"]
+        seen_vars.append(dict(v))
+        if "cursor" in v:
+            return httpx.Response(200, json={"errors": [{"message": "failed integrity check"}]})
+        off = int(v.get("contentOffsetSeconds", 0))
+        if off < 18:
+            # Simulate Twitch bucket snap-back returning chunk1 even for offset=13
+            return httpx.Response(200, json={"data": {"video": {"comments": {"edges": chunk1, "pageInfo": {"hasNextPage": True}}}}})
+        if off <= 25:
+            return httpx.Response(200, json={"data": {"video": {"comments": {"edges": chunk2, "pageInfo": {"hasNextPage": True}}}}})
+        return httpx.Response(200, json={"data": {"video": {"comments": {"edges": [], "pageInfo": {"hasNextPage": False}}}}})
+
+    with vod_export.make_gql_client(transport=httpx.MockTransport(handler)) as client:
+        rows, truncated = vod_export._fetch_vod_comments(client, "123456789", max_seconds=60, duration_s=60, sleep=lambda _s: None)
+    assert not truncated
+    assert [r.comment_id for r in rows] == ["m1", "m2", "m3"]
+    # Cursor was attempted once, hit integrity, and NEVER sent again
+    assert sum(1 for v in seen_vars if "cursor" in v) == 1

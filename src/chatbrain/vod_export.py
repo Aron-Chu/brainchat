@@ -389,6 +389,7 @@ def _fetch_vod_comments(
     vod_id: str,
     *,
     max_seconds: int | None = None,
+    duration_s: int | None = None,
     max_comments: int = 200_000,
     max_retries: int = 3,
     retry_base_s: float = 0.5,
@@ -396,17 +397,23 @@ def _fetch_vod_comments(
 ) -> tuple[list[RawComment], bool]:
     """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``."""
     use_cursor = False
+    cursor_disabled = False
     use_inline_query = False
     gql_retries = 0
+    empty_offset_steps = 0
     cursor: str | None = None
     offset_s = 0
     last_offset_s = 0
+    bounds = [x for x in (max_seconds, duration_s) if x is not None]
+    limit_s: int | None = min(bounds) if bounds else None
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
     comments: list[RawComment] = []
     truncated = False
 
     while len(comments) < max_comments:
+        if not use_cursor and limit_s is not None and offset_s > limit_s:
+            break
         variables: dict[str, Any] = {"videoID": vod_id}
         if use_cursor and cursor:
             variables["cursor"] = cursor
@@ -442,9 +449,10 @@ def _fetch_vod_comments(
             code = _classify_gql_error(errors)
             if code == "integrity":
                 if use_cursor:
+                    cursor_disabled = True
                     use_cursor = False
                     cursor = None
-                    offset_s = last_offset_s + 1
+                    offset_s = max(offset_s + 1, last_offset_s + 1)
                     continue
                 raise VodExportError(
                     "Twitch GQL refused VOD comments with an integrity error"
@@ -476,6 +484,7 @@ def _fetch_vod_comments(
         hit_cap = False
         saw_valid_node = False
         added_on_page = 0
+        page_max_offset_s = -1
         for idx, edge in enumerate(edges):
             if not isinstance(edge, dict):
                 continue
@@ -489,13 +498,14 @@ def _fetch_vod_comments(
             if not cid or type(off) not in (int, float) or off < 0:
                 continue
             saw_valid_node = True
-            if cid in seen_ids:
-                continue
-            off_ms = int(round(float(off) * 1000.0))
+            page_max_offset_s = max(page_max_offset_s, int(off))
             last_offset_s = max(last_offset_s, int(off))
             if max_seconds is not None and off > max_seconds:
                 stop_by_time = True
                 break
+            if cid in seen_ids:
+                continue
+            off_ms = int(round(float(off) * 1000.0))
             commenter = node.get("commenter") if isinstance(node.get("commenter"), dict) else {}
             clogin_raw = commenter.get("login")
             clogin = str(clogin_raw).strip().lower() if isinstance(clogin_raw, str) and clogin_raw.strip() else None
@@ -518,20 +528,36 @@ def _fetch_vod_comments(
         if len(comments) >= max_comments:
             truncated = hit_cap
             break
+        if added_on_page > 0:
+            empty_offset_steps = 0
         has_next = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
         if not has_next:
             break
-        if page_cursor:
-            if page_cursor in seen_cursors:
+        if not cursor_disabled and page_cursor:
+            if page_cursor not in seen_cursors:
+                seen_cursors.add(page_cursor)
+                use_cursor = True
+                cursor = page_cursor
+            elif added_on_page == 0:
                 raise VodExportError("Twitch GQL comments stopped halfway (pagination made no progress)")
-            seen_cursors.add(page_cursor)
-            use_cursor = True
-            cursor = page_cursor
+            else:
+                cursor_disabled = True
+                use_cursor = False
+                cursor = None
+                offset_s = max(offset_s + 1, page_max_offset_s + 1)
         else:
-            if added_on_page == 0:
-                raise VodExportError("Twitch GQL comments stopped halfway (pagination made no progress)")
             use_cursor = False
-            offset_s = last_offset_s + 1
+            cursor = None
+            if added_on_page > 0:
+                offset_s = max(offset_s + 1, page_max_offset_s + 1)
+            else:
+                jump = (5, 15, 30, 60)[min(empty_offset_steps, 3)]
+                empty_offset_steps += 1
+                offset_s = max(offset_s, page_max_offset_s) + jump
+                if limit_s is not None and offset_s > limit_s:
+                    break
+                if empty_offset_steps > 12:
+                    raise VodExportError("Twitch GQL comments stopped halfway (pagination made no progress)")
 
     return comments, truncated
 
@@ -1111,11 +1137,12 @@ def export_vod(
                 client, vod_id, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
             )
             # Fail fast on VOD age/duration before fetching comments or third-party emotes.
-            _validate_vod_window(meta, now=now, max_seconds=max_seconds)
+            _, duration_s, _ = _validate_vod_window(meta, now=now, max_seconds=max_seconds)
             comments, truncated = _fetch_vod_comments(
                 client,
                 vod_id,
                 max_seconds=max_seconds,
+                duration_s=duration_s,
                 max_comments=max_comments,
                 max_retries=max_retries,
                 retry_base_s=retry_base_s,

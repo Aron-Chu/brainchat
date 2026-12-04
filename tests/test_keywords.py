@@ -365,3 +365,31 @@ def test_content_end_and_opening_questions_not_sent_to_first_or_last_moment(worl
     assert parse(world, "what was chat doing at the end of the stream").query["sort"] == "newest"
     assert parse(world, "what happened near the beginning").query["sort"] == "oldest"
     assert parse(world, "what happened at the start of the stream").query["sort"] == "oldest"
+
+
+def test_top_emotes_questions_parse_without_hijacking_emote_filters(world):
+    most = parse(world, "what was the most used emote during this stream")
+    assert most.query["intent"] == "top_emotes"
+    assert most.query["time"] == "last_stream"
+    assert most.query["emote"] == [] and most.query["spread"] == []
+    assert most.leftover == []
+
+    top10 = parse(world, "what were the top 10 emotes all time")
+    assert top10.query["intent"] == "top_emotes"
+    assert top10.query["limit"] == 10 and top10.query["time"] == "all"
+    assert top10.leftover == []
+
+    spammed = parse(world, "what emote was spammed the most")
+    assert spammed.query["intent"] == "top_emotes"
+    assert spammed.query["spread"] == [] and spammed.leftover == []
+
+    laughing = parse(world, "most used emote when chat was laughing")
+    assert laughing.query["intent"] == "top_emotes"
+    assert laughing.query["doing"] == ["laughing"] and laughing.leftover == []
+
+    # Named emote spam stays find_moments; generic "emote spam" stays top_moments with repeated_emotes spread.
+    named = parse(world, "where did chat spam OMEGALUL")
+    assert named.query["intent"] == "find_moments" and named.query["emote"] == ["OMEGALUL"]
+
+    spam_moment = parse(world, "which moment had the most emote spam")
+    assert spam_moment.query["intent"] == "top_moments" and spam_moment.query["spread"] == ["repeated_emotes"]

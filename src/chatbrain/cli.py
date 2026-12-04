@@ -1061,11 +1061,23 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     else:
         model_name = args.model or narrator.DEFAULT_MODEL
         nr = narrator.Narrator(_ollama_client(), model=model_name)  # asks nothing yet
+    show_sug = bool(getattr(args, "show_suggestions", False))
     app = page_app.create_app(
         store, scheme_module.load(), data / "models", imported_dir=data / "imported", narrator=nr,
-        cpu_captions=args.cpu_captions, show_suggestions=getattr(args, "show_suggestions", False),
+        cpu_captions=args.cpu_captions, show_suggestions=show_sug,
     )  # fmt: skip
     print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
+    if not show_sug:
+        with store.lock:
+            n_sug = store.conn.execute("SELECT COUNT(*) FROM suggestions WHERE error IS NULL").fetchone()[0]
+            n_lab = store.conn.execute("SELECT COUNT(*) FROM labels").fetchone()[0]
+            n_mod = store.conn.execute(
+                "SELECT COUNT(*) FROM manifests WHERE retired_at IS NULL AND file_deleted_at IS NULL"
+            ).fetchone()[0]
+        if n_sug and not n_lab and not n_mod:
+            print(
+                f"page: {n_sug} model suggestion(s) stored; pass --show-suggestions to display them on unlabeled Moments"
+            )
     try:
         page_app.serve(app, host=args.host, port=args.port)
     finally:

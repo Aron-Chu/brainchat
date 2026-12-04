@@ -82,6 +82,9 @@ _GATEWAY_READ_ADDENDUM = "\n".join((
     " sponsors, streamer mood, mod actions/timeouts, viewer counts, or clip/short ideas).",
     "- Asking which moments were biggest, best, funniest, or made chat laugh the most uses"
     " `top_moments` with `sort: \"posters\"`, NOT `cant_answer`.",
+    "- Asking for the most used, top, or most popular emote(s) uses intent `top_emotes` (with"
+    " `emote: []`, NOT `top_moments` and NOT `emote_meaning`). Keep `limit: 5` unless a specific"
+    " number is asked.",
     "- Leave `spread` empty `[]` unless the user explicitly asks about everyone repeating the exact"
     " same message/chant or a spread pattern; ordinary emote-spam questions filter by `emote` only.",
     "- Default `time` is `last_stream`, EXCEPT use `all` for model-quality, label-disagreement,"

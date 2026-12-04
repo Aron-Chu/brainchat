@@ -645,6 +645,79 @@ def _emote(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
             a.follow_ups.append((f"what {other} means", q_mod.tokens(q | {"follow_up": "refine", "emote": [other]})))
 
 
+def _top_emotes(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    q = a.query
+    a.noun = "window"
+    sc = ctx.scope(q, moments_only=False)
+    res = sql_mod.top_emotes(ctx.ro, sc, q["limit"], EXAMPLES)
+    a.scope_n, a.total, a.maybe = res.scope_n, res.distinct, res.maybe
+    if res.scope_n == 0:
+        a.line = ["No windows in reach."]
+        a.follow_ups = _narrow_widen(q, ctx.page.scheme, empty=True)
+        return
+    if res.matched == 0:
+        a.line = ["0 windows match."]
+        _maybe(a)
+        a.follow_ups = _narrow_widen(q, ctx.page.scheme, empty=True)
+        return
+    if not res.rows:
+        a.line = [f"No emotes were recorded across {app_mod.plural(res.matched, 'stored window')} in reach."]
+        _maybe(a)
+        a.follow_ups = _narrow_widen(q, ctx.page.scheme, empty=False)
+        return
+    ordinary = res.matched - res.matched_moments
+    if res.matched_moments and ordinary:
+        scope_desc = (
+            f"{app_mod.plural(res.matched, 'stored window')}"
+            f" ({app_mod.plural(res.matched_moments, 'Moment')}, {ordinary} ordinary)"
+        )
+    else:
+        scope_desc = app_mod.plural(res.matched, "stored window")
+    top = res.rows[0]
+    lead = (
+        f"Most used emote across {scope_desc}: {top.name}"
+        f" ({top.uses:,} {'use' if top.uses == 1 else 'uses'} in {app_mod.plural(top.windows, 'window')})."
+    )
+    a.line = [lead]
+    if len(res.rows) > 1:
+        others = ", ".join(f"{r.name} ({r.uses:,})" for r in res.rows[1:3])
+        a.line.append(f"Next: {others}.")
+    top_uses = max(top.uses, 1)
+    a.blocks.append({
+        "kind": "bars",
+        "rows": [
+            {
+                "label": r.name,
+                "k": r.uses,
+                "n": top_uses,
+                "text": f"{r.uses:,} {'use' if r.uses == 1 else 'uses'} · {app_mod.plural(r.windows, 'window')}",
+                "v": r.uses / top_uses,
+            }
+            for r in res.rows
+        ],
+    })
+    a.ids = res.ids
+    ms = ctx.moments(res.ids)
+    if ms:
+        a.blocks.append(_cards(ms))
+    _maybe(a)
+    when = {"time": q["time"], "channel": list(q["channel"])}
+    follow_ups: list[tuple[str, list[str]]] = []
+    if q["limit"] == 1:
+        follow_ups.append(("show top 10 emotes", q_mod.tokens(q | {"follow_up": "refine", "limit": 10})))
+    follow_ups.append((
+        f"where {top.name} showed up",
+        q_mod.tokens(q_mod.blank() | {"intent": "find_moments", "emote": [top.name]} | when),
+    ))
+    follow_ups.append((
+        f"what {top.name} means",
+        q_mod.tokens(q_mod.blank() | {"intent": "emote_meaning", "emote": [top.name]} | when),
+    ))
+    if q["time"] != "all":
+        follow_ups.append(("all time", q_mod.tokens(q | {"follow_up": "refine", "time": "all"})))
+    a.follow_ups = follow_ups
+
+
 # --- can't answer ---------------------------------------------------------------------------------
 
 CANT = {
@@ -827,5 +900,6 @@ _INTENTS = {
     "count": _count,
     "trend": _trend,
     "emote_meaning": _emote,
+    "top_emotes": _top_emotes,
     "cant_answer": _cant,
 }

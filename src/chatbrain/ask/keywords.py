@@ -45,7 +45,7 @@ _FLAGS = ("vague", "refine", "result_ref", "emote_context", "why", "on_stream", 
 YES_NO = ("was", "were", "did", "does", "do", "is", "are")
 ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
             "ninth": 9, "tenth": 10, "last": None}  # fmt: skip
-STRONG = ("top_moments", "count", "trend", "emote_meaning", "explain_answer", "moment_detail")
+STRONG = ("top_moments", "count", "trend", "emote_meaning", "top_emotes", "explain_answer", "moment_detail")
 
 
 class WordsError(ValueError):
@@ -427,7 +427,10 @@ def parse(
                 if value not in vals[key]:
                     vals[key].append(value)
                 val_pos.setdefault(key, m.pos)
-    if emotes:
+    has_emote_noun = any(m.words in (("emote",), ("emotes",)) for m in matches)
+    if "top_moments" in intents and not emotes and has_emote_noun:
+        intents.setdefault("top_emotes", intents["top_moments"])
+    if emotes or "top_emotes" in intents:
         vals["spread"] = [v for v in vals["spread"] if v not in spread_from_context]
     if "emote_meaning" in intents and not emotes and not _MEAN_QUESTION.search(t):
         del intents["emote_meaning"]  # "was chat mean": not about an emote
@@ -496,6 +499,8 @@ def parse(
         q["intent"] = "emote_meaning"
         if not time:
             q["time"] = "all"
+    elif "top_emotes" in intents:
+        q["intent"] = "top_emotes"
     elif "explain_answer" in intents or ("why" in flags and names_result):
         q["intent"] = "explain_answer"
     elif (pointing or end_point) and not ({"top_moments", "find_moments", "trend"} & set(intents)):

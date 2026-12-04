@@ -333,7 +333,8 @@ _KEYS_HELP = (
     "intent: find_moments lists Moments that match; top_moments ranks the biggest by a count; moment_detail is"
     " one Moment (by at, ref or the Moment being asked about); explain_answer says why BrainChat thinks so;"
     " count counts Moments, by value, channel, stream, period or day; trend compares over time, by day or"
-    " stream; emote_meaning says what one emote means; cant_answer needs a reason.",
+    " stream; emote_meaning says what one emote means; top_emotes ranks the most used emotes across stored"
+    " windows; cant_answer needs a reason.",
     "doing, aimed, feels, tone, spread: label values; a Moment matches when it shows every value asked.",
     "is: not_sure, needs_review, labeled (the owner's own label), has_cause (a cause note), has_text (chat text kept).",
     "emote, channel: only names the schema lists. phrase: words quoted in the question, word for word.",
@@ -359,6 +360,8 @@ _RULES = (
     " moment_detail with at. Asking about something on stream (a boss, a sponsor, gameplay, viewers, why"
     " chat reacted) is cant_answer with reason on_stream; keep any labels and times the question names.",
     "A vague question (\"was it good?\") is a count about doing by value over the last stream.",
+    "Asking for the most used, top, or most popular emote(s) uses intent top_emotes with emote [] (keep limit at 5"
+    " unless a number is asked).",
     "A follow-up returns the whole new query: keep what the user didn't change and set follow_up to refine;"
     " a question about one row of the previous answer sets ref and follow_up about_result.",
 )

@@ -561,6 +561,80 @@ def emote_mix(ro: ReadOnly, sc: Scope, examples: int = 3) -> EmoteMix:
     return EmoteMix(n, moments, expired, mix, unsure, ids)
 
 
+@dataclass
+class EmoteRank:
+    name: str
+    uses: int
+    windows: int
+    moments: int
+
+
+@dataclass
+class TopEmotes:
+    scope_n: int
+    matched: int
+    matched_moments: int
+    maybe: int
+    total_uses: int
+    distinct: int
+    rows: list[EmoteRank]
+    ids: list[str]
+
+
+def top_emotes(ro: ReadOnly, sc: Scope, limit: int, examples: int = 3) -> TopEmotes:
+    """top_emotes: rank emotes by total uses across matched stored windows, plus top-emote examples."""
+    tally = sc.one(
+        ro,
+        "SELECT COUNT(*), COALESCE(SUM(hit), 0), COALESCE(SUM(hit AND anchor_kind = 'moment'), 0),"
+        " COALESCE(SUM(maybe), 0) FROM scored",
+    )
+    scope_n, matched, matched_moments, maybe = (int(x or 0) for x in tally) if tally else (0, 0, 0, 0)
+    if matched == 0:
+        return TopEmotes(scope_n, 0, 0, maybe, 0, 0, [], [])
+    ranked = sc.rows(
+        ro,
+        "SELECT n.name, SUM(e.value) AS uses, COUNT(DISTINCT s.window_id) AS windows,"
+        " COUNT(DISTINCT CASE WHEN s.anchor_kind = 'moment' THEN s.window_id END) AS moments"
+        " FROM scored s"
+        " JOIN features f ON f.window_id = s.window_id"
+        " JOIN json_each(f.json, '$.emote_counts') e"
+        " JOIN emote_names n ON n.emote_id = e.key AND n.channel = s.channel"
+        " WHERE s.hit"
+        " GROUP BY n.name"
+        " ORDER BY uses DESC, windows DESC, lower(n.name), n.name"
+        " LIMIT ?",
+        [limit],
+    )
+    rows = [EmoteRank(str(name), int(uses or 0), int(wins or 0), int(moms or 0)) for name, uses, wins, moms in ranked]
+    totals = sc.one(
+        ro,
+        "SELECT COALESCE(SUM(e.value), 0), COUNT(DISTINCT n.name)"
+        " FROM scored s"
+        " JOIN features f ON f.window_id = s.window_id"
+        " JOIN json_each(f.json, '$.emote_counts') e"
+        " JOIN emote_names n ON n.emote_id = e.key AND n.channel = s.channel"
+        " WHERE s.hit",
+    )
+    total_uses, distinct = (int(x or 0) for x in totals) if totals else (0, 0)
+    ids: list[str] = []
+    if rows and examples > 0:
+        ex_rows = sc.rows(
+            ro,
+            "SELECT s.window_id"
+            " FROM scored s"
+            " JOIN features f ON f.window_id = s.window_id"
+            " JOIN json_each(f.json, '$.emote_counts') e"
+            " JOIN emote_names n ON n.emote_id = e.key AND n.channel = s.channel"
+            " WHERE s.hit AND n.name = ?"
+            " GROUP BY s.window_id, s.posters, s.anchor_at"
+            " ORDER BY SUM(e.value) DESC, s.posters DESC, s.anchor_at, s.window_id"
+            " LIMIT ?",
+            [rows[0].name, examples],
+        )
+        ids = [str(r[0]) for r in ex_rows]
+    return TopEmotes(scope_n, matched, matched_moments, maybe, total_uses, distinct, rows, ids)
+
+
 def review_count(ro: ReadOnly, sc: Scope) -> int:
     row = sc.one(ro, "SELECT COALESCE(SUM(review), 0) FROM scored")
     return int(row[0] or 0) if row else 0

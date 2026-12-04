@@ -217,3 +217,20 @@ def test_at_accepts_stream_times_and_round_trips(world, at, ok):
         assert f"at:{at}" in toks
         back = q_mod.from_tokens(toks, pagekit.SCHEME, held(world))
         assert back.query["at"] == at and back.ignored == []
+
+
+def test_top_emotes_intent_validates_and_clamps_limit(world):
+    assert "top_emotes" in q_mod.INTENTS
+    s = q_mod.schema(world.store, pagekit.SCHEME)
+    assert "top_emotes" in s["properties"]["intent"]["enum"]
+    got = q_mod.check(
+        q_mod.blank() | {"intent": "top_emotes", "doing": ["laughing"], "time": "all", "limit": 50},
+        pagekit.SCHEME,
+        held(world),
+    )
+    assert got.query["intent"] == "top_emotes"
+    assert got.query["doing"] == ["laughing"]
+    assert got.query["time"] == "all"
+    assert got.query["limit"] == 20
+    assert "limit_clamped" in got.codes
+    assert got.ignored == []

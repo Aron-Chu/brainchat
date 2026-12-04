@@ -38,7 +38,7 @@ KEYS = (
 )  # fmt: skip
 INTENTS = (
     "find_moments", "top_moments", "moment_detail", "explain_answer", "count", "trend", "emote_meaning",
-    "cant_answer",
+    "top_emotes", "cant_answer",
 )  # fmt: skip
 FOLLOW_UPS = ("new", "refine", "about_result")
 QUESTION_KEY = {"doing": "doing", "aimed_at": "aimed", "feeling": "feels", "tone": "tone"}  # scheme -> query

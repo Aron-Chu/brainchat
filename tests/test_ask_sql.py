@@ -301,3 +301,52 @@ def test_all_unsure_count_reads_naturally_and_end_of_stream_picks_last_moment(wo
 
     start_ans = ask.run(page, q(intent="moment_detail", sort="oldest", time="last_stream"))
     assert start_ans.ids == [world.new_moments[0]]
+
+
+def test_top_emotes_ranks_stored_window_counts_and_handles_filters_and_empty(world, tmp_path):
+    pagekit.truth_labels(world, skip={"fake3-w0021"})
+    page = page_of(world)
+
+    ans = ask.run(page, q(intent="top_emotes", time="last_stream"))
+    assert ans.noun == "window"
+    assert "Most used emote across " in ans.line_text
+    assert "stored window" in ans.line_text
+    bars = next(b for b in ans.blocks if b["kind"] == "bars")["rows"]
+    assert bars and all("window_id" not in r for r in bars)
+    assert [r["k"] for r in bars] == sorted((r["k"] for r in bars), reverse=True)
+    assert bars[0]["label"] in ans.line_text
+    assert any(b["kind"] == "cards" for b in ans.blocks) and ans.ids
+
+    # Verify exact match against stored features.emote_counts for the last stream
+    last_sid = world.windows[world.new_moments[0]].stream_id
+    id_to_name = {
+        eid: name
+        for eid, name in world.store.conn.execute(
+            "SELECT emote_id, name FROM emote_names WHERE channel = ?", (world.windows[world.new_moments[0]].channel,)
+        ).fetchall()
+    }
+    expected: dict[str, int] = {}
+    for wid, win in world.windows.items():
+        if win.stream_id != last_sid:
+            continue
+        for eid, cnt in pagekit.counts(world.store, wid)["emote_counts"].items():
+            name = id_to_name[eid]
+            expected[name] = expected.get(name, 0) + cnt
+    top_expected_name = max(expected, key=lambda n: (expected[n], n))
+    assert bars[0]["label"] == top_expected_name and bars[0]["k"] == expected[top_expected_name]
+
+    # Filtered by doing=laughing counts maybe for the unlabeled window
+    filt = ask.run(page, q(intent="top_emotes", doing=["laughing"], time="last_stream"))
+    assert filt.maybe >= 1 and filt.more is not None
+    assert any(b["kind"] == "bars" for b in filt.blocks)
+
+    # Empty store with zero emotes returns honest empty message
+    empty_store = pagekit.Store(tmp_path / "empty.db")
+    try:
+        empty_app = pagekit.app_mod.create_app(
+            empty_store, pagekit.SCHEME, tmp_path / "models", imported_dir=tmp_path / "imp", hourly=False
+        )
+        empty_ans = ask.run(empty_app.state.page, q(intent="top_emotes"))
+        assert empty_ans.line_text == "No windows in reach."
+    finally:
+        empty_store.close()

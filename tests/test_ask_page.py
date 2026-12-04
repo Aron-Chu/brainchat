@@ -82,6 +82,7 @@ ANATOMY = [
     ("is chat getting more critical all time", None, False, "trend"),
     ("What does KEKW mean in fakechan01?", None, False, "emote_meaning"),  # all time
     ("what does KEKW mean last stream", None, False, "emote_meaning"),
+    ("what was the most used emote during this stream", None, False, "top_emotes"),
     ("what was chat doing at {at}", None, False, "moment_detail"),
     ("what happened here", "fake3-w0021", False, "moment_detail"),  # a Moment with no "doing" answer
     ("why cheering?", "fake3-w0022", False, "explain_answer"),
@@ -644,3 +645,17 @@ def test_dock_suggestions_continue_the_thread(world):
     home = c.get("/").text  # no thread: a suggestion starts one
     sug0 = home[home.index('<div class="sug">'):].split('<p class="loc">')[0]
     assert 'name="thread_id"' not in sug0
+
+
+def test_top_emotes_json_api_returns_ranked_emote(world):
+    c = pagekit.client(world)
+    r = c.post(
+        "/api/v1/ask",
+        json={"q": "what was the most used emote during this stream"},
+        headers=ORIGIN,
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["intent"] == "top_emotes"
+    assert "Most used emote across " in body["line"]
+    assert body["ids"]

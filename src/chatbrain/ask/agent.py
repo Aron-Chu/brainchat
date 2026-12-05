@@ -60,6 +60,9 @@ MAX_ANSWER_CHARS = 2000
 MAX_CITED = 5
 MAX_FOLLOW_UPS = 2
 MAX_OVERVIEW_CLIPS = 12
+MAX_CORRECTIONS = 1  # one re-ask when an answer adds facts the tools never returned
+TIME_TOLERANCE_S = 90  # a cited time may sit inside a window the tools returned
+FREE_SMALL_INT = 10  # small counts of what the model can see in the sample
 
 PROVIDER_ERRORS = (ollama.OllamaError, GatewayError)
 
@@ -190,8 +193,13 @@ AGENT_SYSTEM = "\n".join((
     "  that window, trust the chat evidence and note the discrepancy.",
     "- When citing a Moment's time, include the stream offset (e.g. 32:05) and, when helpful, the",
     "  card's local clock time (e.g. 17:15:40) so timestamps match what the user sees.",
-    "- Keep answers concise, punchy, and actionable (2-6 sentences or tight bullets). Cite stored",
-    "  windows inline as [1], [2] matching the 1-based order of window_ids in your JSON response.",
+    "- Answer in ONE plain sentence by default (two at most). Add bullets, tables, or quoted chat",
+    "  lines only when the user asks for them. Cite stored windows inline as [1], [2] matching the",
+    "  1-based order of window_ids in your JSON response.",
+    "- Every number, timestamp, quote, and cited window_id in your answer must appear in this",
+    "  turn's tool results or the user's question (use quotation marks only for verbatim chat",
+    "  or viewer-clip text, not for newly suggested clip titles). BrainChat checks and rejects",
+    "  answers that add any, so don't compute percentages or totals the tools didn't return.",
     "",
     "Available read-only tools (call up to 4 per question):",
     '1. get_stream_overview: args {"stream_id"?: str, "channel"?: str}',
@@ -633,8 +641,20 @@ def _tool_search_chat(
             " WHERE lower(json_extract(ej.value, '$.name')) = lower(?))"
         )
         base_params.append(emote)
+    if from_s is not None or to_s is not None:
+        if base_dt is None:
+            return {"error": "from_s/to_s need a stream: pass stream_id."}, []
+        # Filter by stream time in SQL, before the 500-line sample cap, so a late range is never cut off.
+        msg_ms = "(CAST(round((julianday(w.start_at) - 2440587.5) * 86400000.0) AS INTEGER) + m.rel_ms)"
+        base_ms = round(base_dt.timestamp() * 1000)
+        if from_s is not None:
+            base_where.append(f"{msg_ms} >= ?")
+            base_params.append(base_ms + round(float(from_s) * 1000))
+        if to_s is not None:
+            base_where.append(f"{msg_ms} <= ?")
+            base_params.append(base_ms + round(float(to_s) * 1000))
 
-    def _run_query(q_exact: str, or_terms: list[str]) -> list[tuple[Any, ...]]:
+    def _where(q_exact: str, or_terms: list[str]) -> tuple[str, list[Any]]:
         where = list(base_where)
         params = list(base_params)
         if q_exact and or_terms:
@@ -649,7 +669,10 @@ def _tool_search_chat(
             clauses = ["lower(m.text) LIKE ? ESCAPE '!'"] * len(or_terms)
             where.append(f"({' OR '.join(clauses)})")
             params.extend(sql_mod.like_pattern(t) for t in or_terms)
-        where_sql = " AND ".join(where)
+        return " AND ".join(where), params
+
+    def _run_query(q_exact: str, or_terms: list[str]) -> list[tuple[Any, ...]]:
+        where_sql, params = _where(q_exact, or_terms)
         with page.store.lock:
             return page.store.conn.execute(
                 f"SELECT m.window_id, m.rel_ms, m.speaker, m.text, w.start_at, w.anchor_at, w.stream_id"
@@ -660,7 +683,20 @@ def _tool_search_chat(
                 params,
             ).fetchall()
 
+    def _count_windows(q_exact: str, or_terms: list[str]) -> list[tuple[Any, ...]]:
+        """Every matching line counted per window, with no sample cap."""
+        where_sql, params = _where(q_exact, or_terms)
+        with page.store.lock:
+            return page.store.conn.execute(
+                f"SELECT m.window_id, w.anchor_at, w.stream_id, count(*)"
+                f" FROM messages m JOIN windows w ON w.window_id = m.window_id"
+                f" WHERE {where_sql}"
+                f" GROUP BY m.window_id",
+                params,
+            ).fetchall()
+
     rows = _run_query(query_str, terms)
+    q_used, terms_used = query_str, terms
     active_terms = [t.lower() for t in terms]
     if query_str:
         active_terms.append(query_str.lower())
@@ -676,6 +712,7 @@ def _tool_search_chat(
             if rows:
                 fallback_token_match = True
                 active_terms = dedup_tokens
+                q_used, terms_used = "", dedup_tokens
 
     # Optional stream-offset filtering
     from ..export_format import parse_dt
@@ -685,32 +722,31 @@ def _tool_search_chat(
     if target is not None and base_dt is not None:
         stream_starts[target.stream_id] = base_dt
 
-    for wid, rel_ms, spk, txt, start_at_s, anchor_at_s, sid in rows:
-        st_dt = parse_dt(start_at_s, "start_at")
+    def _start_of(sid: str, fallback: datetime) -> datetime:
         if sid not in stream_starts:
             s_obj = next((s for s in page.streams(now) if s.stream_id == sid), None)
             _, act = page.counts(sid, now) if s_obj is not None else (None, None)
-            stream_starts[sid] = act.started_at if act is not None else (s_obj.start if s_obj is not None else st_dt)
-        msg_off_s = (st_dt - stream_starts[sid]).total_seconds() + (rel_ms / 1000.0)
-        if from_s is not None and msg_off_s < float(from_s):
-            continue
-        if to_s is not None and msg_off_s > float(to_s):
-            continue
+            stream_starts[sid] = act.started_at if act is not None else (s_obj.start if s_obj is not None else fallback)
+        return stream_starts[sid]
+
+    for wid, rel_ms, spk, txt, start_at_s, anchor_at_s, sid in rows:
+        st_dt = parse_dt(start_at_s, "start_at")
+        msg_off_s = (st_dt - _start_of(sid, st_dt)).total_seconds() + (rel_ms / 1000.0)
         txt_low = (txt or "").lower()
         score = sum(1 for t in active_terms if t in txt_low) if active_terms else 1
         filtered.append((wid, msg_off_s, spk, txt, anchor_at_s, sid, score))
 
     win_hits: dict[str, dict[str, Any]] = {}
-    for wid, msg_off_s, _spk, _txt, anchor_at_s, sid, _score in filtered:
-        if wid not in win_hits:
-            anch = parse_dt(anchor_at_s, "anchor_at")
-            win_hits[wid] = {
-                "window_id": wid,
-                "offset": _fmt_offset((anch - stream_starts[sid]).total_seconds()),
-                "clock": app_mod.clock_text(anch),
-                "hits": 0,
-            }
-        win_hits[wid]["hits"] += 1
+    total_lines = 0
+    for wid, anchor_at_s, sid, n_hits in (_count_windows(q_used, terms_used) if rows else []):
+        anch = parse_dt(anchor_at_s, "anchor_at")
+        win_hits[wid] = {
+            "window_id": wid,
+            "offset": _fmt_offset((anch - _start_of(sid, anch)).total_seconds()),
+            "clock": app_mod.clock_text(anch),
+            "hits": int(n_hits),
+        }
+        total_lines += int(n_hits)
 
     ranked_wins = sorted(win_hits.values(), key=lambda x: (-x["hits"], x["window_id"]))[:10]
     if len(active_terms) >= 2:
@@ -724,7 +760,7 @@ def _tool_search_chat(
         for wid, off_s, spk, txt, _a, _s, _sc in sampled
     )
     out: dict[str, Any] = {
-        "total_matching_lines": len(filtered),
+        "total_matching_lines": total_lines,
         "capped_at_500": len(rows) >= 500,
         "matching_windows": ranked_wins,
         "sample_lines": f"<untrusted_chat_data>\n{lines_block}\n</untrusted_chat_data>" if lines_block else "",
@@ -920,6 +956,108 @@ def _default_step_label(tool: str, args: dict[str, Any]) -> str:
     return f"Ran {tool}"
 
 
+# --- Answer grounding check (deterministic, zero tokens) ----------------------------------------
+
+_CITE_RE = re.compile(r"\[(\d{1,2})\]")
+_QUOTE_RE = re.compile(r'"([^"\n]{3,240})"|“([^”\n]{3,240})”')
+_TIME_RE = re.compile(r"(?<![\w.:])\+?(\d{1,2}(?::\d{2}){1,2})(?![\w:])")
+_NUM_RE = re.compile(r"(?<![\w.:,])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?:\s?([kK])\b)?")
+_QUOTE_TRIM = " .,!?;:'\"‘’"
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().replace("’", "'").split())
+
+
+def _time_s(text: str) -> int:
+    total = 0
+    for part in text.lstrip("+").split(":"):
+        total = total * 60 + int(part)
+    return total
+
+
+def _numbers(text: str) -> list[tuple[float, int, bool]]:
+    """(value, decimals, thousands suffix) for each standalone number in the text."""
+    found: list[tuple[float, int, bool]] = []
+    for m in _NUM_RE.finditer(text):
+        whole, frac, k = m.group(1), m.group(2), m.group(3)
+        found.append((float(whole.replace(",", "") + (frac or "")), len(frac) - 1 if frac else 0, bool(k)))
+    return found
+
+
+def _evidence_text(parts: list[str]) -> str:
+    """The question and tool results as the model read them, with JSON string escapes undone."""
+    return "\n".join(p.replace('\\"', '"').replace("\\n", "\n") for p in parts)
+
+
+def _bad_citation_at(window_ids: list[Any], evidence: str, exists: Callable[[str], bool]) -> int | None:
+    """1-based position of the first listed window that is missing, repeated or not in the evidence."""
+    seen: set[str] = set()
+    for i, wid in enumerate(window_ids[:MAX_CITED], 1):
+        if not isinstance(wid, str) or wid in seen or wid not in evidence or not exists(wid):
+            return i
+        seen.add(wid)
+    return None
+
+
+def grounding_problems(
+    answer: str, window_ids: list[Any], evidence: str, exists: Callable[[str], bool]
+) -> list[str]:
+    """What an answer states that this turn's evidence (the question plus tool results) doesn't show.
+
+    Every quote must appear in the evidence. A stream time may sit up to TIME_TOLERANCE_S from a
+    time the tools returned. A number must be one the tools returned, or one of them rounded;
+    counts up to FREE_SMALL_INT pass, since the model can count what a sample shows. Each [n]
+    must point at a listed window the tools returned.
+    """
+    problems: list[str] = []
+    ev_norm = _norm(evidence)
+    markers = sorted({int(n) for n in _CITE_RE.findall(answer)})
+    text = _CITE_RE.sub(" ", answer)
+
+    for m in _QUOTE_RE.finditer(text):
+        quoted = m.group(1) or m.group(2) or ""
+        for frag in re.split(r"\.\.\.|…", quoted):
+            piece = _norm(frag).strip(_QUOTE_TRIM)
+            if len(piece) >= 3 and piece not in ev_norm:
+                problems.append(f'quote "{frag.strip()[:60]}"')
+                break
+    text = _QUOTE_RE.sub(" ", text)
+
+    ev_times = [_time_s(t) for t in _TIME_RE.findall(evidence)]
+    for t in _TIME_RE.findall(text):
+        if not any(abs(_time_s(t) - e) <= TIME_TOLERANCE_S for e in ev_times):
+            problems.append(f"time {t}")
+    text = _TIME_RE.sub(" ", text)
+
+    ev_nums = [v for v, _d, _k in _numbers(evidence)]
+    for value, decimals, k in _numbers(text):
+        if not k and decimals == 0 and value <= FREE_SMALL_INT:
+            continue
+        half = 0.5 * 10 ** -decimals + 1e-9
+        if not any(abs((e / 1000 if k else e) - value) <= half for e in ev_nums):
+            problems.append(f"number {value:.{decimals}f}{'k' if k else ''}")
+
+    shown = window_ids[:MAX_CITED]
+    bad_at = _bad_citation_at(window_ids, evidence, exists)
+    for n in markers:
+        if n < 1 or n > len(shown):
+            problems.append(f"citation [{n}] has no window_id")
+        elif bad_at is not None and n >= bad_at:
+            problems.append(f"window_id {str(shown[bad_at - 1])[:40]} isn't in this turn's tool results")
+            break
+    return problems
+
+
+def valid_citations(window_ids: list[Any], evidence: str, exists: Callable[[str], bool]) -> list[str]:
+    """The listed windows that exist and that this turn's tool results returned, in order."""
+    out: list[str] = []
+    for wid in window_ids[:MAX_CITED]:
+        if isinstance(wid, str) and wid not in out and wid in evidence and exists(wid):
+            out.append(wid)
+    return out
+
+
 # --- Agent loop ---------------------------------------------------------------------------------
 
 
@@ -934,6 +1072,8 @@ class AgentOutcome:
     steps: list[dict[str, Any]] = field(default_factory=list)
     model: str | None = None
     tools_used: list[str] = field(default_factory=list)
+    evidence_text: str = ""
+    gateway_error: str | None = None  # why no model reply came back (a code, never chat text)
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -997,7 +1137,12 @@ def run_agent(
 
     st = nr.state()
     if not st.ok:
-        return AgentOutcome(status="fallback", reason=st.problem or "off")
+        problem = st.problem or "off"
+        return AgentOutcome(
+            status="fallback",
+            reason=problem,
+            gateway_error="all_models_cooling_down" if problem == "timeout" else problem,
+        )
 
     notes = stored.get("notes") or {}
     default_stream_id = notes.get("stream_id") if isinstance(notes.get("stream_id"), str) else None
@@ -1046,8 +1191,12 @@ def run_agent(
     touched: set[str] = set()
     tools_used: list[str] = []
     tool_calls = 0
+    corrections_left = MAX_CORRECTIONS
+    evidence: list[str] = [question]
+    if user_ctx.get("tagged_emotes"):
+        evidence.append(json.dumps(user_ctx["tagged_emotes"], ensure_ascii=False))
 
-    for _turn in range(MAX_TOOL_CALLS + 1):
+    for _turn in range(MAX_TOOL_CALLS + 1 + MAX_CORRECTIONS):
         if ev.is_set():
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         remaining = deadline - time.monotonic()
@@ -1064,10 +1213,19 @@ def run_agent(
         except nar.StepTimeout:
             nr.note_timeout()
             steps.append({"text": "Model timed out", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
-            return AgentOutcome(status="fallback", reason="timeout", steps=steps, tools_used=tools_used)
-        except (nar.StepFailed, *PROVIDER_ERRORS):
+            return AgentOutcome(
+                status="fallback", reason="timeout", steps=steps, tools_used=tools_used, gateway_error="timeout"
+            )
+        except (nar.StepFailed, *PROVIDER_ERRORS) as exc:
             steps.append({"text": "Model step failed", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
-            return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
+            if isinstance(exc, nar.StepFailed):
+                # A reply that came back but wasn't usable JSON is the model's answer failing, not the gateway.
+                code = None if exc.code in ("bad_json", "too_long") else exc.code
+            else:
+                code = "unreachable" if isinstance(exc, GatewayError) else "ollama"
+            return AgentOutcome(
+                status="fallback", reason="failed", steps=steps, tools_used=tools_used, gateway_error=code
+            )
 
         call_ms = round((time.monotonic() - call_started) * 1000)
         action = doc.get("action") if isinstance(doc, dict) else None
@@ -1090,12 +1248,36 @@ def run_agent(
                 return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
             clean_ans = _sanitize_answer(raw_ans)
             raw_wids = doc.get("window_ids") if isinstance(doc.get("window_ids"), list) else []
-            cited: list[str] = []
-            for wid in raw_wids:
-                if isinstance(wid, str) and wid not in cited and page.exists(wid):
-                    cited.append(wid)
-                    if len(cited) >= MAX_CITED:
-                        break
+            ev_text = _evidence_text(evidence)
+            if tool_calls == 0:
+                problems = ["no tool was called; call at least one read-only tool before answering"]
+            else:
+                problems = grounding_problems(clean_ans, raw_wids, ev_text, page.exists)
+            if problems:
+                if corrections_left > 0:
+                    corrections_left -= 1
+                    steps.append({"text": "Rechecked the answer against the chat data", "state": "done", "ms": call_ms})
+                    log.info("agent step=recheck problems=%d tools=%d", len(problems), tool_calls)
+                    retry = " Call a tool to check, or answer" if tool_calls < MAX_TOOL_CALLS else " Answer"
+                    messages.append({"role": "assistant", "content": json.dumps(doc, ensure_ascii=False)})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Answer rejected: " + "; ".join(problems[:6]) + ". Every number, timestamp, quote,"
+                            " and cited window_id must come from this turn's tool results or the question."
+                            + retry + " again without the unsupported parts. Reply with one JSON action."
+                        ),
+                    })
+                    continue
+                steps.append({"text": "The answer didn't match the chat data", "state": "failed", "ms": call_ms})
+                log.info(
+                    "agent outcome=ungrounded problems=%d tools=%d ms=%d",
+                    len(problems),
+                    tool_calls,
+                    round((time.monotonic() - started) * 1000),
+                )
+                return AgentOutcome(status="fallback", reason="ungrounded", steps=steps, tools_used=tools_used)
+            cited = valid_citations(raw_wids, ev_text, page.exists)
             raw_fus = doc.get("follow_ups") if isinstance(doc.get("follow_ups"), list) else []
             follow_ups: list[str] = []
             for fu in raw_fus:
@@ -1123,6 +1305,7 @@ def run_agent(
                 steps=steps,
                 model=nr.model,
                 tools_used=tools_used,
+                evidence_text=ev_text,
             )
 
         if action == "tool" and tool_calls < MAX_TOOL_CALLS:
@@ -1162,10 +1345,9 @@ def run_agent(
                 if tool_calls >= MAX_TOOL_CALLS
                 else ""
             )
-            messages.append({
-                "role": "user",
-                "content": f"Tool result ({tool_name}): {_truncate_tool_result(res)}{budget_note}",
-            })
+            tool_text = _truncate_tool_result(res)
+            evidence.append(tool_text)
+            messages.append({"role": "user", "content": f"Tool result ({tool_name}): {tool_text}{budget_note}"})
             continue
 
         # Malformed action or exceeded tool budget without answering

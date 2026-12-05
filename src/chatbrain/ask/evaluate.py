@@ -64,7 +64,9 @@ def _format_gateway_models(summary: dict[str, Any]) -> str:
         lats = info["latencies_ms"]
         med = round(statistics.median(lats)) if lats else None
         ms_part = f" {med}ms" if med is not None else ""
-        parts.append(f"{model_id} {ok}/{total} ok{ms_part}")
+        codes = ", ".join(f"{code} {n}" for code, n in sorted(info["failed"].items()) if n)
+        fail_part = f" (failed: {codes})" if codes else ""
+        parts.append(f"{model_id} {ok}/{total} ok{ms_part}{fail_part}")
     return ", ".join(parts)
 
 

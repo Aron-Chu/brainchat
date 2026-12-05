@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 
 import httpx
@@ -49,6 +50,13 @@ def _agent_client(world, nr, **kw):
     c = pagekit.client(world, narrator=nr, **kw)
     c.app.state.page.ask_mode = "agent"
     return c
+
+
+def _read_then_answer(body: dict, wid: str, answer: dict) -> dict:
+    """Script one read_window_chat call, then the given answer once its result is in the conversation."""
+    if any(str(m.get("content", "")).startswith("Tool result") for m in body["messages"]):
+        return answer
+    return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read chat lines"}
 
 
 def _run_model(c, ask_id: int) -> str:
@@ -105,16 +113,23 @@ def test_agent_multi_step_tool_loop_html_and_api(world):
         nr.close()
 
     # Also verify POST /api/v1/ask runs the agent end-to-end
-    api_turns = iter([
-        {"action": "tool", "tool": "search_chat", "args": {"query": "KEKW", "limit": 5}, "why": "Searched KEKW in chat"},
-        {
-            "action": "answer",
-            "answer": "Chat spammed KEKW heavily in [1].",
-            "window_ids": [wid],
-            "follow_ups": ["Summarize what happened before that"],
-        },
-    ])
-    nr2 = _make_gateway(lambda req: httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(next(api_turns))}}]}))
+    found: list[str] = []
+
+    def api_handler(req: httpx.Request) -> httpx.Response:
+        msgs = json.loads(req.content.decode("utf-8"))["messages"]
+        if not str(msgs[-1]["content"]).startswith("Tool result"):
+            doc = {"action": "tool", "tool": "search_chat", "args": {"query": "KEKW", "limit": 5}, "why": "Searched KEKW in chat"}
+        else:
+            found.append(re.search(r'"window_id": "([^"]+)"', msgs[-1]["content"]).group(1))
+            doc = {
+                "action": "answer",
+                "answer": "Chat spammed KEKW heavily in [1].",
+                "window_ids": [found[-1]],
+                "follow_ups": ["Summarize what happened before that"],
+            }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
+
+    nr2 = _make_gateway(api_handler)
     try:
         c2 = _agent_client(world, nr2)
         r = c2.post(
@@ -127,7 +142,7 @@ def test_agent_multi_step_tool_loop_html_and_api(world):
         assert data["intent"] == "agent"
         assert data["pending"] is None
         assert "Chat spammed KEKW heavily in [1]." in data["line"]
-        assert data["ids"] == [wid]
+        assert data["ids"] == found[-1:]
         assert data["follow_ups"] == ["Summarize what happened before that"]
         assert any("Searched KEKW in chat" in s["label"] for s in data["steps"])
     finally:
@@ -263,15 +278,13 @@ def test_agent_rate_limit_fallback_and_deletion_invalidation(world):
     def ok_handler(req: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": json.dumps({
-                "action": "answer",
-                "answer": "Grounded answer for [1].",
-                "window_ids": [wid],
-                "follow_ups": [],
-            })}}]},
-        )
+        doc = _read_then_answer(json.loads(req.content.decode("utf-8")), wid, {
+            "action": "answer",
+            "answer": "Grounded answer for [1].",
+            "window_ids": [wid],
+            "follow_ups": [],
+        })
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
 
     nr = _make_gateway(ok_handler)
     try:
@@ -281,12 +294,12 @@ def test_agent_rate_limit_fallback_and_deletion_invalidation(world):
         # First ask succeeds
         _t1, id1, loc1 = post_ask(c, "Summarize the biggest moment")
         art1 = _run_model(c, id1)
-        assert "Grounded answer for" in art1 and calls == 1
+        assert "Grounded answer for" in art1 and calls == 2
 
         # Second ask hits rate limit with 0 additional model calls
         _t2, id2, _loc2 = post_ask(c, "Summarize another moment")
         art2 = _run_model(c, id2)
-        assert "Too many questions" in art2 and calls == 1
+        assert "Too many questions" in art2 and calls == 2
 
         # Deletion check clearing asks.summary hides stale agent answer
         msgs = world.store.messages(wid)
@@ -373,15 +386,13 @@ def test_tagged_emotes_wired_to_form_api_and_agent_prompt(world):
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         seen_user_ctxs.append(json.loads(body["messages"][1]["content"]))
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": json.dumps({
-                "action": "answer",
-                "answer": "KEKW and Kappa spiked in [1].",
-                "window_ids": [wid],
-                "follow_ups": [],
-            })}}]},
-        )
+        doc = _read_then_answer(body, wid, {
+            "action": "answer",
+            "answer": "KEKW and Kappa spiked in [1].",
+            "window_ids": [wid],
+            "follow_ups": [],
+        })
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
 
     nr = _make_gateway(handler)
     try:
@@ -514,5 +525,163 @@ def test_rag_upgrades_multiterm_search_compressed_read_and_clip_alignment(tmp_pa
         assert "(x6)" in rd["lines"]
         assert "200 kbps" in rd["lines"]
         assert any(e["name"] == "ModCheck" and "glossary" in e for e in rd["window_emotes"])
+    finally:
+        store.close()
+
+
+# --- Answer grounding: every fact in an answer comes from this turn's tool output ----------------
+
+
+_EVIDENCE = agent_mod._evidence_text([
+    "What happened at 18:00?",
+    '{"peak_offset": "18:00", "peak_chatters_10s": 140, "total_matching_lines": 1234, "share": 0.42,'
+    ' "windows": [{"window_id": "fake-w1"}, {"window_id": "fake-w2"}],'
+    ' "sample_lines": "<untrusted_chat_data>\\n[+0:05] s1: he greeded the last hit at 1 HP\\n'
+    '[+0:07] s2: \\"love you tho\\" KEKW\\n</untrusted_chat_data>"}',
+])
+_EXISTS = {"fake-w1", "fake-w2", "fake-w3"}.__contains__
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "At 18:00 chat hit 140 chatters [1].",
+        "Around 18:30 chat peaked [1] and kept going [2].",  # within 90 s of a returned time
+        "About 1.2k lines matched, roughly 0.4 of the total [1].",  # rounded from 1234 and 0.42
+        "Chat said “he greeded the last hit” and \"love you tho\" [2].",  # quotes, JSON escapes undone
+        "Chat said \"he greeded ... at 1 HP\" in 3 lines [1].",  # ellipsis fragments; small counts are free
+        "Chat celebrated.",  # no numbers, no citations
+    ],
+)
+def test_grounding_accepts_facts_the_tools_returned(answer):
+    assert agent_mod.grounding_problems(answer, ["fake-w1", "fake-w2"], _EVIDENCE, _EXISTS) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "wids", "problem"),
+    [
+        ("Chat hit 312 chatters [1].", ["fake-w1"], "number 312"),
+        ("42% of chat was KEKW [1].", ["fake-w1"], "number 42"),
+        ("It peaked at 25:00 [1].", ["fake-w1"], "time 25:00"),
+        ('Chat yelled "worst boss ever" [1].', ["fake-w1"], 'quote "worst boss ever"'),
+        ("Chat celebrated [2].", ["fake-w1"], "citation [2] has no window_id"),
+        ("Chat celebrated [1].", ["fake-w3"], "window_id fake-w3 isn't in this turn's tool results"),
+        ("Chat celebrated [1].", ["no-such-window"], "window_id no-such-window isn't"),
+        ("Chat celebrated [1] and [2].", ["fake-w1", "fake-w1"], "window_id fake-w1 isn't"),  # repeated id
+    ],
+)
+def test_grounding_flags_facts_the_tools_never_returned(answer, wids, problem):
+    problems = agent_mod.grounding_problems(answer, wids, _EVIDENCE, _EXISTS)
+    assert any(p.startswith(problem) for p in problems), problems
+
+
+def test_grounding_drops_unreferenced_bad_ids_without_breaking_numbering():
+    wids = ["fake-w1", "fake-w3", "no-such-window", "fake-w2"]
+    assert agent_mod.grounding_problems("Chat celebrated [1].", wids, _EVIDENCE, _EXISTS) == []
+    assert agent_mod.valid_citations(wids, _EVIDENCE, _EXISTS) == ["fake-w1", "fake-w2"]
+    # [2] would point at fake-w3, which the tools never returned
+    assert agent_mod.grounding_problems("Chat celebrated [1] [2].", wids, _EVIDENCE, _EXISTS)
+
+
+def _scripted_gateway(script):
+    """A gateway that replays `script(messages)` for each model call and records every request."""
+    bodies: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        bodies.append(body)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(script(body["messages"]))}}]})
+
+    return _make_gateway(handler), bodies
+
+
+def test_agent_answer_without_any_tool_call_is_rejected_then_falls_back(world):
+    wid = world.new_moments[0]
+    nr, bodies = _scripted_gateway(lambda _m: {
+        "action": "answer", "answer": "Chat loved it [1].", "window_ids": [wid], "follow_ups": [],
+    })
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "what were the biggest moments last stream")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 2  # the answer, then one re-ask, then BrainChat's own fallback
+        assert "Answer rejected: no tool was called" in bodies[1]["messages"][-1]["content"]
+        assert "Chat loved it" not in article
+        assert "keywords" in article and "Moments match" in article
+    finally:
+        nr.close()
+
+
+def test_agent_invented_number_is_rejected_once_and_the_corrected_answer_shows(world):
+    wid = world.new_moments[0]
+
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Answer rejected"):
+            return {"action": "answer", "answer": "Chat spammed KEKW in this Moment [1].", "window_ids": [wid], "follow_ups": []}
+        if last.startswith("Tool result"):
+            return {"action": "answer", "answer": "Chat spammed KEKW 9,876 times [1].", "window_ids": [wid], "follow_ups": []}
+        return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read chat lines"}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "What did chat spam in the biggest moment?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 3
+        rejection = bodies[2]["messages"][-1]["content"]
+        assert rejection.startswith("Answer rejected: number 9876") and "Call a tool to check" in rejection
+        assert "Chat spammed KEKW in this Moment" in article and "9,876" not in article
+        assert "Rechecked the answer against the chat data" in article
+        assert f"/m/{wid}" in article
+    finally:
+        nr.close()
+
+
+def test_search_chat_time_range_is_filtered_before_the_500_line_sample(tmp_path):
+    from datetime import datetime, timezone
+    from chatbrain import scheme as scheme_mod
+    from chatbrain.ask import agent_eval
+    from chatbrain.page import app as page_app
+
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    store, sid = agent_eval.build_synthetic_store(tmp_path, now)
+    early, late = "tw999000111-m-00300", "tw999000111-m-03120"  # 5:00 and 52:00
+    try:
+        rows = [(early, f"fake-early-{i}", 1000 + i, f"s{i % 40 + 1}", "zzmarker again") for i in range(600)]
+        rows.append((late, "fake-late-0", 31000, "s7", "zzmarker late one"))
+        with store.lock:
+            store.conn.executemany(
+                "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json)"
+                " VALUES (?, ?, ?, ?, ?, '[]')",
+                rows,
+            )
+            store.conn.commit()
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: now, review_ids=frozenset(), ask_mode="agent",
+        )
+
+        # Without a range: true totals, even past the 500-line sample
+        everything, _ = agent_mod._tool_search_chat(page, {"query": "zzmarker", "stream_id": sid}, default_stream_id=sid)
+        assert everything["capped_at_500"] is True
+        assert everything["total_matching_lines"] == 601
+        assert {w["window_id"]: w["hits"] for w in everything["matching_windows"]} == {early: 600, late: 1}
+
+        # From 50:00 on: the late line is found though 600 earlier lines match first
+        later, used = agent_mod._tool_search_chat(
+            page, {"query": "zzmarker", "stream_id": sid, "from_s": 3000}, default_stream_id=sid
+        )
+        assert later["total_matching_lines"] == 1 and later["capped_at_500"] is False
+        assert [w["window_id"] for w in later["matching_windows"]] == [late]
+        assert "zzmarker late one" in later["sample_lines"] and "zzmarker again" not in later["sample_lines"]
+        assert used == [late]
+
+        # Up to 10:00: only the early window
+        earlier, _ = agent_mod._tool_search_chat(
+            page, {"query": "zzmarker", "stream_id": sid, "to_s": 600}, default_stream_id=sid
+        )
+        assert earlier["total_matching_lines"] == 600
+        assert [w["window_id"] for w in earlier["matching_windows"]] == [early]
     finally:
         store.close()

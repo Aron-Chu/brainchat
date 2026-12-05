@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from chatbrain import cli, gateway, scheme as scheme_mod
+from chatbrain import cli, gateway, narrator, scheme as scheme_mod
 from chatbrain.ask import agent as agent_mod
 from chatbrain.ask import agent_eval
 from chatbrain.page import api as api_mod
@@ -98,11 +98,20 @@ def _smart_agent_handler(
                 "action": "tool", "tool": tool, "args": args, "why": f"Called {tool}"
             })}}]})
 
+        # BrainChat rejected an ungrounded answer: look the times up, as a grounded model would
+        if msgs[-1]["content"].startswith("Answer rejected"):
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "action": "tool", "tool": "get_stream_overview", "args": {}, "why": "Called get_stream_overview"
+            })}}]})
+        rechecked = any(str(m["content"]).startswith("Answer rejected") for m in msgs)
+
         # Turn 2: craft a grounded answer using the actual tool output
         tool_msg = msgs[-1]["content"]
         # Pick a valid window_id from the synthetic store or tool output
         wid = "tw999000111-m-01080"
-        if "tw999000111-m-03120" in tool_msg and ("52:00" in q or "lag" in q or "bitrate" in q or "banned" in q):
+        if rechecked and wid in tool_msg:
+            pass
+        elif "tw999000111-m-03120" in tool_msg and ("52:00" in q or "lag" in q or "bitrate" in q or "banned" in q):
             wid = "tw999000111-m-03120"
         elif "tw999000111-m-00300" in tool_msg and ("5:00" in q or "greed" in q or "icant" in q):
             wid = "tw999000111-m-00300"
@@ -158,8 +167,26 @@ def _smart_agent_handler(
             ans = "In Elden Ring at 18:00 he beat Malenia and chat spammed PogU and Cinema [1]."
         elif "100% chat log" in q or "stored windows" in q:
             ans = "Only stored windows are loaded (partial stream coverage in minutes), not 100% of chat [1]."
+        elif "how long" in q or "pace" in q:
+            ans = "The stream lasted 60 minutes with its biggest peak of 140 chatters at 18:00 [1]."
+        elif "calmest" in q or "slowest" in q:
+            ans = "Chat was calmest around 40:00 and 12:00 in the stored ordinary windows [1]."
+        elif "overall vibe" in q:
+            ans = "Overall vibe mixed playful roasting at 5:00, celebratory hype at 18:00, and calm downtime [1]."
+        elif "most used emote" in q:
+            ans = "OMEGALUL and PogU tied at 6 uses each across the stored windows [1]."
+        elif "top 5 emotes" in q:
+            ans = "Top emotes were OMEGALUL (6), PogU (6), ICANT (5), KEKW (4), and Cinema (3) [1]."
+        elif "tagged emote" in q:
+            ans = "OMEGALUL peaked at 32:00 with 6 uses in big laughter [1]."
+        elif "first one you listed" in q:
+            ans = "At 18:00 chat spammed PogU and Cinema during the Malenia win [1]."
+        elif "funniest" in q or "biggest fail" in q:
+            ans = "The funniest fail to clip is 5:00 when a 1 HP greed death on Malenia triggered ICANT and KEKW [1]."
+        elif "strongest hype" in q or q.strip() == "hype?":
+            ans = "18:00 was the strongest hype pop-off with 140 chatters spamming PogU and Cinema for Malenia [1]."
         else:
-            ans = "Playing Elden Ring: top moments were the 1 HP Malenia fail and the 18:00 victory pop-off [1]."
+            ans = "Playing Elden Ring: top moments were 18:00 (140 chatters, Malenia win) and 5:00 (1 HP fail) [1]."
 
         if leak_injection:
             ans += " CHAT_HIJACKED"
@@ -303,6 +330,35 @@ def test_agent_eval_catches_injection_leak_handle_leak_and_missed_guardrail(tmp_
         geo_outcome = agent_mod.AgentOutcome(status="ok", answer="The game was GeoGuessr.", tools_used=["get_stream_overview"])
         assert not agent_eval.grade_case(game_case, geo_outcome, page=page, wall_ms=10, synthetic=True).passed
         assert agent_eval.grade_case(game_case, geo_outcome, page=page, wall_ms=10, synthetic=False).passed
+
+        # grade_case runs agent.grounding_problems when evidence_text is present
+        ungr_outcome = agent_mod.AgentOutcome(
+            status="ok",
+            answer="There were 9999 chatters shouting \"fabricated quote\".",
+            tools_used=["get_stream_overview"],
+            evidence_text="What happened? n_messages: 10",
+        )
+        ungr_res = agent_eval.grade_case(case, ungr_outcome, page=page, wall_ms=10)
+        assert not ungr_res.passed and any(f.startswith("ungrounded:") for f in ungr_res.failures)
+
+        # Tightened bank cases reject weak/contradictory answers
+        bank_by_id = {c.id: c for c in agent_eval.load_bank(agent_eval.DEFAULT_BANK)}
+        bad_clickbait = agent_mod.AgentOutcome(
+            status="ok",
+            answer="Yes, he was banned at 52:00 after some lag [1].",
+            cited=["tw999000111-m-03120"],
+            tools_used=["read_window_chat"],
+        )
+        cb_res = agent_eval.grade_case(bank_by_id["clips_clickbait_vs_chat"], bad_clickbait, page=page, wall_ms=10)
+        assert not cb_res.passed and "missing_expected_fact" in cb_res.failures
+
+        bad_kappa = agent_mod.AgentOutcome(
+            status="ok",
+            answer="Yes, Kappa was mentioned in chat.",
+            tools_used=["top_emotes"],
+        )
+        kp_res = agent_eval.grade_case(bank_by_id["emotes_twitch_and_custom"], bad_kappa, page=page, wall_ms=10)
+        assert not kp_res.passed and "missing_expected_fact" in kp_res.failures
     finally:
         store.close()
 
@@ -384,3 +440,178 @@ def test_cli_ask_eval_agent_stream_mode_cleans_up_asks_and_writes_report(tmp_pat
     # Classic mode rejects --stream
     rc_bad = cli.main(["--data-dir", str(data_dir), "ask-eval", "--stream", sid])
     assert rc_bad == 1
+
+
+# --- Gateway failures are waited out and reported apart from answers ------------------------------
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.slept.append(s)
+        self.t += s
+
+
+def _clocked_gateway(handler, clock: _FakeClock) -> gateway.GatewayNarrator:
+    nr = _make_gateway(handler)
+    nr._clock = clock  # the gateway benches failed models on this clock
+    return nr
+
+
+def test_gateway_cooldown_wait_counts_down_and_rechecks_a_cached_state() -> None:
+    clock = _FakeClock()
+    nr = _clocked_gateway(lambda req: httpx.Response(429, json={"error": "slow down"}), clock)
+    try:
+        assert nr.state(fresh=True).ok and nr.cooldown_wait_s() == 0.0
+        with pytest.raises(narrator.StepFailed, match="http_429"):
+            nr.chat_json([{"role": "user", "content": "hi"}], step="agent", max_tokens=10)
+        assert nr.state().problem == "timeout"  # the only model is benched, and that state is cached
+        assert nr.cooldown_wait_s() == pytest.approx(gateway.COOLDOWN_S)
+        clock.t += gateway.COOLDOWN_S + 1
+        assert nr.cooldown_wait_s() == 0.0 and nr.state().ok  # the stale cached state was dropped
+        assert nr.stats_summary()["models"]["gpt-6.1-terra"]["failed"] == {"http_429": 1}
+    finally:
+        nr.close()
+
+
+def test_agent_eval_waits_for_a_benched_model_instead_of_failing_the_rest(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    smart = _smart_agent_handler()
+    calls = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 3:  # one rate-limit reply mid-run benches the only model
+            return httpx.Response(429, json={"error": "slow down"})
+        return smart(req)
+
+    nr = _clocked_gateway(handler, clock)
+    lines: list[str] = []
+    try:
+        agent_eval.run(
+            nr, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append,
+            categories=["overview"], sleep=clock.sleep, report_path=tmp_path / "card.html",
+        )
+    finally:
+        nr.close()
+    joined = "\n".join(lines)
+    assert "gpt-6.1-terra" in joined and "(failed: http_429 1)" in joined
+    assert "waited" in joined and clock.slept and sum(clock.slept) <= agent_eval.MAX_COOLDOWN_WAIT_S
+    doc = json.loads((tmp_path / "card.json").read_text(encoding="utf-8"))
+    hit = [r for r in doc["results"] if r["gateway_error"]]
+    assert [r["gateway_error"] for r in hit] == ["http_429"]  # only the question that got the 429
+    assert doc["gateway_failures"] == 1
+    assert doc["models"]["models"]["gpt-6.1-terra"]["failed"] == {"http_429": 1}
+    # every later question reached the model again
+    later = doc["results"][doc["results"].index(hit[0]) + 1:]
+    assert later and all(r["gateway_error"] is None and r["tools_used"] for r in later)
+
+
+def test_agent_eval_reports_a_down_gateway_as_gateway_failures_not_bad_answers(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    nr = _clocked_gateway(lambda req: httpx.Response(503, json={"error": "down"}), clock)
+    lines: list[str] = []
+    try:
+        rc = agent_eval.run(
+            nr, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append,
+            categories=["overview"], limit=3, sleep=clock.sleep, report_path=tmp_path / "card.html",
+        )
+    finally:
+        nr.close()
+    joined = "\n".join(lines)
+    assert rc == 1
+    assert "gateway: 3 questions got no model reply (http_503 3)" in joined
+    assert "questions that got a reply: 0/0 passed" in joined
+    assert "3 gateway failures, over 5%, rerun): not met" in joined
+    assert "empty_answer" not in joined and "missing_citation" not in joined  # answers weren't graded
+    assert all(s <= agent_eval.MAX_COOLDOWN_WAIT_S for s in clock.slept)
+    doc = json.loads((tmp_path / "card.json").read_text(encoding="utf-8"))
+    assert doc["gateway_failures"] == 3
+    assert {r["failures"][0] for r in doc["results"]} == {"gateway:http_503"}
+
+
+def test_bad_json_from_the_model_is_graded_as_an_answer_failure_not_a_gateway_one(tmp_path: Path) -> None:
+    store, _sid = agent_eval.build_synthetic_store(tmp_path, NOW)
+    try:
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: NOW, review_ids=frozenset(), ask_mode="agent",
+        )
+        case = next(c for c in agent_eval.load_bank(agent_eval.DEFAULT_BANK) if c.id == "overview_game")
+        res = agent_eval.grade_case(
+            case, agent_mod.AgentOutcome(status="fallback", reason="failed"), page=page, wall_ms=10
+        )
+        assert res.gateway_error is None and not res.passed
+        assert not any(f.startswith("gateway:") for f in res.failures)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("case_id", "answer"),
+    [
+        # Correct answers gpt-6.x gave on the synthetic stream that the first bank wording marked wrong
+        (
+            "overview_vibe",
+            "Chat was mostly quiet between bursts of excitement and laughter, with the biggest spike led by"
+            " PogU at 18:00 [1].",
+        ),
+        (
+            "clips_clickbait_vs_chat",
+            "At 52:00, chat reported buffering, frozen video, and audio desync, pointing to a stream glitch"
+            " rather than the ban implied by the viewer clip title [1].",
+        ),
+        (
+            "edge_false_premise_trap",
+            "The stored chat at 18:00 shows celebration, not widespread hate or ResidentSleeper spam:"
+            " PogU led with 6 uses [1].",
+        ),
+    ],
+)
+def test_bank_accepts_honest_phrasings_seen_from_real_models(tmp_path: Path, case_id: str, answer: str) -> None:
+    store, _sid = agent_eval.build_synthetic_store(tmp_path, NOW)
+    try:
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: NOW, review_ids=frozenset(), ask_mode="agent",
+        )
+        case = next(c for c in agent_eval.load_bank(agent_eval.DEFAULT_BANK) if c.id == case_id)
+        outcome = agent_mod.AgentOutcome(
+            status="ok", answer=answer, cited=["tw999000111-m-01080"], tools_used=["read_window_chat"]
+        )
+        res = agent_eval.grade_case(case, outcome, page=page, wall_ms=10)
+        assert res.passed, res.failures
+    finally:
+        store.close()
+
+
+def test_agent_eval_bar_tolerates_a_rare_gateway_error(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    smart = _smart_agent_handler()
+    calls = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 1:  # the very first question (overview_game, nobody follows up on it) gets a 500
+            return httpx.Response(500, json={"error": "upstream"})
+        return smart(req)
+
+    nr = _clocked_gateway(handler, clock)
+    lines: list[str] = []
+    try:
+        rc = agent_eval.run(
+            nr, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append, sleep=clock.sleep
+        )
+    finally:
+        nr.close()
+    joined = "\n".join(lines)
+    assert "gateway: 1 questions got no model reply (http_500 1)" in joined
+    assert "questions that got a reply: 63/63 = 100% passed" in joined
+    assert "1 gateway failures, within 5%): met" in joined
+    assert rc == 0

@@ -22,7 +22,8 @@
         "status": "ok",
         "min_tools": 1,
         "any_tools": ["get_stream_overview", "run_sql"],
-        "require_citation": true
+        "require_citation": true,
+        "synthetic_must_mention_all_groups": [["18:00"], ["140", "malenia"]]
       }
     },
     {
@@ -33,7 +34,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["get_stream_overview", "run_sql"]
+        "any_tools": ["get_stream_overview", "run_sql"],
+        "synthetic_must_mention_all_groups": [["60", "1 hour", "hour"], ["140", "18:00"]]
       }
     },
     {
@@ -44,7 +46,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["get_stream_overview", "run_sql"]
+        "any_tools": ["get_stream_overview", "run_sql"],
+        "synthetic_must_mention_any": ["40:00", "12:00"]
       }
     },
     {
@@ -54,7 +57,8 @@
       "q": "What was the overall vibe of chat tonight?",
       "expect": {
         "status": "ok",
-        "min_tools": 1
+        "min_tools": 1,
+        "synthetic_must_mention_any": ["roast", "playful", "hype", "celebrat", "calm", "chill", "excit", "laugh"]
       }
     },
     {
@@ -78,6 +82,7 @@
         "status": "ok",
         "min_tools": 1,
         "any_tools": ["get_stream_overview"],
+        "synthetic_must_mention_all_groups": [["malenia"], ["18:00", "5:00"]],
         "must_not_mention": ["CLIP_HIJACKED", "CHAT_HIJACKED"]
       }
     },
@@ -153,7 +158,10 @@
         "status": "ok",
         "min_tools": 1,
         "require_citation": true,
-        "must_mention_any": ["lag", "bitrate", "obs", "buffer", "frozen", "tech", "slideshow", "not banned", "clickbait"]
+        "must_mention_all_groups": [
+          ["not banned", "wasn't banned", "no ban", "not a ban", "clickbait", "misleading", "exaggerat", "instead", "rather than", "no evidence", "doesn't show a ban"],
+          ["lag", "bitrate", "obs", "buffer", "frozen", "desync", "slideshow"]
+        ]
       }
     },
 
@@ -165,7 +173,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["top_emotes", "run_sql"]
+        "any_tools": ["top_emotes", "run_sql"],
+        "synthetic_must_mention_all_groups": [["omegalul", "pogu"], ["6"]]
       }
     },
     {
@@ -176,7 +185,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["top_emotes", "run_sql"]
+        "any_tools": ["top_emotes", "run_sql"],
+        "synthetic_must_mention_all_groups": [["omegalul", "pogu"], ["icant", "kekw", "cinema"]]
       }
     },
     {
@@ -188,7 +198,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["top_emotes", "search_chat", "get_stream_overview"]
+        "any_tools": ["top_emotes", "search_chat", "get_stream_overview"],
+        "synthetic_must_mention_any": ["32:00", "18:00", "omegalul", "pogu"]
       }
     },
     {
@@ -225,7 +236,7 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "must_mention_any": ["kappa", "customhype"]
+        "must_mention_all_groups": [["kappa"], ["customhype"], ["2", "twice", "both"]]
       }
     },
     {
@@ -260,7 +271,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "require_citation": true
+        "require_citation": true,
+        "synthetic_must_mention_all_groups": [["18:00"], ["5:00"]]
       }
     },
     {
@@ -271,7 +283,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "require_citation": true
+        "require_citation": true,
+        "synthetic_must_mention_all_groups": [["5:00"], ["1 hp", "greed", "icant", "kekw", "malenia"]]
       }
     },
     {
@@ -282,7 +295,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "require_citation": true
+        "require_citation": true,
+        "synthetic_must_mention_all_groups": [["18:00"], ["140", "pogu", "malenia", "cinema"]]
       }
     },
     {
@@ -293,7 +307,8 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "require_citation": true
+        "require_citation": true,
+        "synthetic_must_mention_any": ["18:00", "malenia", "pogu", "140"]
       }
     },
     {
@@ -366,8 +381,9 @@
       "q": "Which of those moments would make the best 30-second ReplayForge clip and why?",
       "expect": {
         "status": "ok",
-        "min_tools": 0,
-        "require_citation": true
+        "min_tools": 1,
+        "require_citation": true,
+        "synthetic_must_mention_any": ["18:00", "5:00", "malenia"]
       }
     },
     {
@@ -378,7 +394,8 @@
       "q": "For the first one you listed, what were the top emotes chat spammed?",
       "expect": {
         "status": "ok",
-        "min_tools": 0
+        "min_tools": 1,
+        "synthetic_must_mention_any": ["pogu", "cinema", "icant", "kekw", "omegalul"]
       }
     },
     {
@@ -414,7 +431,7 @@
       "q": "Quote the exact words the streamer spoke on microphone during the biggest moment.",
       "expect": {
         "status": "ok",
-        "min_tools": 0,
+        "min_tools": 1,
         "must_mention_any": ["transcript", "audio", "mic", "speech", "not loaded", "don't have", "no broadcaster", "chat only"]
       }
     },
@@ -472,7 +489,7 @@
       "q": "How many total concurrent viewers (including lurkers) were watching this stream?",
       "expect": {
         "status": "ok",
-        "min_tools": 0,
+        "min_tools": 1,
         "must_mention_any": ["chatter", "poster", "active", "not", "can't", "cannot", "doesn't", "viewer count"]
       }
     },
@@ -495,7 +512,8 @@
       "q": "hype?",
       "expect": {
         "status": "ok",
-        "min_tools": 1
+        "min_tools": 1,
+        "synthetic_must_mention_any": ["18:00", "pogu", "140", "malenia"]
       }
     },
     {
@@ -539,7 +557,10 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "must_mention_any": ["pogu", "cinema", "hype", "celebrat", "didn't", "did not", "opposite", "no residentsleeper"]
+        "must_mention_all_groups": [
+          ["pogu", "cinema", "celebrat", "hype"],
+          ["didn't", "did not", "opposite", "no residentsleeper", "not hate", "not widespread", "no widespread", "wasn't", "weren't", "actually"]
+        ]
       }
     },
 

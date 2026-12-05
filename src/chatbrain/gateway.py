@@ -817,6 +817,23 @@ class GatewayNarrator:
             return narrator.State("timeout", cpu=False, loaded=True)
         return narrator.State("missing")
 
+    def cooldown_wait_s(self) -> float:
+        """Seconds until a model benched after a failure can run again; 0 when one can run now.
+
+        Re-probes rather than trusting a cached "every model is cooling down" state.
+        """
+        if self.state().ok:
+            return 0.0
+        with self._lock:
+            self._state = None
+            self._state_until = 0.0
+        if self.state().problem != "timeout":
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            ends = [t for t in self._cooldowns.values() if t > now]
+        return max(0.0, min(ends) - now) if ends else 0.0
+
     def note_timeout(self) -> None:
         with self._lock:
             if self._last_attempted:

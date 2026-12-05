@@ -154,7 +154,8 @@ def test_live_health_ranking_and_metrics_outage_fallback() -> None:
 
     ranked = gateway.rank_models(list(health.keys()), health)
     runnable = [r for r in ranked if r.runnable]
-    assert [r.model_id for r in runnable] == ["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"]
+    # the measured order (gpt-6.2-sol first) outranks gemini's faster public latency among healthy models
+    assert [r.model_id for r in runnable] == ["gpt-6.2-sol", "gemini-3.8-flash", "claude-haiku-5-5"]
     assert runnable[0].state == "selected"
     assert runnable[2].state == "degraded"
     by_id = {r.model_id: r for r in ranked}
@@ -203,9 +204,9 @@ def test_failover_cooldown_fenced_json_and_controls() -> None:
             body = json.loads(req.content.decode("utf-8"))
             mid = body["model"]
             calls.append(mid)
-            if mid == "gemini-3.8-flash":
-                return httpx.Response(503, json={"error": "overloaded"})
             if mid == "gpt-6.2-sol":
+                return httpx.Response(503, json={"error": "overloaded"})
+            if mid == "gemini-3.8-flash":
                 return _chat_completion(f"```json\n{_valid_query_json()}\n```")
         return httpx.Response(404)
 
@@ -221,16 +222,16 @@ def test_failover_cooldown_fenced_json_and_controls() -> None:
         schema = {"channels": ["fakechan01"], "emotes": []}
         res1 = nr.interpret("show moments", schema=schema, previous=None, previous_rows=[], scheme=scheme)
         assert res1["intent"] == "list_moments"
-        assert calls == ["gemini-3.8-flash", "gpt-6.2-sol"]
-        assert nr.model == "gpt-6.2-sol"
+        assert calls == ["gpt-6.2-sol", "gemini-3.8-flash"]
+        assert nr.model == "gemini-3.8-flash"
         assert nr.stats_summary()["failovers"] == 1
 
-        # Second call during cooldown skips gemini-3.8-flash directly!
+        # Second call during cooldown skips gpt-6.2-sol directly!
         calls.clear()
         now_t[0] += 10.0
         res2 = nr.interpret("show moments", schema=schema, previous=None, previous_rows=[], scheme=scheme)
         assert res2["intent"] == "list_moments"
-        assert calls == ["gpt-6.2-sol"]
+        assert calls == ["gemini-3.8-flash"]
 
         # Stopped event aborts immediately before HTTP
         calls.clear()
@@ -264,9 +265,9 @@ def test_failover_on_429_timeout_bad_json_and_401_fail_fast_and_no_fallback() ->
         body = json.loads(req.content.decode("utf-8"))
         mid = body["model"]
         attempts.append(mid)
-        if mid == "gemini-3.8-flash":
-            return httpx.Response(429, json={"error": "rate limit"})
         if mid == "gpt-6.2-sol":
+            return httpx.Response(429, json={"error": "rate limit"})
+        if mid == "gemini-3.8-flash":
             raise httpx.ReadTimeout("timed out")
         return _chat_completion(_valid_query_json())
 
@@ -274,7 +275,7 @@ def test_failover_on_429_timeout_bad_json_and_401_fail_fast_and_no_fallback() ->
     try:
         out = nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
         assert out["intent"] == "list_moments"
-        assert attempts == ["gemini-3.8-flash", "gpt-6.2-sol", "claude-haiku-5-5"]
+        assert attempts == ["gpt-6.2-sol", "gemini-3.8-flash", "claude-haiku-5-5"]
     finally:
         nr.close()
 
@@ -318,7 +319,7 @@ def test_failover_on_429_timeout_bad_json_and_401_fail_fast_and_no_fallback() ->
             )
         mid = json.loads(req.content.decode("utf-8"))["model"]
         upstream_attempts.append(mid)
-        if mid == "gpt-6.1-terra":
+        if mid == "gpt-6.2-sol":
             return httpx.Response(401, json={"error": "upstream seller key expired"})
         return _chat_completion(_valid_query_json())
 
@@ -326,8 +327,8 @@ def test_failover_on_429_timeout_bad_json_and_401_fail_fast_and_no_fallback() ->
     try:
         out_up = nr_up.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
         assert out_up["intent"] == "list_moments"
-        assert upstream_attempts == ["gpt-6.1-terra", "gpt-6.2-sol"]
-        assert nr_up.model == "gpt-6.2-sol"
+        assert upstream_attempts == ["gpt-6.2-sol", "gpt-6.1-terra"]
+        assert nr_up.model == "gpt-6.1-terra"
     finally:
         nr_up.close()
 
@@ -452,8 +453,8 @@ def test_cli_ask_eval_modelgateway_failover(monkeypatch: pytest.MonkeyPatch, cap
             return _models_response(["gemini-3.8-flash", "gpt-6.2-sol"])
         if req.url.path.endswith("/chat/completions"):
             mid = json.loads(req.content.decode("utf-8"))["model"]
-            # Fail primary on question 3 to trigger mid-run failover
-            if mid == "gemini-3.8-flash" and idx[0] >= 2:
+            # Fail primary (gpt-6.2-sol, first in the measured order) on question 3 to trigger mid-run failover
+            if mid == "gpt-6.2-sol" and idx[0] >= 2:
                 return httpx.Response(503, json={"error": "upstream down"})
             q = q_mod.blank()
             q.update(entries[idx[0]]["expect"])
@@ -654,9 +655,9 @@ def test_pareto_pricing_cost_ceiling_superseded_and_low_effort(
     by_id = {r.model_id: r for r in ranked}
     runnable = [r.model_id for r in ranked if r.runnable]
 
-    # gpt-6.1-terra ($0.94/1k cached) beats faster gpt-6.2-sol ($1.99/1k cached) on Pareto cost
-    assert runnable[0] == "gpt-6.1-terra"
-    assert runnable[1] == "gpt-6.2-sol"
+    # the measured order puts gpt-6.2-sol ahead of the cheaper gpt-6.1-terra ($0.94 vs $1.99 per 1k cached)
+    assert runnable[0] == "gpt-6.2-sol"
+    assert runnable[1] == "gpt-6.1-terra"
     # claude-sonnet-5 stays runnable because claude-sonnet-5-5 is DOWN
     assert "claude-sonnet-5" in runnable
     assert by_id["claude-sonnet-5-5"].state == "down"
@@ -672,7 +673,7 @@ def test_pareto_pricing_cost_ceiling_superseded_and_low_effort(
         nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
     finally:
         nr.close()
-    assert sent_bodies[0]["model"] == "gpt-6.1-terra"
+    assert sent_bodies[0]["model"] == "gpt-6.2-sol"
     assert sent_bodies[0]["reasoning_effort"] == "low"
 
     nr_sonnet = gateway.GatewayNarrator(
@@ -769,7 +770,7 @@ def test_noisy_bucket_degraded_cooldown_release_and_timeout_budget() -> None:
         if t is not None:
             seen_timeouts.append(float(t))
         mid = json.loads(req.content.decode("utf-8"))["model"]
-        if mid == "gpt-6.1-terra":
+        if mid == "gpt-6.2-sol":
             raise httpx.ReadTimeout("slow primary")
         return _chat_completion(_valid_query_json())
 
@@ -863,4 +864,58 @@ def test_teacher_suggest_gateway_failover_and_cli(
     assert SECRET_KEY not in out
 
 
+# --- 11. Benching: a bad reply doesn't bench a model; a timeout benches it for 15 s, not 60 ---------
 
+
+def test_bad_json_does_not_bench_a_model_and_a_timeout_benches_it_for_15s() -> None:
+    attempts: list[str] = []
+    calls = [0]
+    now_t = [100.0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {"gpt-6.2-sol": _health_entry(latency_ms=600.0), "gpt-6.1-sol": _health_entry(latency_ms=900.0)}
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.2-sol", "gpt-6.1-sol"])
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        attempts.append(mid)
+        calls[0] += 1
+        if calls[0] == 1:  # only the very first reply is unparsable
+            return _chat_completion("not json at all")
+        return _chat_completion(_valid_query_json())
+
+    def ask() -> None:
+        out = nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        assert out["intent"] == "list_moments"
+
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, transport=httpx.MockTransport(handler), cooldown_s=60.0, clock=lambda: now_t[0]
+    )
+    try:
+        ask()
+        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]  # unparsable reply: the next model answers
+        assert nr.stats_summary()["models"]["gpt-6.2-sol"]["failed"] == {"bad_json": 1}
+
+        attempts.clear()
+        now_t[0] += 1.0
+        ask()
+        assert attempts == ["gpt-6.2-sol"]  # not benched: tried first again a second later
+
+        nr.note_timeout()  # the page's step timed out on gpt-6.2-sol
+        assert nr.cooldown_wait_s() == 0.0  # gpt-6.1-sol can still run
+        attempts.clear()
+        now_t[0] += 5.0
+        ask()
+        assert attempts == ["gpt-6.1-sol"]
+
+        attempts.clear()
+        now_t[0] += gateway.TIMEOUT_COOLDOWN_S  # 20 s after the timeout: back, where 60 s used to bench it
+        ask()
+        assert attempts == ["gpt-6.2-sol"]
+    finally:
+        nr.close()

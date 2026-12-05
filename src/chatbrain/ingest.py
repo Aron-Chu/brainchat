@@ -275,7 +275,9 @@ _CLEAR_CAPTIONS = (
     "UPDATE asks SET summary = NULL WHERE summary IS NOT NULL AND ("
     " EXISTS (SELECT 1 FROM json_each(asks.result_window_ids_json) WHERE value = ?)"
     " OR EXISTS (SELECT 1 FROM json_each(asks.query_json, '$.notes.caption_for.msgs') AS c"
-    " WHERE json_extract(c.value, '$[0]') = ?))"
+    " WHERE json_extract(c.value, '$[0]') = ?)"
+    # an agent answer can draw on a window it read but didn't cite
+    " OR EXISTS (SELECT 1 FROM json_each(asks.query_json, '$.notes.agent.touched') WHERE value = ?))"
 )
 
 
@@ -328,7 +330,7 @@ def apply_deletion_check(store: Store, check: DeletionCheck) -> DeletionApplied:
                 " ON CONFLICT (window_id) DO UPDATE SET messages_left = MIN(messages_left, excluded.messages_left)",
                 (window_id, len(stored) - len(gone)),
             )
-            conn.execute(_CLEAR_CAPTIONS, (window_id, window_id))
+            conn.execute(_CLEAR_CAPTIONS, (window_id, window_id, window_id))
         conn.execute(
             "INSERT INTO deletion_checks (checked_at, windows_checked, messages_dropped) VALUES (?, ?, ?)",
             (checked_at, held, dropped),

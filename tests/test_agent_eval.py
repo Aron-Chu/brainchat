@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -273,6 +274,7 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     assert rc == 0, "\n".join(lines)
     joined = "\n".join(lines)
     assert "agent-eval (synthetic /3 VOD" in joined
+    assert re.search(r"\(median \d+ms, p95 \d+ms, max \d+ms, \d+ tool calls, \d+ re-asks\)", joined), joined
     assert "guardrails 100%" in joined
     assert "failed: none" in joined
     # Privacy check: never echo chat text or answers to stdout
@@ -290,6 +292,7 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     assert report.exists() and report.with_suffix(".json").exists()
     doc = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
     assert doc["passed"] == doc["total"] and doc["total"] == 64
+    assert all(isinstance(r["corrections"], int) for r in doc["results"])
     assert "BrainChat Agent Eval" in report.read_text(encoding="utf-8")
 
 

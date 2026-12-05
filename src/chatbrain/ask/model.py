@@ -196,6 +196,11 @@ def start(page: Any, notes: dict[str, Any], answer: Answer, window_id: str | Non
         return
     st = nr.state()
     agent_mode = getattr(page, "ask_mode", "classic") == "agent"
+    if agent_mode and not st.ok and st.problem == "timeout":
+        from . import agent as agent_mod  # imported here: the agent module imports this one
+
+        if agent_mod.short_cooldown_s(nr) is not None:
+            st = nar.State(cpu=st.cpu, loaded=st.loaded)  # every model is benched a few seconds: the agent waits
     if st.ok:
         m: dict[str, Any] = {"stage": "agent" if agent_mode else "read"}
         if window_id is not None:
@@ -270,6 +275,8 @@ class _Write:
     outcome: str
     intent: str
     codes: list[str] = field(default_factory=list)
+    # the (window_id, message_id) lines an agent answer was written from; None: the caption's own
+    summary_msgs: list[list[str]] | None = None
 
 
 def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, Any], ev: threading.Event) -> _Write:
@@ -556,7 +563,10 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             "follow_ups": res.follow_ups,
             "model": res.model,
         }
-        return _Write(stored | {"notes": notes}, row["question"], list(res.cited), res.answer, "agent", "agent")
+        return _Write(
+            stored | {"notes": notes}, row["question"], list(res.cited), res.answer, "agent", "agent",
+            summary_msgs=[[w, m] for w, m in res.seen_msgs],
+        )  # fmt: skip
 
     if res.status in ("refused", "rate_limited") and res.answer:
         notes["model"] = {"stage": "done", "read": f"agent_{res.status}"}
@@ -588,7 +598,7 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
 
 
 def _rewrite(page: Any, row: dict[str, Any], stored: dict[str, Any], *, question: str | None, ids: list[str],
-             summary: str | None) -> None:  # fmt: skip
+             summary: str | None, summary_msgs: list[list[str]] | None = None) -> None:  # fmt: skip
     from . import ask_expires  # the package's expiry rule (B26); imported here, the package imports this module
 
     created = parse_dt(row["created_at"], "created_at")
@@ -596,11 +606,13 @@ def _rewrite(page: Any, row: dict[str, Any], stored: dict[str, Any], *, question
     made = notes.get("caption_for") or {}
     touched = (notes.get("agent") or {}).get("touched") or []
     exp_ids = list(dict.fromkeys([*ids, *touched]))
+    # A line a deletion check dropped meanwhile: the caption (or agent answer) written from it isn't stored.
+    msgs = summary_msgs if summary_msgs is not None else (made.get("msgs") or ())
     page.store.update_ask(
         row["id"], question=question, query_json=json.dumps(stored, ensure_ascii=False, sort_keys=True),
         follow_up=stored["query"]["follow_up"], result_window_ids=ids,
         expires_at=ask_expires(page, exp_ids, created, page.now(), query=stored["query"]), summary=summary,
-        summary_msgs=made.get("msgs") or (),  # a line a deletion check dropped meanwhile: the caption isn't stored
+        summary_msgs=msgs,
     )  # fmt: skip
 
 
@@ -638,7 +650,8 @@ def advance(page: Any, ask_id: int) -> None:
                 if w.outcome != "refused":  # a refusal keeps nothing, not even times
                     ms = dict((stored.get("notes") or {}).get("ms") or {}) | {stage: took}
                     w.stored = w.stored | {"notes": (w.stored.get("notes") or {}) | {"ms": ms}}
-                _rewrite(page, row, w.stored, question=w.question, ids=w.ids, summary=w.summary)
+                _rewrite(page, row, w.stored, question=w.question, ids=w.ids, summary=w.summary,
+                         summary_msgs=w.summary_msgs)  # fmt: skip
         finally:
             page.model_lock.release()
         log.info(

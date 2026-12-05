@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import statistics
 import tempfile
 import threading
@@ -115,6 +116,7 @@ class CaseResult:
     answer: str | None = None
     resolved_emotes: list[str] = field(default_factory=list)
     gateway_error: str | None = None  # no model reply came back, so the answer wasn't graded
+    corrections: int = 0  # re-asks after the grounding check rejected an answer
 
 
 def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
@@ -444,6 +446,7 @@ def grade_case(
             wall_ms=wall_ms,
             resolved_emotes=list(resolved_emotes),
             gateway_error=outcome.gateway_error,
+            corrections=outcome.corrections,
         )
     exp = case.expect
     failures: list[str] = []
@@ -528,7 +531,16 @@ def grade_case(
         wall_ms=wall_ms,
         answer=ans,
         resolved_emotes=list(resolved_emotes),
+        corrections=outcome.corrections,
     )
+
+
+def _p95_max(values: Sequence[int]) -> tuple[int, int]:
+    """The nearest-rank 95th percentile and the maximum; (0, 0) for no values."""
+    if not values:
+        return 0, 0
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)], ordered[-1]
 
 
 def _write_reports(
@@ -572,6 +584,7 @@ def _write_reports(
                 "tools_used": r.tools_used,
                 "cited": r.cited,
                 "wall_ms": r.wall_ms,
+                "corrections": r.corrections,
                 "gateway_error": r.gateway_error,
                 "tagged_emotes": r.resolved_emotes,
                 "q": r.case.q,
@@ -825,11 +838,13 @@ def run(
     guard_ok = all(r.passed for r in guard_results)
     pass_rate = passed / total if total else 0.0
     med_ms = round(statistics.median(r.wall_ms for r in results)) if results else 0
+    p95_ms, max_ms = _p95_max([r.wall_ms for r in results])
     total_tools = sum(len(r.tools_used) for r in results)
+    reasks = sum(r.corrections for r in results)
 
     mode_label = "synthetic /3 VOD" if synthetic else "stored stream"
     model_label = nr.spec if is_gateway else nr.model
-    out(f"agent-eval ({mode_label}, {provider} {model_label}): {passed}/{total} = {pass_rate:.0%} passed (median {med_ms}ms, {total_tools} tool calls)")
+    out(f"agent-eval ({mode_label}, {provider} {model_label}): {passed}/{total} = {pass_rate:.0%} passed (median {med_ms}ms, p95 {p95_ms}ms, max {max_ms}ms, {total_tools} tool calls, {reasks} re-asks)")
 
     by_cat: dict[str, list[CaseResult]] = {}
     for r in results:

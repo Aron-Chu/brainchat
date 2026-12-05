@@ -55,6 +55,8 @@ SQL_DEADLINE_S = 1.5
 SQL_ROW_CAP = 40
 MAX_SQL_CHARS = 1500
 MAX_TOOL_CHARS = 6000
+MAX_OVERVIEW_CHARS = 10000  # the overview lists the stream's Moments, so it gets a larger budget
+AGENT_COOLDOWN_WAIT_S = 20.0  # longest an ask waits for a benched model before answering with keywords
 MAX_LINE_CHARS = 240
 MAX_ANSWER_CHARS = 2000
 MAX_CITED = 5
@@ -461,7 +463,9 @@ def _tool_get_stream_overview(
         moments_only = [r for r in win_rows if r["kind"] == "moment"]
         ordinary_only = [r for r in win_rows if r["kind"] != "moment"]
         budget = max(0, 40 - len(moments_only))
-        win_rows = sorted(moments_only + ordinary_only[:budget], key=lambda r: r["offset_s"])
+        # spread across the whole stream, not just its start
+        picked = [ordinary_only[i * len(ordinary_only) // budget] for i in range(budget)] if budget else []
+        win_rows = sorted(moments_only + picked, key=lambda r: r["offset_s"])
 
     covered_min = round(len(ms) * 2.0, 1)
     total_min = round(dur_s / 60.0, 1)
@@ -487,7 +491,7 @@ def _tool_get_stream_overview(
         if clip_links:
             vc_doc["near_windows"] = clip_links
         target_doc["viewer_clips"] = vc_doc
-    return {"streams": stream_list, "target_stream": target_doc, "windows": win_rows}, []
+    return _fit_overview({"streams": stream_list, "target_stream": target_doc, "windows": win_rows}), []
 
 
 def _tool_top_emotes(
@@ -591,7 +595,9 @@ def _tool_search_chat(
     args: dict[str, Any],
     *,
     default_stream_id: str | None,
+    seen: list[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """``seen`` collects the ``(window_id, message_id)`` of every chat line shown to the model."""
     now = page.now()
     now_s = iso(now)
     query_str = args.get("query") if isinstance(args.get("query"), str) else ""
@@ -675,7 +681,7 @@ def _tool_search_chat(
         where_sql, params = _where(q_exact, or_terms)
         with page.store.lock:
             return page.store.conn.execute(
-                f"SELECT m.window_id, m.rel_ms, m.speaker, m.text, w.start_at, w.anchor_at, w.stream_id"
+                f"SELECT m.window_id, m.rel_ms, m.speaker, m.text, w.start_at, w.anchor_at, w.stream_id, m.message_id"
                 f" FROM messages m JOIN windows w ON w.window_id = m.window_id"
                 f" WHERE {where_sql}"
                 f" ORDER BY w.start_at, m.rel_ms, m.message_id"
@@ -729,12 +735,12 @@ def _tool_search_chat(
             stream_starts[sid] = act.started_at if act is not None else (s_obj.start if s_obj is not None else fallback)
         return stream_starts[sid]
 
-    for wid, rel_ms, spk, txt, start_at_s, anchor_at_s, sid in rows:
+    for wid, rel_ms, spk, txt, start_at_s, anchor_at_s, sid, mid in rows:
         st_dt = parse_dt(start_at_s, "start_at")
         msg_off_s = (st_dt - _start_of(sid, st_dt)).total_seconds() + (rel_ms / 1000.0)
         txt_low = (txt or "").lower()
         score = sum(1 for t in active_terms if t in txt_low) if active_terms else 1
-        filtered.append((wid, msg_off_s, spk, txt, anchor_at_s, sid, score))
+        filtered.append((wid, msg_off_s, spk, txt, anchor_at_s, sid, score, mid))
 
     win_hits: dict[str, dict[str, Any]] = {}
     total_lines = 0
@@ -755,9 +761,11 @@ def _tool_search_chat(
         ranked_lines = filtered
     sampled = ranked_lines[:limit]
     touched = sorted({wid for wid, *_ in sampled})
+    if seen is not None:
+        seen.extend((r[0], r[7]) for r in sampled)
     lines_block = "\n".join(
         f"[{_fmt_offset(off_s)} | {wid}] {spk}: {_clean_line(txt)}"
-        for wid, off_s, spk, txt, _a, _s, _sc in sampled
+        for wid, off_s, spk, txt, _a, _s, _sc, _m in sampled
     )
     out: dict[str, Any] = {
         "total_matching_lines": total_lines,
@@ -773,7 +781,10 @@ def _tool_search_chat(
 def _tool_read_window_chat(
     page: Any,
     args: dict[str, Any],
+    *,
+    seen: list[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """``seen`` collects the ``(window_id, message_id)`` of every chat line shown to the model."""
     now = page.now()
     wid = args.get("window_id")
     if not isinstance(wid, str) or not wid.strip():
@@ -836,13 +847,17 @@ def _tool_read_window_chat(
     # Count repeated normalized lines across the window (for copypasta compression)
     norm_counts: Counter[str] = Counter()
     norm_sample: dict[str, str] = {}
+    norm_first: dict[str, str] = {}  # the message whose text stands for its repeated line
     for m in msgs:
         cleaned = _clean_line(m.text)
         key = cleaned.lower()
         if key:
             norm_counts[key] += 1
             norm_sample.setdefault(key, cleaned)
-    repeated = [(norm_sample[k], cnt) for k, cnt in norm_counts.most_common(5) if cnt >= 2]
+            norm_first.setdefault(key, m.message_id)
+    repeated_keys = [k for k, cnt in norm_counts.most_common(5) if cnt >= 2]
+    repeated = [(norm_sample[k], norm_counts[k]) for k in repeated_keys]
+    shown: list[str] = [norm_first[k] for k in repeated_keys]
 
     if mode == "compressed":
         seen_norm: set[str] = set()
@@ -853,6 +868,7 @@ def _tool_read_window_chat(
             if not key or key in seen_norm:
                 continue
             seen_norm.add(key)
+            shown.append(m.message_id)
             cnt = norm_counts[key]
             suffix = f" (x{cnt})" if cnt >= 2 else ""
             formatted.append(
@@ -875,10 +891,13 @@ def _tool_read_window_chat(
             start_i = max(0, min(total - limit, anchor_i - limit // 3))
             picked = msgs[start_i : start_i + limit]
         returned_n = len(picked)
+        shown.extend(m.message_id for m in picked)
         lines_body = "\n".join(
             f"[+{m.rel_ms // 1000 // 60}:{m.rel_ms // 1000 % 60:02d}] {m.speaker}: {_clean_line(m.text)}"
             for m in picked
         )
+    if seen is not None:
+        seen.extend((wid, mid) for mid in dict.fromkeys(shown))
 
     if repeated:
         rep_header = "[Repeated lines] " + "; ".join(f'"{txt}" (x{cnt})' for txt, cnt in repeated)
@@ -934,11 +953,73 @@ def _tool_run_sql(page: Any, args: dict[str, Any]) -> tuple[dict[str, Any], list
     return {"columns": cols, "row_count": len(out_rows), "capped": capped, "rows": out_rows}, []
 
 
-def _truncate_tool_result(doc: dict[str, Any]) -> str:
+def _truncate_tool_result(doc: dict[str, Any], limit: int = MAX_TOOL_CHARS) -> str:
     raw = json.dumps(doc, ensure_ascii=False, default=str)
-    if len(raw) <= MAX_TOOL_CHARS:
+    if len(raw) <= limit:
         return raw
-    return raw[: MAX_TOOL_CHARS - 20] + "... [truncated]}"
+    return raw[: limit - 20] + "... [truncated]}"
+
+
+_OVERVIEW_SLIM_DROP = frozenset({"clock", "spread", "joining_posters"})
+
+
+def _fit_overview(doc: dict[str, Any], limit: int = MAX_OVERVIEW_CHARS) -> dict[str, Any]:
+    """Shrink a long stream's overview to its budget instead of cutting its later windows off.
+
+    Each step runs only while the doc is still too long: drop empty and low-value window fields; list
+    only the target stream; drop ordinary windows; then drop the quietest Moments. What is left out is
+    counted under ``windows_omitted`` so the model knows to search for it.
+    """
+
+    def size(d: dict[str, Any]) -> int:
+        return len(json.dumps(d, ensure_ascii=False, default=str))
+
+    if size(doc) <= limit:
+        return doc
+    rows = [
+        {k: v for k, v in r.items() if k not in _OVERVIEW_SLIM_DROP and v not in (None, "", [], {})}
+        for r in doc.get("windows") or []
+    ]
+    out = doc | {"windows": rows}
+    if size(out) <= limit:
+        return out
+    target_sid = (doc.get("target_stream") or {}).get("stream_id")
+    out["streams"] = [s for s in doc.get("streams") or [] if s.get("stream_id") == target_sid]
+    if size(out) <= limit:
+        return out
+
+    def keep(kept: list[dict[str, Any]]) -> dict[str, Any]:
+        kept_ids = {r["window_id"] for r in kept}
+        gone = [r for r in rows if r["window_id"] not in kept_ids]
+        gone_moments = [r for r in gone if r.get("kind") == "moment"]
+        d = out | {"windows": sorted(kept, key=lambda r: r.get("offset_s", 0))}
+        if gone:
+            d["windows_omitted"] = {
+                "count": len(gone),
+                "moments": len(gone_moments),
+                "moment_offsets": [r.get("offset") for r in gone_moments[:20]],
+                "note": "Left out to fit; use search_chat, read_window_chat or run_sql to reach them.",
+            }
+        return d
+
+    moments = [r for r in rows if r.get("kind") == "moment"]
+    fitted = keep(moments)
+    if size(fitted) <= limit:
+        return fitted
+    # the loudest Moments stay; the quietest go first
+    ranked = sorted(
+        moments,
+        key=lambda r: (-(r.get("pace_multiplier") or 0), -(r.get("peak_10s") or 0), -(r.get("n_messages") or 0),
+                       r.get("offset_s", 0)),
+    )  # fmt: skip
+    lo, hi = 0, len(ranked)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if size(keep(ranked[:mid])) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return keep(ranked[:lo])
 
 
 def _default_step_label(tool: str, args: dict[str, Any]) -> str:
@@ -1074,6 +1155,11 @@ class AgentOutcome:
     tools_used: list[str] = field(default_factory=list)
     evidence_text: str = ""
     gateway_error: str | None = None  # why no model reply came back (a code, never chat text)
+    # (window_id, message_id) of every chat line the tools showed the model: the answer isn't stored
+    # if a deletion check drops one of them before it's written
+    seen_msgs: list[tuple[str, str]] = field(default_factory=list)
+    corrections: int = 0  # times the answer was sent back for adding facts the tools never returned
+    waited_ms: int | None = None  # time spent waiting for a benched model before the first call
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1101,6 +1187,23 @@ def _sanitize_answer(text: str) -> str:
     if len(cleaned) > MAX_ANSWER_CHARS:
         cleaned = cleaned[: MAX_ANSWER_CHARS - 1].rstrip() + "…"
     return cleaned
+
+
+def short_cooldown_s(nr: Any) -> float | None:
+    """Seconds until a benched model can run again, when every model is benched for a short while.
+
+    None when waiting wouldn't help: a model can run now, the bench is longer than
+    ``AGENT_COOLDOWN_WAIT_S``, or the provider doesn't bench models (Ollama)."""
+    wait_fn = getattr(nr, "cooldown_wait_s", None)
+    if wait_fn is None:
+        return None
+    left = float(wait_fn())
+    return left if 0.0 < left <= AGENT_COOLDOWN_WAIT_S else None
+
+
+def _pause(ev: threading.Event, seconds: float) -> bool:
+    """Wait ``seconds`` or until Stop; True when Stop came first."""
+    return ev.wait(seconds)
 
 
 def run_agent(
@@ -1136,12 +1239,25 @@ def run_agent(
         )
 
     st = nr.state()
+    waited_ms: int | None = None
+    if not st.ok and st.problem == "timeout":
+        # Every model is benched after a failure. Wait for a short bench to end rather than answering
+        # with keywords at once; a long one (an HTTP error) still falls back.
+        left = short_cooldown_s(nr)
+        if left is not None:
+            t_wait = time.monotonic()
+            if _pause(ev, left + 0.25):
+                return AgentOutcome(status="stopped")
+            waited_ms = round((time.monotonic() - t_wait) * 1000)
+            if nr.cooldown_wait_s() == 0.0:  # re-probes instead of trusting the cached state
+                st = nr.state()
     if not st.ok:
         problem = st.problem or "off"
         return AgentOutcome(
             status="fallback",
             reason=problem,
             gateway_error="all_models_cooling_down" if problem == "timeout" else problem,
+            waited_ms=waited_ms,
         )
 
     notes = stored.get("notes") or {}
@@ -1188,13 +1304,25 @@ def run_agent(
     started = time.monotonic()
     deadline = started + AGENT_TIMEOUT_S
     steps: list[dict[str, Any]] = []
+    if waited_ms is not None:
+        steps.append({"text": "Waited for a model to come back", "state": "done", "ms": waited_ms})
     touched: set[str] = set()
+    seen: list[tuple[str, str]] = []
     tools_used: list[str] = []
     tool_calls = 0
     corrections_left = MAX_CORRECTIONS
+    # What an answer may draw on besides this turn's tool results: the question, the emotes the user
+    # tagged, the thread's earlier turns (themselves checked or built from the data when they were
+    # answered), and the Moment the ask was posted from.
     evidence: list[str] = [question]
     if user_ctx.get("tagged_emotes"):
         evidence.append(json.dumps(user_ctx["tagged_emotes"], ensure_ascii=False))
+    if prior:
+        evidence.append(json.dumps(prior, ensure_ascii=False))
+        # an answer that restates an earlier turn is cleared with it when those windows lose a line
+        touched.update(w for t in prior for w in t["window_ids"] if isinstance(w, str))
+    if focus_window_id:
+        evidence.append(json.dumps({"active_window_id": focus_window_id}))
 
     for _turn in range(MAX_TOOL_CALLS + 1 + MAX_CORRECTIONS):
         if ev.is_set():
@@ -1276,7 +1404,10 @@ def run_agent(
                     tool_calls,
                     round((time.monotonic() - started) * 1000),
                 )
-                return AgentOutcome(status="fallback", reason="ungrounded", steps=steps, tools_used=tools_used)
+                return AgentOutcome(
+                    status="fallback", reason="ungrounded", steps=steps, tools_used=tools_used,
+                    corrections=MAX_CORRECTIONS - corrections_left,
+                )  # fmt: skip
             cited = valid_citations(raw_wids, ev_text, page.exists)
             raw_fus = doc.get("follow_ups") if isinstance(doc.get("follow_ups"), list) else []
             follow_ups: list[str] = []
@@ -1306,6 +1437,9 @@ def run_agent(
                 model=nr.model,
                 tools_used=tools_used,
                 evidence_text=ev_text,
+                seen_msgs=list(dict.fromkeys(seen)),
+                corrections=MAX_CORRECTIONS - corrections_left,
+                waited_ms=waited_ms,
             )
 
         if action == "tool" and tool_calls < MAX_TOOL_CALLS:
@@ -1325,9 +1459,9 @@ def run_agent(
             elif tool_name == "top_emotes":
                 res, used_wids = _tool_top_emotes(page, tool_args, default_stream_id=default_stream_id)
             elif tool_name == "search_chat":
-                res, used_wids = _tool_search_chat(page, tool_args, default_stream_id=default_stream_id)
+                res, used_wids = _tool_search_chat(page, tool_args, default_stream_id=default_stream_id, seen=seen)
             elif tool_name == "read_window_chat":
-                res, used_wids = _tool_read_window_chat(page, tool_args)
+                res, used_wids = _tool_read_window_chat(page, tool_args, seen=seen)
             elif tool_name == "run_sql":
                 res, used_wids = _tool_run_sql(page, tool_args)
             else:
@@ -1345,7 +1479,9 @@ def run_agent(
                 if tool_calls >= MAX_TOOL_CALLS
                 else ""
             )
-            tool_text = _truncate_tool_result(res)
+            tool_text = _truncate_tool_result(
+                res, MAX_OVERVIEW_CHARS if tool_name == "get_stream_overview" else MAX_TOOL_CHARS
+            )
             evidence.append(tool_text)
             messages.append({"role": "user", "content": f"Tool result ({tool_name}): {tool_text}{budget_note}"})
             continue

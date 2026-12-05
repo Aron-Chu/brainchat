@@ -26,7 +26,7 @@ def world(tmp_path):
     w.store.close()
 
 
-def _make_gateway(handler):
+def _make_gateway(handler, **kw):
     def wrapped(req: httpx.Request) -> httpx.Response:
         if "perf-metrics" in str(req.url):
             return httpx.Response(
@@ -43,7 +43,7 @@ def _make_gateway(handler):
             )
         return handler(req)
 
-    return gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(wrapped))
+    return gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(wrapped), **kw)
 
 
 def _agent_client(world, nr, **kw):
@@ -583,7 +583,7 @@ def test_grounding_drops_unreferenced_bad_ids_without_breaking_numbering():
     assert agent_mod.grounding_problems("Chat celebrated [1] [2].", wids, _EVIDENCE, _EXISTS)
 
 
-def _scripted_gateway(script):
+def _scripted_gateway(script, **kw):
     """A gateway that replays `script(messages)` for each model call and records every request."""
     bodies: list[dict] = []
 
@@ -592,7 +592,7 @@ def _scripted_gateway(script):
         bodies.append(body)
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(script(body["messages"]))}}]})
 
-    return _make_gateway(handler), bodies
+    return _make_gateway(handler, **kw), bodies
 
 
 def test_agent_answer_without_any_tool_call_is_rejected_then_falls_back(world):
@@ -685,3 +685,228 @@ def test_search_chat_time_range_is_filtered_before_the_500_line_sample(tmp_path)
         assert [w["window_id"] for w in earlier["matching_windows"]] == [early]
     finally:
         store.close()
+
+
+
+# --- Neon audit fixes (5 Dec): privacy, long-VOD overview, follow-ups, short benches -------------
+
+
+def _ask_row(world, ask_id: int) -> tuple[str | None, dict]:
+    with world.store.lock:
+        summary, query_json = world.store.conn.execute(
+            "SELECT summary, query_json FROM asks WHERE id = ?", (ask_id,)
+        ).fetchone()
+    return summary, json.loads(query_json)
+
+
+def _tool_results(msgs) -> int:
+    return sum(1 for m in msgs if str(m.get("content", "")).startswith("Tool result"))
+
+
+def test_deletion_in_a_window_the_agent_read_but_did_not_cite_clears_its_answer(world):
+    read_only, cited = world.new_moments[0], world.new_moments[1]
+
+    def script(msgs):
+        n = _tool_results(msgs)
+        if n == 0:
+            return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": read_only}, "why": "Read"}
+        if n == 1:
+            return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": cited}, "why": "Read"}
+        return {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [cited], "follow_ups": []}
+
+    nr, _bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, loc = post_ask(c, "Summarize the biggest moment")
+        assert "Grounded answer for" in _run_model(c, ask_id)
+        summary, stored = _ask_row(world, ask_id)
+        assert summary == "Grounded answer for [1]."
+        assert stored["notes"]["agent"]["cited"] == [cited]
+        assert read_only in stored["notes"]["agent"]["touched"]
+
+        msgs = world.store.messages(read_only)
+        keep = frozenset(m.message_id for m in msgs[1:])
+        ingest.apply_deletion_check(world.store, DeletionCheck(checked_at=pagekit.NOW, present={read_only: keep}))
+        assert _ask_row(world, ask_id)[0] is None
+        assert "Grounded answer for" not in c.get(loc.split("#")[0]).text
+    finally:
+        nr.close()
+
+
+def test_agent_answer_is_not_stored_when_a_line_it_read_is_deleted_mid_run(world):
+    wid = world.new_moments[0]
+
+    def script(msgs):
+        if _tool_results(msgs) == 0:
+            return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read"}
+        # a deletion check lands after the model saw the lines, before BrainChat writes the answer
+        ingest.apply_deletion_check(world.store, DeletionCheck(checked_at=pagekit.NOW, present={wid: frozenset()}))
+        return {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": []}
+
+    nr, _bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        assert "Grounded answer for" not in _run_model(c, ask_id)
+        assert _ask_row(world, ask_id)[0] is None
+    finally:
+        nr.close()
+
+
+def test_agent_tools_record_exactly_the_lines_they_showed(tmp_path):
+    from datetime import datetime, timezone
+    from chatbrain import scheme as scheme_mod
+    from chatbrain.ask import agent_eval
+    from chatbrain.page import app as page_app
+
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    store, sid = agent_eval.build_synthetic_store(tmp_path, now)
+    wid = "tw999000111-m-03120"
+    try:
+        rows = [(wid, f"fake-mark-{i}", 31000 + i, f"s{i % 9 + 1}", f"zzmarker line {i}") for i in range(30)]
+        rows += [(wid, f"fake-rep-{i}", 32000 + i, f"s{i % 5 + 1}", "zzrepeat same line") for i in range(6)]
+        with store.lock:
+            store.conn.executemany(
+                "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json)"
+                " VALUES (?, ?, ?, ?, ?, '[]')",
+                rows,
+            )
+            store.conn.commit()
+        stored_pairs = {(wid, m.message_id) for m in store.messages(wid)}
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: now, review_ids=frozenset(), ask_mode="agent",
+        )
+
+        seen: list[tuple[str, str]] = []
+        found, _ = agent_mod._tool_search_chat(
+            page, {"query": "zzmarker", "stream_id": sid}, default_stream_id=sid, seen=seen
+        )
+        assert seen and set(seen) <= stored_pairs
+        assert len(seen) == found["sample_lines"].count("zzmarker line")
+
+        seen_read: list[tuple[str, str]] = []
+        agent_mod._tool_read_window_chat(page, {"window_id": wid}, seen=seen_read)
+        assert seen_read and set(seen_read) <= stored_pairs
+        assert len(seen_read) == len(set(seen_read))
+
+        # compressed: a repeated line is shown once, and the one message that stands for it is recorded
+        seen_packed: list[tuple[str, str]] = []
+        agent_mod._tool_read_window_chat(page, {"window_id": wid, "sample_mode": "compressed"}, seen=seen_packed)
+        assert set(seen_packed) <= stored_pairs
+        assert sum(1 for _w, mid in seen_packed if mid.startswith("fake-rep-")) == 1
+    finally:
+        store.close()
+
+
+def test_overview_fits_its_budget_keeping_the_loudest_moments_and_says_what_it_left_out():
+    rows = []
+    for i in range(300):
+        moment = i % 3 == 0
+        rows.append({
+            "window_id": f"tw999000111-m-{i * 60:05d}", "kind": "moment" if moment else "ordinary",
+            "offset": f"{i}:00", "offset_s": i * 60, "clock": "21:00", "peak_10s": i if moment else None,
+            "pace_multiplier": round(i / 10, 1) if moment else None, "linked_clips": 0, "n_messages": 50,
+            "distinct_posters": 20, "joining_posters": 3, "spread": 0.5, "top_emote": "fake-kekw",
+            "labels": {}, "cause_note": None, "has_text": True,
+        })
+    doc = {
+        "streams": [
+            {"stream_id": "twvod-fake1", "channel": "fakechan01"},
+            {"stream_id": "twvod-fake2", "channel": "fakechan02"},
+        ],
+        "target_stream": {"stream_id": "twvod-fake1", "channel": "fakechan01"},
+        "windows": rows,
+    }
+    fitted = agent_mod._fit_overview(doc, limit=6000)
+    assert len(json.dumps(fitted, ensure_ascii=False)) <= 6000
+    kept, omitted = fitted["windows"], fitted["windows_omitted"]
+    assert kept and len(kept) + omitted["count"] == 300
+    assert omitted["moments"] == 100 - len(kept) and "search_chat" in omitted["note"]
+    assert all(r["kind"] == "moment" for r in kept)
+    assert [r["offset_s"] for r in kept] == sorted(r["offset_s"] for r in kept)
+    # the loudest Moments stay, and in this made-up stream they come last: the end isn't cut off
+    assert kept[-1]["window_id"] == rows[297]["window_id"]
+    assert "clock" not in kept[0] and "cause_note" not in kept[0]
+    assert fitted["streams"] == [doc["streams"][0]]
+    # what already fits comes back as it was
+    small = {"streams": [], "target_stream": {}, "windows": rows[:3]}
+    assert agent_mod._fit_overview(small) is small
+
+
+def test_follow_up_may_cite_the_previous_turn_and_the_moment_it_was_asked_from(world):
+    first, asked_from = world.new_moments[0], world.new_moments[1]
+
+    def script(msgs):
+        follow_up = any("previous_turns" in str(m.get("content", "")) for m in msgs)
+        n = _tool_results(msgs)
+        if not follow_up:
+            if n == 0:
+                return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": first}, "why": "Read"}
+            return {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [first], "follow_ups": []}
+        if n == 0:  # a tool whose result names neither window
+            return {"action": "tool", "tool": "run_sql", "args": {"sql": "SELECT COUNT(*) AS n FROM windows"},
+                    "why": "Count"}  # fmt: skip
+        return {
+            "action": "answer", "answer": "Same Moment as before [1], and the one you asked from [2].",
+            "window_ids": [first, asked_from], "follow_ups": [],
+        }
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        thread, id1, _loc = post_ask(c, "Summarize the biggest moment")
+        _run_model(c, id1)
+        n_first = len(bodies)
+        _t2, id2, _loc2 = post_ask(c, "and how does this one compare?", thread_id=thread, window_id=asked_from)
+        article = _run_model(c, id2)
+        follow = bodies[n_first:]
+        assert len(follow) == 2  # the tool call, then the answer: no re-ask
+        assert not any(str(m.get("content", "")).startswith("Answer rejected") for b in follow for m in b["messages"])
+        assert "Same Moment as before" in article
+        agent_notes = _ask_row(world, id2)[1]["notes"]["agent"]
+        assert agent_notes["cited"] == [first, asked_from]
+        # run_sql named no window: the earlier turn's window is touched because the answer builds on it
+        assert first in agent_notes["touched"]
+    finally:
+        nr.close()
+
+
+def test_agent_waits_out_a_short_bench_and_answers_with_keywords_during_a_long_one(world, monkeypatch):
+    wid = world.new_moments[0]
+    now_t = [1000.0]
+    nr, _bodies = _scripted_gateway(
+        lambda msgs: _read_then_answer({"messages": msgs}, wid, {
+            "action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": [],
+        }),
+        clock=lambda: now_t[0],
+    )
+    paused: list[float] = []
+
+    def fake_pause(_ev, seconds):
+        paused.append(seconds)
+        now_t[0] += seconds
+        return False
+
+    monkeypatch.setattr(agent_mod, "_pause", fake_pause)
+    try:
+        c = _agent_client(world, nr)
+        assert nr.state(fresh=True).ok
+        # a timeout benches the only model for 15 s: the ask waits it out instead of giving up
+        nr._record_fail("gpt-6.1-terra", "timeout", cooldown=True, cooldown_s=gateway.TIMEOUT_COOLDOWN_S)
+        assert agent_mod.short_cooldown_s(nr) == pytest.approx(gateway.TIMEOUT_COOLDOWN_S)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "agent"
+        article = _run_model(c, ask_id)
+        assert paused == [pytest.approx(gateway.TIMEOUT_COOLDOWN_S + 0.25)]
+        assert "Grounded answer for" in article
+        assert "Waited for a model to come back" in article
+
+        # an error response benches it for a minute: no wait, the keyword answer stands at once
+        nr._record_fail("gpt-6.1-terra", "unreachable", cooldown=True)
+        assert agent_mod.short_cooldown_s(nr) is None
+        _t2, id2, _loc2 = post_ask(c, "what were the biggest moments last stream")
+        assert _ask_row(world, id2)[1]["notes"]["model"]["stage"] == "done"
+        assert len(paused) == 1
+    finally:
+        nr.close()

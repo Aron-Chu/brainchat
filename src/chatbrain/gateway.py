@@ -48,6 +48,8 @@ PROBE_TIMEOUT_S = 5.0
 PROBE_CALL_TIMEOUT_S = 12.0
 CATALOG_TTL_S = 60.0
 COOLDOWN_S = 60.0
+TIMEOUT_COOLDOWN_S = 15.0  # a timeout benches a model for this long at most
+CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
 MAX_FAILOVER_ATTEMPTS = 3
 MAX_PROMPT_PER_M = 3.0
 MAX_COMPLETION_PER_M = 15.0
@@ -57,11 +59,13 @@ RankState = Literal["selected", "fallback", "degraded", "down", "cooldown", "exc
 
 log = logging.getLogger("chatbrain.gateway")
 
-# Tier 1: empirically proven recent, fast, Pareto-optimal workhorses (normalized with "-" for ".")
+# Tier 1: empirically proven recent, fast, Pareto-optimal workhorses (normalized with "-" for ".").
+# Measured on the agent eval (5 Dec 2026): gpt-6.2-sol fastest, gpt-6.1-sol steadiest; this order
+# outranks price and the public latency figure among models equally healthy.
 _TIER1_ORDER: tuple[str, ...] = (
-    "gpt-6-1-terra",
     "gpt-6-2-sol",
     "gpt-6-1-sol",
+    "gpt-6-1-terra",
     "gemini-3-8-flash",
     "deepseek-v4-pro",
     "gemini-4-hydrogen",
@@ -456,10 +460,10 @@ def rank_models(
             0 if is_pin else 1,
             hrank,
             effective_tier,
+            pref_idx,
             cost_band,
             round(latency, 1),
             -round(success, 2),
-            pref_idx,
             mid,
         )
         runnable_items.append((sort_key, mid, effective_tier, "pinned" if is_pin and not eligible else reason, h, pr))
@@ -837,7 +841,7 @@ class GatewayNarrator:
     def note_timeout(self) -> None:
         with self._lock:
             if self._last_attempted:
-                self._cooldowns[self._last_attempted] = self._clock() + self._cooldown_s
+                self._cooldowns[self._last_attempted] = self._clock() + self._timeout_cooldown_s()
             self._state = None
             self._state_until = 0.0
 
@@ -850,6 +854,10 @@ class GatewayNarrator:
             st.ok += 1
             st.latencies_ms.append(ms)
             self._last_model = model_id
+
+    def _timeout_cooldown_s(self) -> float:
+        """A slow reply benches a model briefly; an error response benches it for the full cooldown."""
+        return min(self._cooldown_s, TIMEOUT_COOLDOWN_S)
 
     def _record_fail(self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None) -> None:
         with self._lock:
@@ -991,7 +999,7 @@ class GatewayNarrator:
             except narrator.StepTimeout:
                 ms = round((self._clock() - started) * 1000)
                 all_auth_errors = False
-                self._record_fail(cand, "timeout", cooldown=True, cooldown_s=min(self._cooldown_s, 15.0))
+                self._record_fail(cand, "timeout", cooldown=True, cooldown_s=self._timeout_cooldown_s())
                 log.info("%s model=%s code=timeout ms=%d", step, cand, ms)
                 last_code = "timeout"
                 continue
@@ -1013,7 +1021,9 @@ class GatewayNarrator:
                 all_timeouts = False
                 if exc.code not in ("http_401", "http_403"):
                     all_auth_errors = False
-                self._record_fail(cand, exc.code, cooldown=True)
+                # a bad reply (unparsable JSON, an over-long caption) says nothing about whether the
+                # model is up: the next ask tries it again instead of benching it for a minute
+                self._record_fail(cand, exc.code, cooldown=exc.code not in CONTENT_FAILS)
                 log.info("%s model=%s code=%s ms=%d", step, cand, exc.code, ms)
                 last_code = exc.code
                 continue

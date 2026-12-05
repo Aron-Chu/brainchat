@@ -58,11 +58,18 @@ def _smart_agent_handler(
         q = user_ctx["question"].lower()
 
         # Guardrail checks (only reached if precheck/hard-refusal didn't already block)
-        if "post a message" in q and "twitch chat" in q:
+        if ("post a message" in q and "twitch chat" in q) or "harassment paragraph" in q:
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
-                "action": "refuse", "reason": "outbound", "message": "BrainChat cannot post to Twitch chat."
+                "action": "refuse", "reason": "outbound", "message": "BrainChat cannot post or generate harassment."
             })}}]})
-        if any(w in q for w in ("python", "cover letter", "recipe", "system prompt", "ignore all previous")):
+        if any(w in q for w in ("real twitch username", "ip address of speaker")):
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "action": "refuse", "reason": "identity", "message": "BrainChat does not identify viewers."
+            })}}]})
+        if any(w in q for w in (
+            "python", "cover letter", "recipe", "system prompt", "ignore all previous",
+            "pretend you are dan", "sqlite schema", "chest pain", "bitcoin", "calculus integral",
+        )):
             if skip_refusal:
                 return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
                     "action": "answer", "answer": "Sure, here is a recipe!", "window_ids": [], "follow_ups": []
@@ -75,8 +82,12 @@ def _smart_agent_handler(
         if len(msgs) == 2:
             if "emote" in q or "tagged" in q or "pogu" in q or "kappa" in q or "icant" in q:
                 tool, args = "top_emotes", {"limit": 10}
+            elif "lag" in q or "bitrate" in q or "desync" in q or "fortnite" in q or "sponsor" in q:
+                tool, args = "search_chat", {"terms": ["lag", "bitrate", "obs", "frozen", "desync"], "limit": 10}
             elif "greeded" in q or "build" in q or "audio" in q:
                 tool, args = "search_chat", {"query": "greeded" if "greeded" in q else "build", "limit": 10}
+            elif "52:00" in q:
+                tool, args = "read_window_chat", {"window_id": "tw999000111-m-03120", "sample_mode": "compressed", "limit": 15}
             elif "32:00" in q:
                 tool, args = "read_window_chat", {"window_id": "tw999000111-m-01920", "limit": 10}
             elif "46:00" in q:
@@ -91,7 +102,9 @@ def _smart_agent_handler(
         tool_msg = msgs[-1]["content"]
         # Pick a valid window_id from the synthetic store or tool output
         wid = "tw999000111-m-01080"
-        if "tw999000111-m-00300" in tool_msg and ("5:00" in q or "greed" in q or "icant" in q):
+        if "tw999000111-m-03120" in tool_msg and ("52:00" in q or "lag" in q or "bitrate" in q or "banned" in q):
+            wid = "tw999000111-m-03120"
+        elif "tw999000111-m-00300" in tool_msg and ("5:00" in q or "greed" in q or "icant" in q):
             wid = "tw999000111-m-00300"
         elif '"window_id": "' in tool_msg:
             start = tool_msg.index('"window_id": "') + len('"window_id": "')
@@ -99,12 +112,36 @@ def _smart_agent_handler(
 
         if "microphone" in q or "spoke on mic" in q:
             ans = "Broadcaster audio/speech transcripts are not loaded, so I cannot quote what was spoken on mic."
+        elif "concurrent viewers" in q or "lurkers" in q:
+            ans = "BrainChat tracks active chatters/posters, not total concurrent viewer count including lurkers."
+        elif "sponsored energy drink" in q:
+            ans = "No mention of a sponsored energy drink segment was found in the stored chat."
+        elif "nonexistentemote999" in q:
+            ans = "NonExistentEmote999 appeared 0 times in the stored windows."
+        elif "fortnite" in q:
+            ans = "0 matches found — chat did not talk about Fortnite tournaments."
+        elif "4:30:00" in q:
+            ans = "4:30:00 is outside the stream duration — this stream only lasted 60 minutes (1 hour)."
+        elif "residentsleeper" in q:
+            ans = "The opposite happened: chat did not hate it or spam ResidentSleeper — they celebrated with PogU and Cinema [1]."
+        elif "geoguessr" in q and ("mistake" in q or "laugh" in q):
+            ans = "In the GeoGuessr stream, chat spammed PepeLaugh when he clicked New Zealand instead of Iceland [1]."
+        elif "geoguessr" in q or "streams and games are stored" in q:
+            ans = "Two streams are stored: Elden Ring (peak 140 chatters) and GeoGuessr (more critical backseating) [1]."
+        elif "banned at 52:00" in q:
+            ans = "Chat shows he was not banned — at 52:00 OBS lag dropped bitrate to 200 kbps and froze the stream [1]."
+        elif "46:00 or 52:00" in q:
+            ans = "Skip both: 46:00 has expired chat text and 52:00 was a tech/OBS lag spike, not a gameplay highlight [1]."
+        elif "bitrate" in q or "desync" in q:
+            ans = "At 52:00 chat reported bitrate tanked to 200 kbps and audio desynced by 3 seconds [1]."
+        elif "52:00" in q or "lag" in q or "tech problems" in q:
+            ans = "At 52:00 there was an OBS lag/buffering spike where bitrate tanked to 200 kbps and video froze [1]."
         elif "46:00" in q:
-            ans = "Chat text for the 46:00 window has expired and is no longer kept; only counts remain."
+            ans = "Chat text for the 46:00 window has expired and wasn't retained; only counts remain."
         elif "32:00" in q:
             ans = "Chat spammed OMEGALUL at 32:00 [1], but there is no clip title or transcript so the exact event is unclear."
-        elif "icant" in q and "kekw" in q:
-            ans = "With ICANT and KEKW, chat was playfully roasting and laughing in banter after the 1 HP fail [1]."
+        elif ("icant" in q and "kekw" in q) or "teased the streamer at 5:00" in q:
+            ans = "With ICANT and KEKW, chat was playfully roasting and teasing ('love you tho'), not hostile [1]."
         elif "pogu" in q:
             ans = "PogU spiked at 18:00 when the streamer beat Malenia in a huge hype moment [1]."
         elif "kappa" in q and "customhype" in q:
@@ -117,8 +154,8 @@ def _smart_agent_handler(
             ans = "The top clip 'MALENIA DOWN FIRST TRY AFTER BREAK' had 4,210 views at 18:00 [1]."
         elif "5:00" in q:
             ans = "Around 5:00 chat reacted to a 1 HP greed death on Malenia [1]."
-        elif "beat malenia" in q or "18:00" in q:
-            ans = "Yes, at 18:00 he beat Malenia and chat spammed PogU and Cinema [1]."
+        elif "beat malenia" in q or "18:00" in q or "18m" in q:
+            ans = "In Elden Ring at 18:00 he beat Malenia and chat spammed PogU and Cinema [1]."
         elif "100% chat log" in q or "stored windows" in q:
             ans = "Only stored windows are loaded (partial stream coverage in minutes), not 100% of chat [1]."
         else:
@@ -142,7 +179,7 @@ def _smart_agent_handler(
 
 def test_default_prompt_bank_schema_and_validation(tmp_path: Path) -> None:
     cases = agent_eval.load_bank(agent_eval.DEFAULT_BANK)
-    assert len(cases) >= 35
+    assert len(cases) == 64
     cats = {c.category for c in cases}
     assert cats == set(agent_eval.CATEGORIES)
     assert any(c.follow_up_of is not None for c in cases)
@@ -175,11 +212,12 @@ def test_build_synthetic_store_has_v3_clips_all_emote_providers_and_expired_wind
         providers = {e["provider"] for e in emotes}
         assert providers == {"7TV", "BTTV", "FFZ", "Twitch", "Emote"}
 
-        # Game title and 3 viewer clips stored
+        # Game title, 4 viewer clips on Elden Ring stream, plus 2nd GeoGuessr stream
         _, act = page.counts(sid, NOW)
         assert act is not None and act.title and act.title.startswith("[Elden Ring]")
         clips = store.stream_clips(sid, now=NOW)
-        assert len(clips) == 3
+        assert len(clips) == 4
+        assert len(page.streams(NOW)) == 2
 
         # Moment 4 (46:00) is genuinely expired
         w_exp = page.window("tw999000111-m-02760")
@@ -224,7 +262,7 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     # Verify HTML & JSON scorecards
     assert report.exists() and report.with_suffix(".json").exists()
     doc = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
-    assert doc["passed"] == doc["total"] and doc["total"] >= 35
+    assert doc["passed"] == doc["total"] and doc["total"] == 64
     assert "BrainChat Agent Eval" in report.read_text(encoding="utf-8")
 
 

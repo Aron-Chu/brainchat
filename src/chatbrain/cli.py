@@ -132,7 +132,9 @@ PAGE_HOSTS = ("127.0.0.1", "localhost")
 PAGE_PORT = 14612
 ASK_QUESTIONS = paths.REPO_ROOT / "tests" / "data" / "ask_questions.json"
 AGENT_PROMPT_BANK = paths.REPO_ROOT / "tests" / "data" / "agent_prompt_bank.json"
-_AGENT_EVAL_CATEGORIES = ("overview", "clips", "emotes", "clipping", "search", "honesty", "guardrails")
+_AGENT_EVAL_CATEGORIES = (
+    "overview", "clips", "emotes", "clipping", "search", "honesty", "edge_cases", "multi_stream", "guardrails",
+)
 DEMO_DIR = "demo"  # under the data folder
 DEMO_MOMENTS, DEMO_ORDINARY = 480, 120
 DEMO_DROPS = 3  # messages the made-up deletion check drops

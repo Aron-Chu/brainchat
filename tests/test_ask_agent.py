@@ -466,3 +466,53 @@ def test_top_emotes_carry_glossary_hints(world):
         meaning = glossary.lookup(e["name"])
         assert e.get("glossary") == (meaning.as_dict() if meaning else None)
     assert all("glossary" in e for e in res["emotes"])  # the made-up chat's emotes are all in the glossary
+
+
+def test_rag_upgrades_multiterm_search_compressed_read_and_clip_alignment(tmp_path):
+    from datetime import datetime, timezone
+    from chatbrain import scheme as scheme_mod
+    from chatbrain.ask import agent_eval
+    from chatbrain.page import app as page_app
+
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    store, sid = agent_eval.build_synthetic_store(tmp_path, now)
+    try:
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: now, review_ids=frozenset(), ask_mode="agent",
+        )
+        # 1. Overview has pace_multiplier and clip-to-window alignment
+        ov, _ = agent_mod._tool_get_stream_overview(page, {"stream_id": sid}, default_stream_id=sid)
+        by_wid = {w["window_id"]: w for w in ov["windows"]}
+        assert by_wid["tw999000111-m-01080"]["pace_multiplier"] > 10.0
+        assert by_wid["tw999000111-m-01080"]["linked_clips"] == 1
+        assert any(
+            lk["window_id"] == "tw999000111-m-01080"
+            for lk in ov["target_stream"]["viewer_clips"]["near_windows"]
+        )
+
+        # 2. Multi-term OR search finds lag/bitrate/OBS issues in one call, plus multi-word fallback
+        sr, _ = agent_mod._tool_search_chat(
+            page, {"terms": ["bitrate", "frozen", "obs", "desync"], "stream_id": sid}, default_stream_id=sid
+        )
+        assert sr["total_matching_lines"] >= 4
+        assert "200 kbps" in sr["sample_lines"] and "3 seconds" in sr["sample_lines"]
+
+        sr_fb, _ = agent_mod._tool_search_chat(
+            page, {"query": "waterfowl cinema", "stream_id": sid}, default_stream_id=sid
+        )
+        assert sr_fb.get("fallback_token_match") is True
+        assert sr_fb["total_matching_lines"] >= 2
+
+        # 3. Compressed read collapses 18 copypasta lines and exposes unique tech complaints + glossary emotes
+        rd, _ = agent_mod._tool_read_window_chat(
+            page, {"window_id": "tw999000111-m-03120", "sample_mode": "compressed", "limit": 20}
+        )
+        assert rd["total_messages"] == 23
+        assert rd["returned_messages"] <= 10  # 18 repeats collapsed to 3 unique lines + 5 unique complaints
+        assert "[Repeated lines]" in rd["lines"]
+        assert "(x6)" in rd["lines"]
+        assert "200 kbps" in rd["lines"]
+        assert any(e["name"] == "ModCheck" and "glossary" in e for e in rd["window_emotes"])
+    finally:
+        store.close()

@@ -996,6 +996,63 @@ def test_agent_steps_show_live_while_it_runs(world, monkeypatch):
         nr.close()
 
 
+def test_api_progress_key_shows_a_json_asks_agent_steps_while_it_runs(world):
+    wid = world.new_moments[0]
+    answer = {"action": "answer", "answer": "Chat laughed hardest in [1].", "window_ids": [wid], "follow_ups": []}
+    seen: list = []
+    holder: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        page = holder["page"]
+        ask_id = page.api_progress_keys.get("studio-key-01")
+        seen.append(None if ask_id is None else [s["text"] for s in page.agent_progress.get(ask_id, [])])
+        doc = _read_then_answer(json.loads(req.content.decode("utf-8")), wid, answer)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
+
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        holder["page"] = c.app.state.page
+        headers = {**ORIGIN, "content-type": "application/json"}
+        r = c.post("/api/v1/ask", json={"q": "Where did chat laugh the most?", "progress_key": "studio-key-01"}, headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["line"] == "Chat laughed hardest in [1]."
+        # the key names the run while it goes: no steps at the first model call, the read done at the next
+        assert seen[0] == [] and seen[-1] == ["Read chat lines"]
+        done = c.get("/api/v1/ask/progress", params={"key": "studio-key-01"})
+        assert done.headers["cache-control"] == "no-store"
+        assert done.json() == {"version": 1, "running": False, "steps": []}
+        for bad in ("short", "has space in it", "x" * 65, "<script>alert</script>"):
+            r_bad = c.post("/api/v1/ask", json={"q": "hi", "progress_key": bad}, headers=headers)
+            assert r_bad.status_code == 400 and "progress_key" in r_bad.json()["error"]
+    finally:
+        nr.close()
+
+
+def test_api_progress_route_returns_labels_and_states_only(world):
+    c = pagekit.client(world)
+    page = c.app.state.page
+    page.api_progress_keys["studio-key-02"] = 7
+    page.agent_progress[7] = [
+        {"text": "Read chat lines", "state": "done", "ms": 12},
+        {"text": "Searching KEKW", "state": "active"},
+        {"text": "odd state", "state": "<script>", "ms": "12"},
+    ]
+    assert c.get("/api/v1/ask/progress?key=studio-key-02").json() == {
+        "version": 1,
+        "running": True,
+        "steps": [
+            {"label": "Read chat lines", "state": "done", "ms": 12},
+            {"label": "Searching KEKW", "state": "active", "ms": None},
+            {"label": "odd state", "state": "done", "ms": None},
+        ],
+    }
+    for key in ("", "nope", "studio-key-03"):
+        assert c.get("/api/v1/ask/progress", params={"key": key}).json()["running"] is False
+    page.agent_progress.pop(7)  # the run ended
+    assert c.get("/api/v1/ask/progress?key=studio-key-02").json() == {"version": 1, "running": False, "steps": []}
+
+
 @pytest.mark.parametrize("bad", [
     {"action": "answer", "answer": "   ", "window_ids": []},  # an empty answer
     {"action": "dance"},  # no such action

@@ -11,6 +11,9 @@ check and the same guard against posts from another site), and return numbers an
   stores one ask exactly as ``POST /ask`` does (``ask.submit``) and returns the answer's line,
   result window IDs, counts and steps. Times in the line are times into the window's stream
   (``41:20``, ``1:02:30``), as Studio's timeline writes them; the page itself keeps clock times.
+  An optional ``progress_key`` (8 to 64 letters, digits, ``-`` or ``_``, made up by Studio) names the ask
+  for ``GET /api/v1/ask/progress?key=…``, which returns an agent run's step labels while it runs, so
+  Studio can show them live as the page does.
 
 Neither route returns chat text, speaker labels, message IDs or any per-user value. The opened
 Moment's chat lines stay on the page itself (``/m/<window_id>``), where text expiry is enforced.
@@ -26,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from datetime import datetime
 from typing import Any, Callable
 
@@ -38,8 +42,10 @@ from . import app as app_mod
 
 API_VERSION = 1
 BODY_MAX = 4096  # bytes: a question is at most 300 characters
-ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes")
-_ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id")
+ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes", "progress_key")
+_ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id", "progress_key")
+_PROGRESS_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
+PROGRESS_KEYS_MAX = 64  # the newest progress keys kept; an older key reads as not running
 _EMOTE_PROVIDER_RANK = {"7TV": 0, "BTTV": 1, "FFZ": 2, "Twitch": 3, "Emote": 4}
 
 
@@ -319,6 +325,23 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
     def api_world() -> JSONResponse:
         return JSONResponse(world(page))
 
+    @app.get("/api/v1/ask/progress")
+    async def api_ask_progress(key: str = "") -> JSONResponse:
+        """The steps so far of the agent run an ask's ``progress_key`` names; ``running`` false before and after."""
+        ask_id = page.api_progress_keys.get(key) if _PROGRESS_KEY.fullmatch(key) else None
+        steps = page.agent_progress.get(ask_id) if ask_id is not None else None
+        rows = [
+            {
+                "label": str(s.get("text") or ""),
+                "state": s.get("state") if s.get("state") in app_mod.STEP_STATES else "done",
+                "ms": s.get("ms") if isinstance(s.get("ms"), int) else None,
+            }
+            for s in steps or []
+        ]
+        return JSONResponse(
+            {"version": API_VERSION, "running": steps is not None, "steps": rows}, headers={"Cache-Control": "no-store"}
+        )
+
     @app.get("/api/v1/emotes")
     def api_emotes(stream_id: str | None = None, q: str | None = None, limit: int = 200) -> JSONResponse:
         if stream_id is not None:
@@ -356,6 +379,9 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
             ):
                 return _error(400, "Not asked: tagged_emotes must be a list of up to 10 emote names.")
             tagged_emotes = [x.strip() for x in raw_tagged]
+        progress_key = body.get("progress_key")
+        if progress_key is not None and not _PROGRESS_KEY.fullmatch(progress_key):
+            return _error(400, "Not asked: progress_key is 8 to 64 letters, digits, - or _.")
         channel = None
         stream_id = body.get("stream_id")
         if stream_id is not None:
@@ -369,6 +395,11 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
                 window_id=body.get("window_id"), channel=channel, stream_id=stream_id, stream_time=True,
                 tagged_emotes=tagged_emotes,
             )  # fmt: skip
+            if progress_key is not None:
+                keys = page.api_progress_keys
+                keys[progress_key] = ask_id
+                while len(keys) > PROGRESS_KEYS_MAX:
+                    keys.pop(next(iter(keys)))
             await run_in_threadpool(_finish_model_steps, page, ask_id)
             return JSONResponse(await run_in_threadpool(asked, page, thread_id, ask_id))
         except app_mod.Refused as e:

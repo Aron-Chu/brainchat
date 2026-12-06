@@ -377,6 +377,7 @@ class Page:
         self.agent_limiter = RateLimiter()
         # an agent run's steps so far, by ask id, while it runs: the page shows them live
         self.agent_progress: dict[int, list[dict[str, Any]]] = {}
+        self.api_progress_keys: dict[str, int] = {}  # Studio's progress key -> ask id (api.py)
         self.model_lock = threading.Lock()  # one model step (or the preload) at a time
         self.ask_lock = threading.Lock()  # a model step's write and Stop's write
         self.preloader: threading.Thread | None = None

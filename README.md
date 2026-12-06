@@ -251,10 +251,11 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/manifest.py`: model files and manifests, retiring, which model answers each question, and stored predictions.
 - `src/chatbrain/page/shown.py`: what the page shows per question: the owner's latest label, else the answering model's prediction at or over its threshold, else "not sure" with a reason; the rung-0 backfill.
 - `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (numbers and labels only, stream-offset times).
+- `src/chatbrain/accounts/`, `src/chatbrain/page/account_api.py`: Twitch and Kick sign-in and the StreamPulse link, off unless `CHATBRAIN_ACCOUNTS=1`; see `docs/accounts.md`.
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
-- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`).
+- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
 - `compose.yaml`: Label Studio 1.23.2 on `127.0.0.1:14610`, telemetry off.
 - `docs/LABELING_GUIDE.md`: the labeling guide (`cb_guide_2026_11_06_v1`); its definitions equal `labels_v1.json` `help`.
 - `docs/decisions.md`: the builder's calls, one line per choice the spec leaves open.

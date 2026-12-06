@@ -85,6 +85,13 @@ Moment faces (glance F1, call 2):
   and deletes the rows on its expired branch). Reads leave out an expired row or a marked
   stream before any sweep; ``expiry.run`` deletes them. A deletion check recounts the row, or
   deletes it when no emote is left (``recount_moment_emote``).
+
+Signed-in channels (``CHATBRAIN_ACCOUNTS=1``, ``chatbrain.accounts``):
+
+- ``account_channels`` holds the channel list a sign-in gives: per provider, each followed
+  channel's login in the provider's order (``pos``), or the viewer's own channel (``mine``). No
+  token, nothing about the viewer (their login, name or ID) and nothing from chat. Each sync
+  replaces a provider's rows; signing out deletes them.
 """
 
 from __future__ import annotations
@@ -336,6 +343,17 @@ CREATE TABLE IF NOT EXISTS stream_clips (
     expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS stream_clips_stream ON stream_clips (stream_id);
+
+-- The channels a sign-in gives (chatbrain.accounts): followed channels in the provider's order,
+-- or the viewer's own channel. Nothing about the viewer, nothing from chat.
+CREATE TABLE IF NOT EXISTS account_channels (
+    provider  TEXT NOT NULL CHECK (provider IN ('twitch', 'kick')),
+    channel   TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 50),
+    pos       INTEGER NOT NULL CHECK (pos >= 0),
+    mine      INTEGER NOT NULL DEFAULT 0 CHECK (mine IN (0, 1)),
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (provider, channel)
+);
 """
 
 _DATETIME_COLUMNS = ("anchor_at", "start_at", "end_at", "text_expires_at", "imported_at")
@@ -919,6 +937,36 @@ class Store:
             ).fetchone()
             out.append((thread_id, first[0] if first else None))
         return out
+
+    # --- signed-in channels (chatbrain.accounts) -------------------------------------------
+
+    @_locked
+    def put_account_channels(self, provider: str, channels: Sequence[str], *, mine: bool, now: datetime) -> int:
+        """Replace ``provider``'s channel list with ``channels``, in order. Returns how many."""
+        kept: list[str] = []
+        for ch in channels:
+            if ch not in kept:
+                kept.append(ch)
+        with self.conn:
+            self.conn.execute("DELETE FROM account_channels WHERE provider = ?", (provider,))
+            self.conn.executemany(
+                "INSERT INTO account_channels (provider, channel, pos, mine, synced_at) VALUES (?, ?, ?, ?, ?)",
+                [(provider, ch, i, int(mine), iso(now)) for i, ch in enumerate(kept)],
+            )
+        return len(kept)
+
+    @_locked
+    def account_channels(self) -> list[tuple[str, str, int, bool, datetime]]:
+        """``(provider, channel, pos, mine, synced_at)`` for every signed-in channel."""
+        rows = self.conn.execute(
+            "SELECT provider, channel, pos, mine, synced_at FROM account_channels ORDER BY provider, pos"
+        ).fetchall()
+        return [(p, ch, pos, bool(m), parse_dt(at, "synced_at")) for p, ch, pos, m, at in rows]
+
+    @_locked
+    def drop_account_channels(self, provider: str) -> int:
+        with self.conn:
+            return self.conn.execute("DELETE FROM account_channels WHERE provider = ?", (provider,)).rowcount
 
 
 _ASK_COLUMNS = (

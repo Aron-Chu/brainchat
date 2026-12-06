@@ -51,6 +51,8 @@ log = logging.getLogger("chatbrain.ask.agent")
 
 MAX_TOOL_CALLS = 4
 AGENT_TIMEOUT_S = 25.0
+# the last step of a run that ends with no usable answer, so the page says why the keyword answer shows
+NO_USABLE_ANSWER = "The model gave no usable answer"
 SQL_DEADLINE_S = 1.5
 SQL_ROW_CAP = 40
 MAX_SQL_CHARS = 1500
@@ -205,7 +207,8 @@ AGENT_SYSTEM = "\n".join((
     "",
     "Available read-only tools (call up to 4 per question):",
     '1. get_stream_overview: args {"stream_id"?: str, "channel"?: str}',
-    "   Lists streams, activity peaks, viewer_clips (aligned to nearest window_id), stored windows",
+    "   Lists streams (the 10 newest; streams_total and channels_total count all stored ones),",
+    "   activity peaks, viewer_clips (aligned to nearest window_id), stored windows",
     "   (window_id, offset, clock, peak_10s, pace_multiplier, linked_clips, posters, top_emote,",
     "   labels/suggestions, has_text), and coverage_note.",
     '2. top_emotes: args {"stream_id"?: str, "window_id"?: str, "channel"?: str, "limit"?: int (1-30)}',
@@ -491,7 +494,16 @@ def _tool_get_stream_overview(
         if clip_links:
             vc_doc["near_windows"] = clip_links
         target_doc["viewer_clips"] = vc_doc
-    return _fit_overview({"streams": stream_list, "target_stream": target_doc, "windows": win_rows}), []
+    doc = {
+        "streams": stream_list,
+        # the list holds the 10 newest streams; these count every stored one, so "how many streams?"
+        # is never answered from the list's length
+        "streams_total": len(streams),
+        "channels_total": len({s.channel.lower() for s in streams}),
+        "target_stream": target_doc,
+        "windows": win_rows,
+    }
+    return _fit_overview(doc), []
 
 
 def _tool_top_emotes(
@@ -1206,14 +1218,40 @@ def _pause(ev: threading.Event, seconds: float) -> bool:
     return ev.wait(seconds)
 
 
+class _Steps(list):
+    """The run's steps. Each one added is reported to ``on_step`` so the page can show it live."""
+
+    def __init__(self, on_step: Callable[[list[dict[str, Any]]], None] | None) -> None:
+        super().__init__()
+        self._on_step = on_step
+
+    def append(self, item: dict[str, Any]) -> None:
+        super().append(item)
+        self.show()
+
+    def show(self, active: dict[str, Any] | None = None) -> None:
+        """Report the steps so far, plus the one running now (``active``)."""
+        if self._on_step is None:
+            return
+        try:
+            self._on_step([dict(s) for s in self] + ([active] if active else []))
+        except Exception:  # the live view never breaks the run
+            log.exception("agent on_step failed")
+
+
 def run_agent(
     page: Any,
     nr: Any,
     row: dict[str, Any],
     stored: dict[str, Any],
     ev: threading.Event,
+    *,
+    on_step: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> AgentOutcome:
-    """Run the bounded read-only streaming & ReplayForge agent for one stored ask."""
+    """Run the bounded read-only streaming & ReplayForge agent for one stored ask.
+
+    ``on_step`` gets the steps so far each time one is added or starts, for the page's live view.
+    """
     question = (row.get("question") or "").strip()
     if not question:
         return AgentOutcome(status="fallback")
@@ -1303,7 +1341,7 @@ def run_agent(
 
     started = time.monotonic()
     deadline = started + AGENT_TIMEOUT_S
-    steps: list[dict[str, Any]] = []
+    steps = _Steps(on_step)
     if waited_ms is not None:
         steps.append({"text": "Waited for a model to come back", "state": "done", "ms": waited_ms})
     touched: set[str] = set()
@@ -1373,6 +1411,7 @@ def run_agent(
         if action == "answer":
             raw_ans = doc.get("answer")
             if not isinstance(raw_ans, str) or not raw_ans.strip():
+                steps.append({"text": NO_USABLE_ANSWER, "state": "failed", "ms": call_ms})
                 return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
             clean_ans = _sanitize_answer(raw_ans)
             raw_wids = doc.get("window_ids") if isinstance(doc.get("window_ids"), list) else []
@@ -1451,6 +1490,7 @@ def run_agent(
                 if isinstance(why, str) and why.strip()
                 else _default_step_label(tool_name, tool_args)
             )
+            steps.show({"text": step_label, "state": "active"})
             t0 = time.monotonic()
             tool_calls += 1
             tools_used.append(tool_name)
@@ -1469,7 +1509,9 @@ def run_agent(
             t_ms = round((time.monotonic() - t0) * 1000)
             touched.update(used_wids)
             ok_tool = "error" not in res
-            steps.append({"text": step_label, "state": "done" if ok_tool else "failed", "ms": t_ms})
+            # the step's time is the model call that chose the tool plus the tool, so the answer's
+            # "N steps · S s" adds up to about the time the run took
+            steps.append({"text": step_label, "state": "done" if ok_tool else "failed", "ms": call_ms + t_ms})
             log.info("agent step=tool tool=%s ok=%s ms=%d", tool_name[:32], ok_tool, t_ms)
 
             messages.append({"role": "assistant", "content": json.dumps(doc, ensure_ascii=False)})
@@ -1488,6 +1530,8 @@ def run_agent(
 
         # Malformed action or exceeded tool budget without answering
         log.info("agent outcome=bad_action tools=%d", tool_calls)
+        steps.append({"text": NO_USABLE_ANSWER, "state": "failed", "ms": call_ms})
         return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)
 
+    steps.append({"text": NO_USABLE_ANSWER, "state": "failed", "ms": None})
     return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)

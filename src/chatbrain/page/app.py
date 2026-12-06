@@ -76,7 +76,7 @@ from urllib.parse import quote, urlencode
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
@@ -98,6 +98,7 @@ CAUSE_MAX = 300
 LINES_ALL = 14  # a window with at most this many lines shows them all
 LINES_HEAD = 12  # with no evidence line, the lines shown from the anchor on
 EVIDENCE_MAX = 5
+STEP_STATES = ("done", "skipped", "failed", "active")  # a live agent step: active while it runs
 BIN_S = 5  # the chart's bar width in seconds
 TICK_S = 30  # the chart's axis step in seconds
 PAGE_DIR = Path(__file__).parent
@@ -374,6 +375,8 @@ class Page:
         self.show_suggestions = show_suggestions  # opt-in fallback to teacher/ModelGateway suggestions
         self.ask_mode = ask_mode  # "classic" (fixed intents) or "agent" (open-ended streaming/ReplayForge analyst)
         self.agent_limiter = RateLimiter()
+        # an agent run's steps so far, by ask id, while it runs: the page shows them live
+        self.agent_progress: dict[int, list[dict[str, Any]]] = {}
         self.model_lock = threading.Lock()  # one model step (or the preload) at a time
         self.ask_lock = threading.Lock()  # a model step's write and Stop's write
         self.preloader: threading.Thread | None = None
@@ -1255,6 +1258,11 @@ def create_app(
         if not streams:
             return render("home.html", streams=[], channels=[], current=None, made_up=False)
         asked = ask_mod.thread(page, thread) if thread else []
+        if stream is None and asked:
+            # an answer opens on the stream it was asked from, not the newest one
+            asked_from = ask_mod.thread_stream(page, thread)
+            if any(s.stream_id == asked_from for s in streams):
+                stream = asked_from
         current = streams[0] if stream is None else next((s for s in streams if s.stream_id == stream), None)
         if current is None:
             return refused(Refused(404, "No such stream."))
@@ -1398,12 +1406,20 @@ def create_app(
             q = one(form, "q")
             thread_id, window_id, stream_id = one(form, "thread_id"), one(form, "window_id"), one(form, "stream_id")
             tagged_emotes = [e.strip() for e in form.getlist("emote") if isinstance(e, str) and e.strip()][:10]
+            channel = None
+            if stream_id is not None:
+                # like the JSON route: the stream on screen scopes the keyword answer to its channel too
+                found = next((s for s in page.streams(page.now()) if s.stream_id == stream_id), None)
+                if found is None:
+                    raise Refused(404, "No such stream.")
+                channel = found.channel
             thread_id, ask_id = await run_in_threadpool(
                 ask_mod.submit,
                 page,
                 q or "",
                 thread_id=thread_id,
                 window_id=window_id,
+                channel=channel,
                 stream_id=stream_id,
                 tagged_emotes=tagged_emotes or None,
             )
@@ -1432,6 +1448,16 @@ def create_app(
         except Refused as e:
             return refused(e)
         return render("_ask_one.html", x=x)
+
+    @app.get("/ask/{ask_id}/progress")
+    async def ask_progress(ask_id: int) -> Response:
+        """The steps of an agent run still going, for the page's live view; ``running`` false after."""
+        steps = page.agent_progress.get(ask_id)
+        rows = [
+            {"text": str(s.get("text") or ""), "state": s.get("state") if s.get("state") in STEP_STATES else "done"}
+            for s in steps or []
+        ]
+        return JSONResponse({"running": steps is not None, "steps": rows}, headers={"Cache-Control": "no-store"})
 
     @app.post("/ask/{ask_id}/stop")
     async def ask_stop(ask_id: int) -> Response:

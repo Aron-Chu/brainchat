@@ -101,6 +101,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import getpass
 import json
 import os
 import random
@@ -114,7 +115,7 @@ from pathlib import Path
 
 import httpx
 
-from . import assign, expiry, fake, gateway, ingest, narrator, ollama, paths, teacher, vod_export
+from . import assign, expiry, fake, gateway, ingest, keystore, narrator, ollama, paths, teacher, vod_export
 from . import scheme as scheme_module
 from .export_format import ExportRejected, iso, parse_dt, parse_export
 from .lstudio import client as lsclient
@@ -150,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
     now = args.now if getattr(args, "now", None) is not None else datetime.now(timezone.utc)
     if args.name == "gateway-models":
         return _gateway_models(now, args)
+    if args.name == "key":
+        return _key(args)
     if (
         args.name == "export-vod"
         and not args.do_import
@@ -390,6 +393,9 @@ def _parser() -> argparse.ArgumentParser:
         help="also push 10 windows to each demo Label Studio project, then delete them (real data folder only)",
     )  # fmt: skip
     p.set_defaults(command=_demo)
+
+    p = sub.add_parser("key", help="store, check or remove the ModelGateway key in Windows Credential Manager")
+    p.add_argument("action", choices=("set", "status", "clear"), help="set: type it in hidden; never printed")
     return parser
 
 
@@ -841,7 +847,7 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         all_moments = bool(getattr(args, "all_moments", False))
         if getattr(args, "provider", "ollama") == "modelgateway":
             gw = gateway.GatewayNarrator(
-                gateway.api_key_from_env(),
+                gateway.api_key(),
                 model=args.model or "auto",
                 allow_fallback=not getattr(args, "no_fallback", False),
                 transport=_gateway_transport(),
@@ -1109,7 +1115,7 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     elif args.provider == "modelgateway":
         model_spec = args.model or "auto"
         gw = gateway.GatewayNarrator(
-            gateway.api_key_from_env(),
+            gateway.api_key(),
             model=model_spec,
             allow_fallback=not args.no_fallback,
             transport=_gateway_transport(),
@@ -1193,7 +1199,7 @@ def _run_ask_eval(
     if args.provider == "modelgateway":
         model_spec = args.model or "auto"
         nr = gateway.GatewayNarrator(
-            gateway.api_key_from_env(),
+            gateway.api_key(),
             model=model_spec,
             allow_fallback=not args.no_fallback,
             transport=_gateway_transport(),
@@ -1239,8 +1245,33 @@ def _fmt_health_row(item: gateway.RankedModel) -> str:
     )
 
 
+def _key(args: argparse.Namespace) -> int:
+    """``chatbrain key``: the ModelGateway key in Windows Credential Manager. It is never printed."""
+    try:
+        if args.action == "status":
+            src = gateway.key_source()
+            print(f"ModelGateway key: from {src}" if src else "ModelGateway key: not set. Run: uv run chatbrain key set")
+            return 0
+        if args.action == "clear":
+            gone = keystore.delete()
+            print("ModelGateway key: removed from Windows Credential Manager" if gone else "ModelGateway key: none stored")
+            if gateway._env_key():
+                print("MODELGATEWAY_API_KEY is still set in this environment, and BrainChat still uses it.")
+            return 0
+        key = getpass.getpass("ModelGateway key (typed in hidden; Enter stores it): ")
+        keystore.write(key)
+    except (ValueError, OSError) as exc:
+        print(f"key: {exc}")
+        return 1
+    print(f"ModelGateway key: stored in Windows Credential Manager ({keystore.TARGET}).")
+    print("The page and BrainChat's own commands read it from there; restart a running page to use it.")
+    if gateway._env_key():
+        print("MODELGATEWAY_API_KEY is also set in this environment, and it wins while it is.")
+    return 0
+
+
 def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
-    api_key = gateway.api_key_from_env()
+    api_key = gateway.api_key()
     transport = _gateway_transport()
     try:
         ranked, catalog_from_key, health_ok = gateway.inspect_gateway_models(
@@ -1264,7 +1295,7 @@ def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
     if not args.probe:
         return 0
     if not api_key:
-        print("ModelGateway: MODELGATEWAY_API_KEY is not set; set it to run --probe")
+        print("ModelGateway: no key; run uv run chatbrain key set to run --probe")
         return 1
     try:
         results = gateway.probe_recent_models(

@@ -11,7 +11,7 @@ from urllib.parse import unquote
 import pytest
 
 import pagekit
-from chatbrain import expiry
+from chatbrain import expiry, fake
 from chatbrain.ask import query as q_mod
 from chatbrain.export_format import iso, parse_dt
 
@@ -659,3 +659,31 @@ def test_top_emotes_json_api_returns_ranked_emote(world):
     assert body["intent"] == "top_emotes"
     assert "Most used emote across " in body["line"]
     assert body["ids"]
+
+
+def test_an_ask_from_another_streams_page_stays_on_that_stream_and_so_do_its_follow_ups(tmp_path):
+    # 5 Dec agent lab: the form sent stream_id but not its channel, so the keyword answer read the
+    # newest stream, and the answer page (and a suggestion button's follow-up) fell back to it too
+    world = pagekit.build_world(tmp_path, raw=fake.make_export(3, 12, 16, pagekit.NOW, channels=2))
+    c = pagekit.client(world)
+    page = c.app.state.page
+    streams = page.streams(page.now())
+    other = next(s for s in streams if s.channel != streams[0].channel and page.stream_moments(s.stream_id))
+    thread_id, ask_id, loc = post_ask(c, "what were the biggest moments", stream_id=other.stream_id)
+    stored = json.loads(asks(world)[-1]["query_json"])
+    assert stored["query"]["channel"] == [other.channel]
+    assert stored["notes"]["stream_id"] == other.stream_id
+    home = c.get(loc).text
+    assert f'href="/list?stream={other.stream_id}"' in home
+    assert f'name="stream_id" value="{other.stream_id}"' in home
+
+    # a suggestion button sends the thread alone: the follow-up keeps the stream and its channel
+    _t, _id2, loc2 = post_ask(c, "and the funniest", thread_id=thread_id)
+    stored2 = json.loads(asks(world)[-1]["query_json"])
+    assert stored2["notes"]["stream_id"] == other.stream_id
+    assert stored2["query"]["channel"] == [other.channel]
+    assert f'href="/list?stream={other.stream_id}"' in c.get(loc2).text
+
+    r = c.post("/ask", data={"q": "what happened", "stream_id": "no-such-stream"}, headers=ORIGIN)
+    assert r.status_code == 404 and "No such stream." in r.text
+    world.store.close()

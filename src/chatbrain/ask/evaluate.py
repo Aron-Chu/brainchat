@@ -38,7 +38,7 @@ PROBLEM = {
     "old": "Ollama 0.31.2 or newer is needed",
     "missing": "the model is missing; get it with ollama pull",
     "not_loopback": "BrainChat uses Ollama only on this PC (127.0.0.1)",
-    "no_key": "MODELGATEWAY_API_KEY is not set",
+    "no_key": "No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)",
 }
 
 

@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 import pagekit
-from chatbrain import gateway, glossary, ingest
+from chatbrain import fake, gateway, glossary, ingest
 from chatbrain.ask import agent as agent_mod
 from chatbrain.export_format import Clip, DeletionCheck
 from test_ask_page import ORIGIN, post_ask
@@ -469,6 +469,22 @@ def test_overview_shows_viewer_clip_titles_framed_capped_and_defused(world):
     assert "viewer_clips" not in res["target_stream"]
 
 
+def test_overview_counts_every_stream_and_channel_not_just_the_ten_it_lists(tmp_path):
+    # the agent answered "how many streams?" from the list's length (10) when 31 were stored
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=12))
+    page = pagekit.client(w).app.state.page
+    streams = page.streams(page.now())
+    assert len(streams) > 10
+    res, _ = agent_mod._tool_get_stream_overview(page, {}, default_stream_id=None)
+    assert len(res["streams"]) <= 10
+    assert res["streams_total"] == len(streams)
+    assert res["channels_total"] == len({s.channel for s in streams}) > 1
+    long_doc = res | {"windows": [{"window_id": f"w{i}", "kind": "moment", "offset_s": i, "pad": "x" * 400}
+                                  for i in range(400)]}
+    fitted = agent_mod._fit_overview(long_doc)
+    assert fitted["streams_total"] == len(streams)  # the counts survive the shrink that drops the list
+
+
 def test_top_emotes_carry_glossary_hints(world):
     page = pagekit.client(world).app.state.page
     res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new}, default_stream_id=world.new)
@@ -908,5 +924,91 @@ def test_agent_waits_out_a_short_bench_and_answers_with_keywords_during_a_long_o
         _t2, id2, _loc2 = post_ask(c, "what were the biggest moments last stream")
         assert _ask_row(world, id2)[1]["notes"]["model"]["stage"] == "done"
         assert len(paused) == 1
+    finally:
+        nr.close()
+
+
+# --- Live steps on the page ---------------------------------------------------------------------
+
+
+def test_progress_route_shows_a_running_agents_steps_and_running_false_after(world):
+    c = pagekit.client(world)
+    page = c.app.state.page
+    page.agent_progress[7] = [
+        {"text": "Read chat <b>lines</b>", "state": "done", "ms": 12},
+        {"text": "Searching KEKW", "state": "active"},
+        {"text": "odd state", "state": "<script>"},
+    ]
+    r = c.get("/ask/7/progress")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    assert r.json() == {
+        "running": True,
+        "steps": [
+            {"text": "Read chat <b>lines</b>", "state": "done"},  # page.js puts it in as text
+            {"text": "Searching KEKW", "state": "active"},
+            {"text": "odd state", "state": "done"},
+        ],
+    }
+    page.agent_progress.pop(7)
+    assert c.get("/ask/7/progress").json() == {"running": False, "steps": []}
+
+
+def test_agent_steps_show_live_while_it_runs(world, monkeypatch):
+    wid = world.new_moments[0]
+    answer = {"action": "answer", "answer": "Chat laughed hardest in [1].", "window_ids": [wid], "follow_ups": []}
+    live: list[list[dict]] = []
+    holder: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert SECRET_KEY not in req.content.decode("utf-8")  # the key rides in a header, never in what the model reads
+        live.append([dict(s) for s in holder["page"].agent_progress.get(holder["id"], [])])
+        doc = _read_then_answer(json.loads(req.content.decode("utf-8")), wid, answer)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
+
+    real_read = agent_mod._tool_read_window_chat
+
+    def read_and_look(page, args, **kw):
+        live.append([dict(s) for s in page.agent_progress.get(holder["id"], [])])
+        return real_read(page, args, **kw)
+
+    monkeypatch.setattr(agent_mod, "_tool_read_window_chat", read_and_look)
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        holder["page"] = c.app.state.page
+        _t, ask_id, loc = post_ask(c, "Where did chat laugh the most?")
+        holder["id"] = ask_id
+        assert f'data-progress="/ask/{ask_id}/progress"' in c.get(loc).text
+        _run_model(c, ask_id)
+        # the first model call sees no steps; the tool runs with its row active; the next call sees it done
+        assert live[0] == []
+        assert [s["state"] for s in live[1]] == ["active"] and live[1][0]["text"] == "Read chat lines"
+        assert [(s["text"], s["state"]) for s in live[2]] == [("Read chat lines", "done")]
+        assert ask_id not in holder["page"].agent_progress  # gone once the run ends
+        assert c.get(f"/ask/{ask_id}/progress").json() == {"running": False, "steps": []}
+        assert f'data-progress="/ask/{ask_id}/progress"' not in c.get(loc).text
+
+        r = c.post("/api/v1/ask", json={"q": "Where did chat laugh the most?"}, headers={**ORIGIN, "content-type": "application/json"})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["line"] == "Chat laughed hardest in [1]." and data["ids"] == [wid]
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize("bad", [
+    {"action": "answer", "answer": "   ", "window_ids": []},  # an empty answer
+    {"action": "dance"},  # no such action
+])
+def test_a_run_that_ends_with_no_usable_answer_says_so_in_its_last_step(world, bad):
+    wid = world.new_moments[0]
+    nr, _bodies = _scripted_gateway(lambda msgs: _read_then_answer({"messages": msgs}, wid, bad))
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "what were the biggest moments last stream")
+        _run_model(c, ask_id)
+        steps = _ask_row(world, ask_id)[1]["notes"]["agent"]["steps"]
+        assert steps[-1] == {"text": agent_mod.NO_USABLE_ANSWER, "state": "failed", "ms": steps[-1]["ms"]}
+        assert steps[0]["text"] == "Read chat lines"
     finally:
         nr.close()

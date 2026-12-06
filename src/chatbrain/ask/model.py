@@ -116,7 +116,7 @@ def _fix(problem: str | None, model: str) -> tuple[str, str | None, str] | None:
         "old": ("Update Ollama to 0.31.2 or newer.", None, ""),
         "missing": ("Get the model with ", f"ollama pull {model}", "."),
         "not_loopback": ("BrainChat uses Ollama only on this PC (127.0.0.1).", None, ""),
-        "no_key": ("Set ", "MODELGATEWAY_API_KEY", " in your environment and restart the page."),
+        "no_key": ("Store the key once with ", "uv run chatbrain key set", ", then restart the page."),
         "timeout": ("BrainChat asks the model again in half a minute.", None, ""),
     }.get(problem or "")
 
@@ -547,7 +547,19 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
     notes = dict(stored.get("notes") or {})
     q0 = stored["query"]
     ids0 = json.loads(row["result_window_ids_json"])
-    res = agent_mod.run_agent(page, nr, row, stored, ev)
+    progress = getattr(page, "agent_progress", None)
+
+    def on_step(steps: list[dict[str, Any]]) -> None:
+        if progress is not None:
+            progress[row["id"]] = steps
+
+    if progress is not None:
+        progress[row["id"]] = []
+    try:
+        res = agent_mod.run_agent(page, nr, row, stored, ev, on_step=on_step)
+    finally:
+        if progress is not None:
+            progress.pop(row["id"], None)
 
     if res.status == "stopped":
         notes["model"] = {"stage": "done", "read": "stopped"}

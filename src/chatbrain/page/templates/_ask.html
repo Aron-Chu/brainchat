@@ -41,7 +41,7 @@
 
 {% macro article(x) %}
 {% set a = x.answer %}
-<article class="blk" id="a{{ x.id }}"{% if x.pending %} data-model="/ask/{{ x.id }}/model" data-stop="/ask/{{ x.id }}/stop" data-pending="{{ x.pending }}"{% endif %}>
+<article class="blk" id="a{{ x.id }}"{% if x.pending %} data-model="/ask/{{ x.id }}/model" data-stop="/ask/{{ x.id }}/stop" data-pending="{{ x.pending }}"{% if x.pending == 'agent' %} data-progress="/ask/{{ x.id }}/progress"{% endif %}{% endif %}>
 <div class="qr"><p class="q">{{ x.echo }}</p></div>
 <div class="ab">
 {% if a.steps %}

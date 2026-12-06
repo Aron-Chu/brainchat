@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import fake, ingest, narrator
+from . import fake, ingest, keystore, narrator
 from .scheme import Scheme
 from .store import Store
 
@@ -229,11 +229,24 @@ def require_gateway_url(url: str) -> str:
     return url
 
 
-def api_key_from_env() -> str | None:
-    """Return the ModelGateway API key from environment variables, or None."""
+def _env_key() -> str | None:
     raw = os.environ.get("MODELGATEWAY_API_KEY") or os.environ.get("MODEL_GATEWAY_API_KEY") or ""
-    key = raw.strip()
-    return key or None
+    return raw.strip() or None
+
+
+def api_key() -> str | None:
+    """The ModelGateway API key: MODELGATEWAY_API_KEY when set, else the one ``chatbrain key set``
+    stored in Windows Credential Manager (``keystore``), else None."""
+    return _env_key() or keystore.read()
+
+
+def key_source() -> str | None:
+    """Where ``api_key`` finds the key, in words, or None. Never the key itself."""
+    if _env_key():
+        return "the MODELGATEWAY_API_KEY environment variable"
+    if keystore.read():
+        return "Windows Credential Manager"
+    return None
 
 
 def make_client(
@@ -762,7 +775,7 @@ class GatewayNarrator:
         """Raise ``GatewayError`` if key is missing, gateway is unreachable, or no recent models can run."""
         require_gateway_url(self._base_url)
         if not self._api_key:
-            raise GatewayError("MODELGATEWAY_API_KEY is not set")
+            raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
         details = fetch_catalog_details(self._client)
         try:
             health = fetch_public_status(self._client, status_url=self._status_url)
@@ -938,7 +951,7 @@ class GatewayNarrator:
         timeout_s: float | None,
     ) -> tuple[str, dict[str, Any] | None]:
         if not self._api_key:
-            raise GatewayError("MODELGATEWAY_API_KEY is not set")
+            raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
         if stop is not None and stop.is_set():
             log.info("%s stopped ms=0", step)
             raise narrator.Stopped
@@ -1172,7 +1185,7 @@ def probe_recent_models(
     from .ask import query as q_mod
 
     if not api_key:
-        raise GatewayError("MODELGATEWAY_API_KEY is not set")
+        raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
     entries = json.loads(Path(questions_path).read_text(encoding="utf-8"))
     sample = entries[14] if len(entries) > 14 else entries[0]
     question = sample["q"]

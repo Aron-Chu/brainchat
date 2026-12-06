@@ -1,0 +1,113 @@
+"""The ModelGateway key, kept in Windows Credential Manager (5 Dec 2026).
+
+``chatbrain key set`` stores it once, typed in hidden; the page and BrainChat's own commands read it
+in their own process. It never sits in a file, the repo or the data folder, and it goes into one
+place only: the Authorization header of a request to modelgateway.co (``gateway.make_client``). No
+prompt, tool result, log line or page ever holds it, so nothing typed in chat or asked on the page
+can make a model repeat it: the model never sees it.
+
+Credential Manager keeps it encrypted for this Windows user on this PC (not roaming). Any program
+running as this user can still read it, as with an environment variable.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+from ctypes import wintypes
+
+TARGET = "chatbrain/modelgateway"
+_GENERIC = 1  # CRED_TYPE_GENERIC
+_LOCAL_MACHINE = 2  # CRED_PERSIST_LOCAL_MACHINE: this user, this PC, across sign-ins; never roams
+_NOT_FOUND = 1168  # ERROR_NOT_FOUND
+KEY_MAX = 512
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+
+class _Credential(ctypes.Structure):
+    _fields_ = [
+        ("Flags", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+        ("TargetName", wintypes.LPWSTR),
+        ("Comment", wintypes.LPWSTR),
+        ("LastWritten", _FileTime),
+        ("CredentialBlobSize", wintypes.DWORD),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+        ("Persist", wintypes.DWORD),
+        ("AttributeCount", wintypes.DWORD),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", wintypes.LPWSTR),
+        ("UserName", wintypes.LPWSTR),
+    ]
+
+
+def _advapi():
+    if sys.platform != "win32":
+        raise OSError("Windows Credential Manager is only on Windows")
+    lib = ctypes.WinDLL("advapi32", use_last_error=True)
+    lib.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(_Credential))]
+    lib.CredReadW.restype = wintypes.BOOL
+    lib.CredWriteW.argtypes = [ctypes.POINTER(_Credential), wintypes.DWORD]
+    lib.CredWriteW.restype = wintypes.BOOL
+    lib.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    lib.CredDeleteW.restype = wintypes.BOOL
+    lib.CredFree.argtypes = [ctypes.c_void_p]
+    lib.CredFree.restype = None
+    return lib
+
+
+def read() -> str | None:
+    """The stored key, or None when there is none (or this isn't Windows)."""
+    try:
+        lib = _advapi()
+    except OSError:
+        return None
+    found = ctypes.POINTER(_Credential)()
+    if not lib.CredReadW(TARGET, _GENERIC, 0, ctypes.byref(found)):
+        return None
+    try:
+        c = found.contents
+        raw = ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize) if c.CredentialBlobSize else b""
+    finally:
+        lib.CredFree(found)
+    key = raw.decode("utf-16-le", errors="ignore").strip()
+    return key or None
+
+
+def valid(key: str) -> bool:
+    return 0 < len(key) <= KEY_MAX and not any(ch.isspace() for ch in key) and key.isprintable()
+
+
+def write(key: str) -> None:
+    """Store ``key``, replacing any stored one. Raises ValueError for a blank or odd key, OSError on failure."""
+    key = key.strip()
+    if not valid(key):
+        raise ValueError("the key must be 1-512 printable characters with no spaces")
+    lib = _advapi()
+    blob = key.encode("utf-16-le")
+    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    cred = _Credential(
+        Type=_GENERIC,
+        TargetName=TARGET,
+        Comment="BrainChat: ModelGateway API key",
+        CredentialBlobSize=len(blob),
+        CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
+        Persist=_LOCAL_MACHINE,
+        UserName="chatbrain",
+    )
+    if not lib.CredWriteW(ctypes.byref(cred), 0):
+        raise OSError(ctypes.get_last_error(), "Windows Credential Manager refused to store the key")
+
+
+def delete() -> bool:
+    """Remove the stored key. False when there was none."""
+    lib = _advapi()
+    if lib.CredDeleteW(TARGET, _GENERIC, 0):
+        return True
+    err = ctypes.get_last_error()
+    if err == _NOT_FOUND:
+        return False
+    raise OSError(err, "Windows Credential Manager refused to remove the key")

@@ -747,8 +747,59 @@
     el.removeAttribute("aria-busy");
     el.removeAttribute("data-pending");
   }
+  // Agent steps (5 Dec): while an agent step runs, the page asks its data-progress every
+  // PROGRESS_MS for the steps so far and shows them above the waiting row, replacing the last
+  // ones. The model writes the labels, so they go in as text, never as markup.
+  var PROGRESS_MS = 500;
+  var polling = null; // {id, timer}
+  function showProgress(el, steps) {
+    var line = el.querySelector("li.wk");
+    var list = line ? line.parentNode : null;
+    if (!list) return;
+    list.querySelectorAll("li[data-live]").forEach(function (li) { li.remove(); });
+    steps.forEach(function (s) {
+      var li = document.createElement("li");
+      li.className = "sx-row";
+      li.setAttribute("data-s", String(s.state || "done"));
+      li.setAttribute("data-live", "");
+      var icon = document.createElement("i");
+      icon.className = "sx-i";
+      icon.setAttribute("aria-hidden", "true");
+      var label = document.createElement("span");
+      label.className = "sx-l";
+      label.textContent = String(s.text || "");
+      li.appendChild(icon);
+      li.appendChild(label);
+      list.insertBefore(li, line);
+    });
+  }
+  function pollProgress(el) {
+    var url = el.getAttribute("data-progress");
+    if (!url) return;
+    var id = el.id;
+    var busy = false;
+    function ask() {
+      if (busy || !polling || polling.id !== id) return;
+      busy = true;
+      fetch(url, { credentials: "same-origin", cache: "no-store" }).then(function (r) {
+        return r.ok ? r.json() : null;
+      }).then(function (data) {
+        busy = false;
+        var now = blockOf(id);
+        if (!data || !polling || polling.id !== id || !now || !now.hasAttribute("data-pending")) return;
+        if (Array.isArray(data.steps)) showProgress(now, data.steps);
+      }).catch(function () { busy = false; });
+    }
+    polling = { id: id, timer: window.setInterval(ask, PROGRESS_MS) };
+  }
+  function stopPolling(id) {
+    if (!polling || polling.id !== id) return;
+    window.clearInterval(polling.timer);
+    polling = null;
+  }
   function finished(id) {
     if (!running || running.id !== id) return;
+    stopPolling(id);
     window.clearInterval(ticker);
     ticker = null;
     window.clearTimeout(revealing);
@@ -811,6 +862,7 @@
     var ctrl = window.AbortController ? new AbortController() : null;
     running = { id: id, ctrl: ctrl, started: Date.now(), shown: false };
     revealSteps(el, id);
+    pollProgress(el);
     ticker = window.setInterval(function () {
       var now = blockOf(id);
       if (now && running && running.id === id) tick(now, secsOf(running));
@@ -840,6 +892,7 @@
       window.clearTimeout(revealing); // a step stopped before 150 ms never shows its list
       revealing = null;
     }
+    stopPolling(id);
     if (line) {
       var icon = line.querySelector(".sx-i");
       line.setAttribute("data-s", "skipped");

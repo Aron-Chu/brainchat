@@ -500,7 +500,7 @@ def test_page_and_ask_model_with_gateway_narrator(tmp_path: Path) -> None:
             dock_info = ask_model.dock(app_nokey.state.page)
             assert dock_info["banner"] is True
             assert dock_info["fix"] is not None
-            assert "MODELGATEWAY_API_KEY" in (dock_info["fix"][1] or "")
+            assert dock_info["fix"][1] == "uv run chatbrain key set"
         finally:
             nr_nokey.close()
 

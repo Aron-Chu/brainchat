@@ -180,6 +180,14 @@ def submit(
     last = earlier[-1] if earlier else None
     previous = json.loads(last["query_json"])["query"] if last else None
     previous_ids = json.loads(last["result_window_ids_json"]) if last else []
+    if last is not None and stream_id is None and window_id is None:
+        # a follow-up stays on the stream its thread was asked from (a suggestion button sends the
+        # thread alone)
+        last_notes = json.loads(last["query_json"]).get("notes") or {}
+        if isinstance(last_notes.get("stream_id"), str):
+            stream_id = last_notes["stream_id"]
+        if channel is None and isinstance(last_notes.get("stream_channel"), str):
+            channel = last_notes["stream_channel"]
 
     agent_mode = getattr(page, "ask_mode", "classic") == "agent" and page.narrator is not None
     if agent_mode:
@@ -406,6 +414,15 @@ def _asked(page: Any, row: dict[str, Any], clock: Callable[[Any], str] | None = 
 def thread(page: Any, thread_id: str) -> list[Asked]:
     """The thread's live asks, oldest first, each re-run now."""
     return [_asked(page, row) for row in page.store.asks_in_thread(thread_id, page.now())]
+
+
+def thread_stream(page: Any, thread_id: str) -> str | None:
+    """The stream the thread's newest ask was asked from, or None (a Moment's or a stream-less ask)."""
+    for row in reversed(page.store.asks_in_thread(thread_id, page.now())):
+        sid = (json.loads(row["query_json"]).get("notes") or {}).get("stream_id")
+        if isinstance(sid, str):
+            return sid
+    return None
 
 
 def one(page: Any, ask_id: int, *, clock: Callable[[Any], str] | None = None) -> Asked:

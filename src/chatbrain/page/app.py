@@ -2,7 +2,9 @@
 
 FastAPI with Jinja templates, served by uvicorn on ``127.0.0.1:14612`` only (``serve``
 refuses any other host, and the app answers only to the Host names ``127.0.0.1`` and
-``localhost``). It makes no outbound requests: fonts, CSS and JS come from ``static/``.
+``localhost``). It makes no outbound requests: fonts, CSS and JS come from ``static/``. The one
+exception is off by default: with ``CHATBRAIN_ACCOUNTS=1`` the sign-in routes (``account_api``)
+call Twitch, Kick and StreamPulse for the viewer's sign-ins and channel list (``chatbrain.accounts``).
 
 Routes:
 
@@ -1150,6 +1152,7 @@ def create_app(
     cpu_captions: bool = False,
     show_suggestions: bool = False,
     ask_mode: str = "classic",
+    accounts: Any = None,
 ) -> FastAPI:
     """The page over ``store``. Page start (expiry, then the rung-0 backfill) runs here, before
     the app is returned; ``hourly`` starts the thread that repeats both every hour while it runs.
@@ -1157,7 +1160,11 @@ def create_app(
     ``narrator`` (``narrator.Narrator``) adds the local model steps to asking; None keeps the
     keyword path alone. Building the app asks Ollama nothing: the model is preloaded once, in the
     background, when the server starts. ``cpu_captions`` keeps captions on while the model runs
-    on the CPU."""
+    on the CPU.
+
+    ``accounts`` (``accounts.service.Accounts``) adds the sign-in routes and keeps the channel list
+    fresh hourly; None builds one from the environment when ``CHATBRAIN_ACCOUNTS=1`` and otherwise
+    leaves the routes out."""
     from .. import ask as ask_mod  # here, not at the top: ``ask`` builds on this module
     from ..ask import model as model_mod
     from ..ask import query as q_mod
@@ -1175,12 +1182,23 @@ def create_app(
         ask_mode=ask_mode,
     )
     page.maintain()
+    if accounts is None:
+        from .. import accounts as accounts_pkg
+
+        if accounts_pkg.enabled():
+            from ..accounts.service import Accounts
+
+            accounts = Accounts.from_env(store, page.now)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         stop = threading.Event()
         if hourly:
-            threading.Thread(target=_hourly, args=(page, stop), name="chatbrain-page-hourly", daemon=True).start()
+            threading.Thread(
+                target=_hourly, args=(page, stop, accounts), name="chatbrain-page-hourly", daemon=True
+            ).start()
+            if accounts is not None:  # validate and re-read the channel lists once at start, off the request path
+                threading.Thread(target=accounts.hourly, name="chatbrain-accounts-start", daemon=True).start()
         if page.narrator is not None and page.preloader is None:  # once per app, not per start
             page.preloader = threading.Thread(target=_preload, args=(page,), name="chatbrain-page-preload", daemon=True)
             page.preloader.start()
@@ -1191,6 +1209,7 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.page = page
+    app.state.accounts = accounts
     env = Environment(
         loader=FileSystemLoader(PAGE_DIR / "templates"),
         autoescape=select_autoescape(["html"]),
@@ -1470,6 +1489,10 @@ def create_app(
     from . import api as api_mod  # the JSON routes Studio reads (numbers and labels only)
 
     api_mod.add_routes(app, page)
+    if accounts is not None:
+        from . import account_api  # the sign-in routes, there only when accounts are on
+
+        account_api.add_routes(app, page, accounts, render)
     return app
 
 
@@ -1486,12 +1509,14 @@ def _preload(page: Page) -> None:
         print(f"page: model preload failed ({type(e).__name__})", file=sys.stderr)
 
 
-def _hourly(page: Page, stop: threading.Event) -> None:
+def _hourly(page: Page, stop: threading.Event, accounts: Any = None) -> None:
     while not stop.wait(HOURLY_S):
         try:
             page.maintain()
         except Exception as e:  # keep serving; the next hour tries again
             print(f"page: hourly expiry and backfill failed ({type(e).__name__})", file=sys.stderr)
+        if accounts is not None:
+            accounts.hourly()  # Twitch asks apps to validate tokens hourly; it catches its own errors
 
 
 def _by_channel(streams: list[Stream]) -> list[tuple[str, list[Stream]]]:

@@ -59,22 +59,61 @@ def _advapi():
     return lib
 
 
-def read() -> str | None:
-    """The stored key, or None when there is none (or this isn't Windows)."""
+BLOB_MAX = 2560  # CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes
+
+
+def read_secret(target: str, *, encoding: str = "utf-16-le") -> str | None:
+    """The text stored under ``target``, or None when there is none (or this isn't Windows)."""
     try:
         lib = _advapi()
     except OSError:
         return None
     found = ctypes.POINTER(_Credential)()
-    if not lib.CredReadW(TARGET, _GENERIC, 0, ctypes.byref(found)):
+    if not lib.CredReadW(target, _GENERIC, 0, ctypes.byref(found)):
         return None
     try:
         c = found.contents
         raw = ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize) if c.CredentialBlobSize else b""
     finally:
         lib.CredFree(found)
-    key = raw.decode("utf-16-le", errors="ignore").strip()
-    return key or None
+    text = raw.decode(encoding, errors="ignore").strip()
+    return text or None
+
+
+def write_secret(target: str, text: str, comment: str, *, encoding: str = "utf-16-le") -> None:
+    """Store ``text`` under ``target``, replacing what was there. OSError on failure or when too long."""
+    blob = text.encode(encoding)
+    if not blob or len(blob) > BLOB_MAX:
+        raise OSError(f"Windows Credential Manager holds 1-{BLOB_MAX} bytes per entry")
+    lib = _advapi()
+    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    cred = _Credential(
+        Type=_GENERIC,
+        TargetName=target,
+        Comment=comment,
+        CredentialBlobSize=len(blob),
+        CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
+        Persist=_LOCAL_MACHINE,
+        UserName="chatbrain",
+    )
+    if not lib.CredWriteW(ctypes.byref(cred), 0):
+        raise OSError(ctypes.get_last_error(), "Windows Credential Manager refused to store the entry")
+
+
+def delete_secret(target: str) -> bool:
+    """Remove what is stored under ``target``. False when there was nothing."""
+    lib = _advapi()
+    if lib.CredDeleteW(target, _GENERIC, 0):
+        return True
+    err = ctypes.get_last_error()
+    if err == _NOT_FOUND:
+        return False
+    raise OSError(err, "Windows Credential Manager refused to remove the entry")
+
+
+def read() -> str | None:
+    """The stored key, or None when there is none (or this isn't Windows)."""
+    return read_secret(TARGET)
 
 
 def valid(key: str) -> bool:
@@ -86,28 +125,9 @@ def write(key: str) -> None:
     key = key.strip()
     if not valid(key):
         raise ValueError("the key must be 1-512 printable characters with no spaces")
-    lib = _advapi()
-    blob = key.encode("utf-16-le")
-    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
-    cred = _Credential(
-        Type=_GENERIC,
-        TargetName=TARGET,
-        Comment="BrainChat: ModelGateway API key",
-        CredentialBlobSize=len(blob),
-        CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
-        Persist=_LOCAL_MACHINE,
-        UserName="chatbrain",
-    )
-    if not lib.CredWriteW(ctypes.byref(cred), 0):
-        raise OSError(ctypes.get_last_error(), "Windows Credential Manager refused to store the key")
+    write_secret(TARGET, key, "BrainChat: ModelGateway API key")
 
 
 def delete() -> bool:
     """Remove the stored key. False when there was none."""
-    lib = _advapi()
-    if lib.CredDeleteW(TARGET, _GENERIC, 0):
-        return True
-    err = ctypes.get_last_error()
-    if err == _NOT_FOUND:
-        return False
-    raise OSError(err, "Windows Credential Manager refused to remove the key")
+    return delete_secret(TARGET)

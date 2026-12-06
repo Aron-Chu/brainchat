@@ -1,6 +1,7 @@
 """The ``chatbrain`` command: ``import``, ``deletions``, ``window-list``, ``expire``,
 ``assign``, ``repeats``, ``pick-rare``, ``ls-setup``, ``ls-push``, ``ls-pull``, ``suggest``,
-``train``, ``page``, ``ask-eval`` and ``demo``.
+``train``, ``page``, ``ask-eval``, ``demo`` and ``account`` (sign-ins, off unless
+``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``).
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -153,6 +154,10 @@ def main(argv: list[str] | None = None) -> int:
         return _gateway_models(now, args)
     if args.name == "key":
         return _key(args)
+    if args.name == "account" and args.action == "kick-secret":
+        from .accounts import commands as account_commands  # no store: like ``key``
+
+        return account_commands.kick_secret(args.target)
     if (
         args.name == "export-vod"
         and not args.do_import
@@ -396,6 +401,15 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("key", help="store, check or remove the ModelGateway key in Windows Credential Manager")
     p.add_argument("action", choices=("set", "status", "clear"), help="set: type it in hidden; never printed")
+
+    p = sub.add_parser(
+        "account", help="sign in with Twitch or Kick, or link StreamPulse (off unless CHATBRAIN_ACCOUNTS=1)"
+    )
+    p.add_argument("action", choices=("status", "signin", "signout", "sync", "link", "kick-secret"))
+    p.add_argument(
+        "target", nargs="?", metavar="WHICH", help="twitch, kick or streampulse; for kick-secret: set or clear"
+    )
+    p.set_defaults(command=_account)
     return parser
 
 
@@ -1243,6 +1257,14 @@ def _fmt_health_row(item: gateway.RankedModel) -> str:
         f"  {item.model_id:<22} {state:<20} {h.status}({h.green_bars}/3)"
         f"  24h={ok_pct:<6}  lat={lat:<5}  tps={tps:<4}{price_part}{err}"
     )
+
+
+def _account(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    """``chatbrain account``: the sign-ins (``chatbrain.accounts``). Status and counts only."""
+    from .accounts import commands as account_commands
+
+    _run_expiry(store, data, now, args.ls)
+    return account_commands.run(store, args.action, args.target)
 
 
 def _key(args: argparse.Namespace) -> int:

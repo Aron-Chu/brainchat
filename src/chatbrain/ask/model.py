@@ -124,14 +124,17 @@ def _fix(problem: str | None, model: str, entry: Provider | None) -> tuple[str, 
 
 
 LOC_LOCAL = "Runs on this PC. Numbers come from stored labels and counts."
+# The most an ask can send in either ask mode: the agent picks chat lines with its tools (no fixed
+# cap), and a classic caption sends up to ``EVIDENCE_MAX`` lines.
 LOC_HOSTED = (
-    "Uses {label} ({site}): sends your question, and up to 5 chat lines (no names) per caption."
-    " Numbers come from stored labels and counts."
+    "Uses {label} ({site}). Asking sends your question and the chat lines BrainChat picks for it, with"
+    " speakers as s1… and never usernames; a caption sends up to {cap} lines."
 )
-LOC_HOSTED_AGENT = (
-    "Uses {label} ({site}): streaming & ReplayForge chat analyst. Sends your question and anonymized"
-    " chat excerpts (s1…; never usernames)."
-)
+
+
+def _loc_hosted(entry: Provider) -> str:
+    loc = LOC_HOSTED.format(label=entry.label, site=entry.site, cap=nar.EVIDENCE_MAX)
+    return f"{loc} {entry.routing_note}" if entry.routing_note else loc
 
 
 def _provider(nr: Any) -> str:
@@ -149,11 +152,7 @@ def dock(page: Any) -> dict[str, Any]:
     nr = page.narrator
     prov = _provider(nr)
     entry = providers.hosted(nr)
-    is_agent = getattr(page, "ask_mode", "classic") == "agent"
-    if entry is not None:
-        loc = (LOC_HOSTED_AGENT if is_agent else LOC_HOSTED).format(label=entry.label, site=entry.site)
-    else:
-        loc = LOC_LOCAL
+    loc = _loc_hosted(entry) if entry is not None else LOC_LOCAL
     if nr is None:  # ``page --no-model``: 10b's banner
         return {"banner": True, "head": HEAD_OFF, "body": BODY, "fix": None, "slow": None, "provider": prov, "loc": loc}
     st = nr.state()

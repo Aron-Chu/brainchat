@@ -92,7 +92,9 @@ def test_agent_multi_step_tool_loop_html_and_api(world):
     try:
         c = _agent_client(world, nr)
         home = c.get("/").text
-        assert "streaming &amp; ReplayForge chat analyst" in home
+        # agent mode states the same most-it-can-send line as classic mode
+        assert "Asking sends your question and the chat lines BrainChat picks for it" in home
+        assert "one of its marketplace sellers" in home
 
         thread_id, ask_id, _loc = post_ask(c, "What was the most used emote and best clip moment?")
         article = _run_model(c, ask_id)

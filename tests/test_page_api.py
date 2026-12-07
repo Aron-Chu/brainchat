@@ -445,7 +445,11 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             assert world_json["model_provider"] == "modelgateway"
             assert world_json["model_provider_label"] == "ModelGateway"
             home_html = c.get("/").text
-            assert "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption." in home_html
+            assert (
+                "Uses ModelGateway (modelgateway.co). Asking sends your question and the chat lines BrainChat picks"
+                " for it, with speakers as s1… and never usernames; a caption sends up to 5 lines."
+                " ModelGateway passes each request to one of its marketplace sellers."
+            ) in home_html
             assert "Runs on this PC." not in home_html
 
             r = ask(c, {"q": "What happened at 1:42:00?", "stream_id": "cap-s1"}).json()

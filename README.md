@@ -15,9 +15,13 @@ All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or loc
   ModelGateway (`https://www.modelgateway.co`), and to no other hosted AI service:
   - `suggest --provider modelgateway`: sends each window's chat lines (speakers
     rewritten as `s1`…, never real names or IDs) and counts.
-  - `page --provider modelgateway`: sends the typed question (plus query schema and
-    previous-row refs, no chat text) to refine filters, and up to 5 evidence chat lines
-    (no speakers) plus numbered facts for each caption.
+  - `page --provider modelgateway`: asking sends your question and the chat lines
+    BrainChat picks for it, with speakers as `s1`… and never usernames; a caption sends
+    up to 5 lines.
+  - Either way, ModelGateway passes each request to one of its marketplace sellers: its
+    routing docs say apps "request a model, not a seller", and a weighted lottery among
+    sellers picks the route. No ModelGateway privacy policy or terms page was found (its
+    `/privacy` returned 404 on 6 Dec 2026).
   - `export-vod <VOD>`: reads public Twitch VOD metadata and chat from
     `https://gql.twitch.tv/gql` (plus optional 7TV/BTTV/FFZ emote catalogs unless
     `--no-third-party-emotes` is set; `--from-json` makes no network calls).
@@ -182,10 +186,11 @@ to private design notes that are not part of this repo.
    uv run chatbrain ask-eval [--provider modelgateway]    # how well the model reads the 60 test questions
    ```
 
-   With `page --provider modelgateway` (requires `MODELGATEWAY_API_KEY`, owner-only on real
-   chat), Step 1 sends your question, query schema and previous-row refs (no chat text) to
-   `https://www.modelgateway.co`, and Step 2 sends numbered facts plus up to 5 evidence chat
-   lines (no speakers) for each caption. `--show-suggestions` lets the page and `/api/v1`
+   With `page --provider modelgateway` (store the key once with `uv run chatbrain key set`,
+   or set `MODELGATEWAY_API_KEY`; owner-only on real chat), asking sends your question and
+   the chat lines BrainChat picks for it to `https://www.modelgateway.co`, with speakers as
+   `s1`… and never usernames; a caption sends up to 5 lines. ModelGateway passes each
+   request to one of its marketplace sellers. `--show-suggestions` lets the page and `/api/v1`
    Studio bridge display stored teacher suggestions where no owner label or local model exists.
 
 8. Run the whole loop on made-up chat:
@@ -251,7 +256,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/train.py`: rungs 0-1: the dataset, grouped splits, one head per question, thresholds, reports and evidence.
 - `src/chatbrain/manifest.py`: model files and manifests, retiring, which model answers each question, and stored predictions.
 - `src/chatbrain/page/shown.py`: what the page shows per question: the owner's latest label, else the answering model's prediction at or over its threshold, else "not sure" with a reason; the rung-0 backfill.
-- `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (numbers and labels only, stream-offset times).
+- `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (stream-offset times; the world route is numbers and labels only, and the ask route's written answer can quote chat with speakers as `s1`…).
 - `src/chatbrain/accounts/`, `src/chatbrain/page/account_api.py`: Twitch and Kick sign-in and the StreamPulse link, off unless `CHATBRAIN_ACCOUNTS=1`; see `docs/accounts.md`.
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.

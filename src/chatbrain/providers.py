@@ -45,6 +45,7 @@ class Provider:
     key_target: str  # its key's entry name in Windows Credential Manager
     key_env: tuple[str, ...] = ()  # environment variables that win over the stored key, first first
     status_url: str | None = None  # a public 24h per-model health feed in ModelGateway's format
+    routing_note: str | None = None  # who else may see a request, for the page's privacy line
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.name) or self.name in _RESERVED:
@@ -75,6 +76,7 @@ MODELGATEWAY = Provider(
     key_target="chatbrain/modelgateway",
     key_env=("MODELGATEWAY_API_KEY", "MODEL_GATEWAY_API_KEY"),
     status_url="https://www.modelgateway.co/api/perf-metrics/summary",
+    routing_note="ModelGateway passes each request to one of its marketplace sellers.",
 )
 
 DEFAULT = MODELGATEWAY.name

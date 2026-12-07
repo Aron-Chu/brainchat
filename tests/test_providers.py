@@ -192,7 +192,8 @@ def test_the_page_and_studio_name_the_provider_from_its_entry(fake_registry, tmp
         world_json = c.get("/api/v1/world").json()
         assert world_json["model_provider"] == "fakeprov" and world_json["model_provider_label"] == "FakeProv"
         home = c.get("/").text
-        assert "Uses FakeProv (api.fakeprov.test): sends your question" in home and "ModelGateway" not in home
+        assert "Uses FakeProv (api.fakeprov.test). Asking sends your question" in home and "ModelGateway" not in home
+        assert "marketplace sellers" not in home  # a routing note belongs to its own entry
 
         _, ask_id, _ = post_ask(c, "what made chat laugh the most")
         reply["read"] = q_mod.blank() | {"intent": "top_moments", "doing": ["laughing"], "aimed": ["streamer"]}

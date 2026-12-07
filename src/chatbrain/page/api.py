@@ -2,7 +2,8 @@
 
 Studio (the design lab's React page) can draw its timeline and answer from this engine instead of
 its fixtures. Both routes sit on the same server as the page (``127.0.0.1:14612``, the same Host
-check and the same guard against posts from another site), and return numbers and labels only:
+check and the same guard against posts from another site). The world route returns numbers and
+labels only; the ask route also returns the written answer, which can quote chat (speakers as ``s1``…):
 
 - ``GET /api/v1/world``: every stream with its people-chatting counts per 10 s (``null`` where a
   bin was not recorded; no list at all when the counts are missing or expired) and its Moments

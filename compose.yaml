@@ -10,11 +10,18 @@
 #
 # Telemetry is off: usage analytics, the version check and Sentry error reports
 # (Label Studio 1.23 defaults both Sentry DSNs to Heartex's Sentry; empty turns them off).
+#
+# Hardening: the image is pinned by digest (the 1.23.2 multi-arch index, resolved with
+# `docker buildx imagetools inspect heartexlabs/label-studio:1.23.2` on 6 Dec 2026), so a
+# re-pushed tag can't change what runs. The image runs as user 1001 and listens on 8080,
+# so it needs no Linux capability: all are dropped, none added back, and no process can
+# gain privileges. `internal: true` is not used: Docker publishes no port from a network
+# with no outside access, so 127.0.0.1:14610 would stop working.
 name: chatbrain
 
 services:
   chatbrain-ls:
-    image: heartexlabs/label-studio:1.23.2
+    image: heartexlabs/label-studio:1.23.2@sha256:afcc516a22775a39d0d66f4c2ddc95d01be3e3d3862b21fcf4f9de34b4ad4e12
     ports:
       - "127.0.0.1:14610:8080"
     volumes:
@@ -28,4 +35,6 @@ services:
       SENTRY_DSN: ""
       LABEL_STUDIO_FRONTEND_SENTRY_DSN: ""
       FRONTEND_SENTRY_DSN: ""
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: "no"

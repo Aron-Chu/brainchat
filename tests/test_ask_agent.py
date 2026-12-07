@@ -623,6 +623,58 @@ def test_agent_answers_a_cross_channel_question_from_compare_streams(tmp_path):
         w.store.close()
 
 
+def test_the_overview_and_prompt_no_longer_ask_for_a_coverage_hedge_on_every_answer(world):
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_get_stream_overview(page, {}, default_stream_id=world.new)
+    target = res["target_stream"]
+    assert "transcript" not in target["coverage_note"].lower() and target["speech_transcripts"] == "not loaded"
+    assert "state that clearly" not in agent_mod.AGENT_SYSTEM
+    assert "Say so only when the answer depends on what the streamer" in agent_mod.AGENT_SYSTEM
+    assert "- Answer in ONE plain sentence. Add sentences" in agent_mod.AGENT_SYSTEM
+
+
+_HEDGE = "Speech transcripts are not loaded, so I can't say what the streamer said."
+_PARTIAL = "These stored windows cover only part of the stream."
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "shown"),
+    [
+        ("What made chat laugh?", f"Chat laughed at the fall [1]. {_HEDGE}", "Chat laughed at the fall [1]."),
+        ("What emote won?", f"KEKW led with 140 uses. {_PARTIAL}", "KEKW led with 140 uses."),
+        ("What made chat laugh?", _HEDGE, _HEDGE),  # the hedge is the whole answer
+        ("What did the streamer say at 32:05?", f"Chat spammed KEKW [1]. {_HEDGE}", f"Chat spammed KEKW [1]. {_HEDGE}"),
+        ("Why did chat spam KEKW?", f"Chat laughed [1]. {_HEDGE}", f"Chat laughed [1]. {_HEDGE}"),
+        ("Do you have the full chat log?", f"No. {_PARTIAL}", f"No. {_PARTIAL}"),
+        ("What were the biggest moments?", "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3].",
+         "First 32:05 [1]. Then 45:10 [2]."),
+        ("List the biggest moments", "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3].",
+         "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3]."),
+        ("How hyped was chat?", "Very, at 3.4x the median, e.g. at 32:05 [1].", "Very, at 3.4x the median, e.g. at 32:05 [1]."),
+        ("What made chat laugh?", "Chat laughed, and no speech was loaded [1].", "Chat laughed, and no speech was loaded [1]."),
+    ],
+)  # fmt: skip
+def test_plain_answers_drop_unneeded_hedges_and_stay_short(question, answer, shown):
+    assert agent_mod.tidy_answer(answer, question) == shown
+
+
+def test_agent_answer_shows_without_the_hedge_the_question_did_not_need(world):
+    wid = world.new_moments[0]
+    nr, _bodies = _scripted_gateway(lambda msgs: _read_then_answer(
+        {"messages": msgs}, wid,
+        {"action": "answer", "answer": f"Chat laughed hardest in this Moment [1]. {_HEDGE} {_PARTIAL}",
+         "window_ids": [wid], "follow_ups": []},
+    ))  # fmt: skip
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "What made chat laugh the most?")
+        article = _run_model(c, ask_id)
+        assert "Chat laughed hardest in this Moment" in article
+        assert "transcripts" not in article and "only part of the stream" not in article
+    finally:
+        nr.close()
+
+
 def test_top_emotes_carry_glossary_hints(world):
     page = pagekit.client(world).app.state.page
     res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new}, default_stream_id=world.new)

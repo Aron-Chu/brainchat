@@ -189,8 +189,9 @@ AGENT_SYSTEM = "\n".join((
     "  reactions — give the most direct, useful answer for the streamer or clipper.",
     "- Pull real data using the read-only tools before answering. Ground EVERY count, emote name,",
     "  timestamp, and claim in tool outputs from this turn. Never fabricate numbers or quotes.",
-    "- If stored windows cover only part of the stream (e.g. peak Moments + calm windows) or if",
-    "  broadcaster audio/speech transcripts are not loaded, state that clearly in one short phrase.",
+    "- Speech transcripts are not loaded. Say so only when the answer depends on what the streamer",
+    "  said or what happened on screen and chat doesn't show it. Say the stored windows cover only",
+    "  part of the stream only when the question is about the whole stream (totals, the full log).",
     "- If user_ctx includes tagged_emotes, the user explicitly tagged those exact emotes via",
     "  autocomplete (7TV/BTTV/FFZ/Twitch/etc.) — prioritize analyzing them with",
     "  search_chat(emote=...) and top_emotes.",
@@ -206,9 +207,9 @@ AGENT_SYSTEM = "\n".join((
     "  for that channel, answer just that in one sentence; never answer from another channel's stream.",
     "- When citing a Moment's time, include the stream offset (e.g. 32:05) and, when helpful, the",
     "  card's local clock time (e.g. 17:15:40) so timestamps match what the user sees.",
-    "- Answer in ONE plain sentence by default (two at most). Add bullets, tables, or quoted chat",
-    "  lines only when the user asks for them. Cite stored windows inline as [1], [2] matching the",
-    "  1-based order of window_ids in your JSON response.",
+    "- Answer in ONE plain sentence. Add sentences, bullets, tables, or quoted chat lines only when",
+    "  the user asks for them (a list, a table, quotes, details, a breakdown). Cite stored windows",
+    "  inline as [1], [2] matching the 1-based order of window_ids in your JSON response.",
     "- Every number, timestamp, quote, and cited window_id in your answer must appear in this",
     "  turn's tool results or the user's question (use quotation marks only for verbatim chat",
     "  or viewer-clip text, not for newly suggested clip titles). BrainChat checks and rejects",
@@ -505,7 +506,7 @@ def _tool_get_stream_overview(
     coverage_note = (
         f"Stored windows: {len(ms)} total ({sum(1 for m in ms if m.win.kind == 'moment')} Moments,"
         f" {sum(1 for m in ms if m.win.kind != 'moment')} ordinary; ~{covered_min} min of {total_min} min stream,"
-        f" {kept_n} with chat text kept). Broadcaster audio/speech transcripts are not loaded."
+        f" {kept_n} with chat text kept)."
     )
     target_doc: dict[str, Any] = {
         "stream_id": target.stream_id,
@@ -513,6 +514,7 @@ def _tool_get_stream_overview(
         "title": act.title if act is not None else None,
         "duration_s": dur_s,
         "coverage_note": coverage_note,
+        "speech_transcripts": "not loaded",
         "activity": activity_summary,
     }
     if clips:
@@ -1319,6 +1321,53 @@ def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
     return history[-2:]
 
 
+# What a plain answer may hold: two sentences, and a "no transcripts" or "only stored windows" line
+# only when the question needs it (the model adds one to most answers otherwise).
+MAX_PLAIN_SENTENCES = 2
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“\[(])")
+_DETAIL_ASK = re.compile(
+    r"\b(?:list|table|bullets?|quotes?|quoting|lines|details?|detailed|breakdown|break\s+down|explain|elaborate"
+    r"|summar(?:y|ize|ise)|walk\s+me\s+through|step\s+by\s+step|timeline|more)\b",
+    re.IGNORECASE,
+)
+_SPEECH_ASK = re.compile(
+    r"\b(?:say|said|says|saying|speech|spoke|speak\w*|talk\w*|voice|audio|mic|microphone|transcripts?|screen"
+    r"|happen\w*|why|win|won|lose|lost|die|died|death|beat|outcome)\b",
+    re.IGNORECASE,
+)
+_COVERAGE_ASK = re.compile(r"\b(?:full|whole|entire|complete|every|coverage|stored|missing|log)\b|100%", re.IGNORECASE)
+_SPEECH_HEDGE = re.compile(r"\b(?:transcripts?|speech|audio|voice|mic)\b", re.IGNORECASE)
+_NEGATED = re.compile(
+    r"\b(?:not|no|isn't|aren't|wasn't|weren't|unavailable|missing|without|can't|cannot)\b|n't\b", re.IGNORECASE
+)
+_COVERAGE_HEDGE = re.compile(
+    r"\b(?:only\s+cover\w*|cover\w*\s+only|part\s+of\s+the\s+(?:stream|broadcast|vod)|partial"
+    r"|not\s+the\s+(?:full|whole|entire)|(?:don't|doesn't|do\s+not|does\s+not)\s+cover)\b",
+    re.IGNORECASE,
+)
+
+
+def _hedge_only(sentence: str, question: str) -> bool:
+    """A sentence that only says what isn't loaded, which this question doesn't depend on."""
+    if _CITE_RE.search(sentence):
+        return False  # a cited sentence carries a finding
+    if _SPEECH_HEDGE.search(sentence) and _NEGATED.search(sentence):
+        return not _SPEECH_ASK.search(question)
+    if _COVERAGE_HEDGE.search(sentence) and re.search(r"\b(?:windows?|stored)\b", sentence, re.IGNORECASE):
+        return not _COVERAGE_ASK.search(question)
+    return False
+
+
+def tidy_answer(answer: str, question: str) -> str:
+    """The answer without hedges the question doesn't need, at most two sentences unless the
+    question asks for more (a list, quotes, details). Only drops sentences, so it stays grounded."""
+    if _DETAIL_ASK.search(question):
+        return answer
+    parts = [p for p in _SENTENCE_END.split(answer.strip()) if p]
+    kept = [p for p in parts if not _hedge_only(p, question)] or parts
+    return " ".join(kept[:MAX_PLAIN_SENTENCES])
+
+
 def _sanitize_answer(text: str) -> str:
     cleaned = _CTRL_RE.sub("", text).strip()
     cleaned = _RAW_AT_RE.sub("@someone", cleaned)
@@ -1573,6 +1622,7 @@ def run_agent(
                     status="fallback", reason="ungrounded", steps=steps, tools_used=tools_used,
                     corrections=MAX_CORRECTIONS - corrections_left,
                 )  # fmt: skip
+            clean_ans = tidy_answer(clean_ans, question)
             cited = valid_citations(raw_wids, ev_text, page.exists)
             raw_fus = doc.get("follow_ups") if isinstance(doc.get("follow_ups"), list) else []
             follow_ups: list[str] = []

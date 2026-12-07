@@ -1,7 +1,8 @@
 """The ``chatbrain`` command: ``import``, ``deletions``, ``window-list``, ``expire``,
 ``assign``, ``repeats``, ``pick-rare``, ``ls-setup``, ``ls-push``, ``ls-pull``, ``suggest``,
-``train``, ``page``, ``ask-eval``, ``demo`` and ``account`` (sign-ins, off unless
-``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``).
+``train``, ``page``, ``ask-eval``, ``demo``, ``account`` (sign-ins, off unless
+``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``) and ``picks`` (the
+ReplayForge pick bridge; see ``chatbrain.picks.commands``).
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -103,6 +104,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import getpass
+import hashlib
 import json
 import os
 import random
@@ -122,6 +124,9 @@ from .export_format import ExportRejected, iso, parse_dt, parse_export
 from .lstudio import client as lsclient
 from .lstudio import config as lsconfig
 from .lstudio import sync
+from .picks import commands as picks_commands
+from .picks import outbox as picks_outbox
+from .picks import replayforge as picks_replayforge
 from .store import Store
 
 DB_NAME = "cb.db"
@@ -424,6 +429,17 @@ def _parser() -> argparse.ArgumentParser:
         "target", nargs="?", metavar="WHICH", help="twitch, kick or streampulse; for kick-secret: set or clear"
     )
     p.set_defaults(command=_account)
+
+    p = sub.add_parser(
+        "picks",
+        help="ReplayForge picks: preview, send, results, status, channel NAME on|off, channels, link, unlink"
+        f" (send, results and link need {picks_replayforge.API_ENV})",
+    )
+    p.add_argument("action", choices=picks_commands.ACTIONS)
+    p.add_argument("target", nargs="*", metavar="ARG", help="for channel: a channel login, then on or off")
+    p.add_argument("--vod", metavar="ID", help="preview: only this VOD")
+    p.add_argument("--now", type=_aware_datetime, metavar="ISO", help="clock for this run, with an explicit offset")
+    p.set_defaults(command=_picks)
     return parser
 
 
@@ -1279,6 +1295,11 @@ def _fmt_health_row(item: gateway.RankedModel) -> str:
     )
 
 
+def _picks(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    _run_expiry(store, data, now, args.ls)
+    return picks_commands.run(store, data, now, args)
+
+
 def _account(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
     """``chatbrain account``: the sign-ins (``chatbrain.accounts``). Status and counts only."""
     from .accounts import commands as account_commands
@@ -1486,6 +1507,8 @@ def _demo_run(data: Path, now: datetime, args: argparse.Namespace, ls: lsclient.
                 )
             )  # fmt: skip
 
+        demo_vods = _demo_picks(ds, seed, now)
+
     # the stores' files are closed or flushed: search them
     if not _demo_sentinels(data, ls, expired_ids, pushed_ids, sent_ids if args.with_ollama else None):
         code = 1
@@ -1510,8 +1533,43 @@ def _demo_run(data: Path, now: datetime, args: argparse.Namespace, ls: lsclient.
         )
     shown = ", ".join(f"{n} {v}" for v, n in sorted(spreads.items(), key=lambda kv: (-kv[1], str(kv[0]))))
     print(f"  the newest stream (the showcase): {sum(spreads.values())} Moments: {shown}")
+    print(f"  picks: {demo_vods} made-up VOD(s) recorded, the showcase's channel switched on; nothing sent")
     print(f'  next: uv run chatbrain --data-dir "{demo}" page, then open http://{PAGE_HOST}:{PAGE_PORT}/')
+    print(f'  picks: uv run chatbrain --data-dir "{demo}" picks preview')
     return code
+
+
+DEMO_MUTED_AT = 70  # the showcase Moment (minutes in) whose span a made-up muted range covers
+
+
+def _demo_picks(store: Store, seed: int, now: datetime) -> int:
+    """Record a made-up VOD for every demo stream and switch picks on for the showcase's channel only.
+
+    The showcase VOD gets one made-up muted range over one Moment, so ``picks preview`` shows a
+    Moment left out for it. Nothing is sent: the demo never links ReplayForge."""
+    picks_outbox.ensure(store)
+    with store.lock:
+        streams = store.conn.execute(
+            "SELECT stream_id, MIN(channel) FROM windows GROUP BY stream_id ORDER BY stream_id"
+        ).fetchall()
+    show_end = now.replace(second=0, microsecond=0) - fake.SHOWCASE_END_BEFORE_NOW
+    n = 0
+    for stream_id, channel in streams:
+        vod_id = str(int(hashlib.sha256(f"demo-vod|{seed}|{stream_id}".encode()).hexdigest()[:12], 16))
+        a = store.stream_activity(stream_id, now=now)
+        if a is not None:
+            start, end, muted = a.started_at, a.ended_at, ()
+        elif channel == fake.SHOWCASE_CHANNEL:
+            start, end = show_end - timedelta(minutes=fake.SHOWCASE_MINUTES), show_end
+            muted = ((DEMO_MUTED_AT * 60 - 30.0, 120.0),)  # that Moment's whole window
+        else:
+            continue
+        n += picks_outbox.put_vod(
+            store, vod_id=vod_id, stream_id=stream_id, channel=channel, origin="demo", start_at=start,
+            length_s=int((end - start).total_seconds()), appeared_at=end, muted=muted,
+        )  # fmt: skip
+    picks_outbox.set_channel(store, fake.SHOWCASE_CHANNEL, True, now)
+    return n
 
 
 def _ns(ls: lsclient.LabelStudio | None, **values: object) -> argparse.Namespace:

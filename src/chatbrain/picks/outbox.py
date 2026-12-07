@@ -6,7 +6,8 @@ Tables (created here, on first use, so a store without picks holds none of them)
   is when the VOD was complete (the stream's end); picks are planned from 1 h after it and
   given up 14 days after it, when BrainChat's own copy of the chat is gone too.
 - ``pick_channels``: the owner's per-channel switch (D3). Off unless marked; nothing is
-  planned or sent for a channel that isn't marked.
+  planned or sent for a channel that isn't marked. ``rf_check`` is ReplayForge's word on the
+  channel (below), reset whenever the channel is marked or BrainChat links again.
 - ``pick_outbox``: one row per pick, its body frozen when the VOD is planned (ranked once).
   The body is stored without ``source.started_at`` (see ``body.without_start``).
 - ``pick_feedback``: what the person did with each pick, from ReplayForge's results feed,
@@ -21,6 +22,12 @@ link again, counting no attempt. A refused pick is sent again only when its caus
 authorization, a hold) once the owner marks the channel again, a whole-request refusal
 (413, 422) after BrainChat's version changes. Any other refusal is final. At most
 ``DAILY_PICKS`` picks are accepted per UTC day, as ReplayForge counts them.
+
+The channel check: only ReplayForge knows whether a channel belongs to the linked workspace
+(its source authorization), and the link's scopes can't ask. So a channel's picks go only once
+ReplayForge has accepted one: until then each run sends that channel's best due pick alone
+and holds the rest (``channel_unconfirmed``). A gate refusal (``GATE_CODES``) marks the channel
+refused, and every pick of it is held (``channel_refused``) until the owner marks it again.
 """
 
 from __future__ import annotations
@@ -73,7 +80,8 @@ CREATE TABLE IF NOT EXISTS pick_vods (
 CREATE TABLE IF NOT EXISTS pick_channels (
     channel    TEXT PRIMARY KEY,
     marked     INTEGER NOT NULL CHECK (marked IN (0, 1)),
-    changed_at TEXT NOT NULL
+    changed_at TEXT NOT NULL,
+    rf_check   TEXT NOT NULL DEFAULT 'unconfirmed' CHECK (rf_check IN ('unconfirmed', 'confirmed', 'refused'))
 );
 CREATE TABLE IF NOT EXISTS pick_outbox (
     pick_id         TEXT PRIMARY KEY,
@@ -137,19 +145,36 @@ def _dt(value: str | None) -> datetime | None:
 
 
 def set_channel(store: Store, channel: str, on: bool, now: datetime) -> None:
-    """Mark or unmark a channel. Marking it again also lets its gate-refused picks go again."""
+    """Mark or unmark a channel. Marking it again lets its gate-refused picks go again, and
+    ReplayForge checks the channel again (its first pick goes alone)."""
     with store.transaction() as c:
         c.execute(
-            "INSERT INTO pick_channels (channel, marked, changed_at) VALUES (?, ?, ?)"
-            " ON CONFLICT (channel) DO UPDATE SET marked = excluded.marked, changed_at = excluded.changed_at",
+            "INSERT INTO pick_channels (channel, marked, changed_at, rf_check) VALUES (?, ?, ?, 'unconfirmed')"
+            " ON CONFLICT (channel) DO UPDATE SET marked = excluded.marked, changed_at = excluded.changed_at,"
+            " rf_check = 'unconfirmed'",
             (channel, int(on), iso(now)),
         )
 
 
-def channels(store: Store) -> list[tuple[str, bool, datetime]]:
+@dataclass(frozen=True)
+class Channel:
+    name: str
+    on: bool
+    changed_at: datetime
+    rf_check: str  # unconfirmed | confirmed | refused
+
+
+def channels(store: Store) -> list[Channel]:
     with store.lock:
-        rows = store.conn.execute("SELECT channel, marked, changed_at FROM pick_channels ORDER BY channel").fetchall()
-    return [(ch, bool(m), parse_dt(at)) for ch, m, at in rows]
+        rows = store.conn.execute(
+            "SELECT channel, marked, changed_at, rf_check FROM pick_channels ORDER BY channel"
+        ).fetchall()
+    return [Channel(ch, bool(m), parse_dt(at), chk) for ch, m, at, chk in rows]
+
+
+def _set_check(store: Store, channel: str, verdict: str) -> None:
+    with store.transaction() as c:
+        c.execute("UPDATE pick_channels SET rf_check = ? WHERE channel = ?", (verdict, channel))
 
 
 def _marked(c: Any, channel: str) -> str | None:
@@ -400,7 +425,8 @@ class SendReport:
     retrying: int = 0
     retried_refusals: int = 0
     expired: int = 0
-    held: Counter[str] = field(default_factory=Counter)  # channel_not_marked, daily_cap, not_due_yet
+    held: Counter[str] = field(default_factory=Counter)  # channel_not_marked, channel_unconfirmed, ...
+    channels: Counter[str] = field(default_factory=Counter)  # ReplayForge's word this run: confirmed / refused
     warnings: Counter[str] = field(default_factory=Counter)
     relink: bool = False
     support_ids: list[str] = field(default_factory=list)
@@ -436,7 +462,8 @@ def _changed_at(c: Any, channel: str) -> str | None:
 
 
 def send_due(store: Store, rf: ReplayForge, now: datetime, *, version: str) -> SendReport:
-    """Send every planned pick that is due, one request per VOD."""
+    """Send every planned pick that is due, one request per VOD; an unconfirmed channel's first
+    pick goes alone (see the module's channel check)."""
     rep = SendReport()
     _reopen_and_expire(store, now, version, rep)
     link = link_row(store)
@@ -453,40 +480,101 @@ def send_due(store: Store, rf: ReplayForge, now: datetime, *, version: str) -> S
         accepted_today = store.conn.execute(
             "SELECT COUNT(*) FROM pick_outbox WHERE accepted_day = ?", (today,)
         ).fetchone()[0]
+    checks = {ch.name: ch.rf_check for ch in channels(store) if ch.on}
+    tried: set[str] = set()  # unconfirmed channels whose one pick this run is spent (or waiting to retry)
     by_vod: dict[str, list[tuple[Any, ...]]] = {}
     for r in rows:
-        pick_id, vod_id, channel, _, _, _, next_at, _ = r
-        with store.lock:
-            if _marked(store.conn, channel) is None:
-                rep.held["channel_not_marked"] += 1
-                continue
+        _, vod_id, channel, _, _, _, next_at, _ = r
+        if channel not in checks:
+            rep.held["channel_not_marked"] += 1
+            continue
         if next_at is not None and next_at > iso(now):
             rep.held["waiting_to_retry"] += 1
+            tried.add(channel)
             continue
         by_vod.setdefault(vod_id, []).append(r)
-    for vod_id, batch in by_vod.items():
-        room = DAILY_PICKS - accepted_today
-        if room <= 0:
-            rep.held["daily_cap"] += len(batch)
+    for batch in by_vod.values():
+        channel = batch[0][2]
+        if checks[channel] == "refused":
+            _hold(rep, "channel_refused", len(batch))
             continue
-        batch, rest = batch[: min(MAX_PICKS, room)], batch[min(MAX_PICKS, room) :]
-        rep.held["daily_cap"] += len(rest)
-        bodies = []
-        for pick_id, _, _, stored, dig, _, _, start in batch:
-            b = pb.with_start(stored, planner.utc_text(parse_dt(start)))
-            if pb.digest(b) != dig:
-                raise RuntimeError("a stored pick no longer matches its digest")  # never send a changed body
-            bodies.append(b)
-        reply = rf.send(bodies)
-        rep.requests += 1
-        accepted_today += _apply(store, batch, reply, now, version, rep)
-        if reply.kind == "relink":
-            mark_relink(store)
-            rep.relink = True
+        if checks[channel] == "unconfirmed":
+            if channel in tried:
+                _hold(rep, "channel_unconfirmed", len(batch))
+                continue
+            tried.add(channel)
+            first, batch = batch[:1], batch[1:]
+            sent = _post(store, rf, first, now, version, rep, DAILY_PICKS - accepted_today)
+            if sent is None:
+                _hold(rep, "channel_unconfirmed", len(batch))
+                continue
+            accepted_today += sent[1]
+            if rep.relink:
+                break
+            _settle(store, channel, sent[0], checks, rep)
+            if checks[channel] != "confirmed":
+                _hold(rep, "channel_refused" if checks[channel] == "refused" else "channel_unconfirmed", len(batch))
+                continue
+            if not batch:
+                continue
+        sent = _post(store, rf, batch, now, version, rep, DAILY_PICKS - accepted_today)
+        if sent is None:
+            continue
+        accepted_today += sent[1]
+        if rep.relink:
             break
-        if reply.kind == "ok":
-            touch_link(store, now)
+        _settle(store, channel, sent[0], checks, rep)
     return rep
+
+
+def _hold(rep: SendReport, why: str, n: int) -> None:
+    if n:
+        rep.held[why] += n
+
+
+def _post(
+    store: Store, rf: ReplayForge, batch: list[tuple[Any, ...]], now: datetime, version: str, rep: SendReport,
+    room: int,
+) -> tuple[SendReply, int] | None:  # fmt: skip
+    """One request for up to ``room`` picks of one VOD, and how many newly count against today's
+    cap. None when the daily cap holds them all."""
+    if room <= 0:
+        _hold(rep, "daily_cap", len(batch))
+        return None
+    batch, rest = batch[: min(MAX_PICKS, room)], batch[min(MAX_PICKS, room) :]
+    _hold(rep, "daily_cap", len(rest))
+    bodies = []
+    for _, _, _, stored, dig, _, _, start in batch:
+        b = pb.with_start(stored, planner.utc_text(parse_dt(start)))
+        if pb.digest(b) != dig:
+            raise RuntimeError("a stored pick no longer matches its digest")  # never send a changed body
+        bodies.append(b)
+    reply = rf.send(bodies)
+    rep.requests += 1
+    newly = _apply(store, batch, reply, now, version, rep)
+    if reply.kind == "relink":
+        mark_relink(store)
+        rep.relink = True
+    elif reply.kind == "ok":
+        touch_link(store, now)
+    return reply, newly
+
+
+def _settle(store: Store, channel: str, reply: SendReply, checks: dict[str, str], rep: SendReport) -> None:
+    """ReplayForge's word on a channel from one reply: a gate refusal wins over an accepted pick."""
+    if reply.kind != "ok":
+        return
+    results = list(reply.results.values())
+    if any(r.status not in ACCEPTED and r.error in GATE_CODES for r in results):
+        verdict = "refused"
+    elif any(r.status in ACCEPTED for r in results):
+        verdict = "confirmed"
+    else:
+        return
+    if checks[channel] != verdict:
+        checks[channel] = verdict
+        _set_check(store, channel, verdict)
+        rep.channels[verdict] += 1
 
 
 def _apply(
@@ -574,6 +662,7 @@ def record_link(store: Store, api: str, now: datetime) -> None:
             " linked_at = excluded.linked_at, last_used_at = excluded.last_used_at, state = 'linked', feed_cursor = NULL",
             (api, iso(now), iso(now)),
         )
+        c.execute("UPDATE pick_channels SET rf_check = 'unconfirmed'")  # a new link may be another workspace
 
 
 def forget_link(store: Store) -> None:

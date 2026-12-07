@@ -5,7 +5,10 @@
 - ``send`` plans every due VOD once, then sends what is due. Run it after a stream, or on a
   schedule; it is safe to run again (a pick's ``pick_id`` makes a repeat a no-op).
 - ``results`` reads ReplayForge's results feed and keeps each result as origin ``review``.
-- ``channel NAME on|off`` and ``channels``: the per-channel switch (D3), off by default.
+- ``channel NAME on|off`` and ``channels``: the per-channel switch (D3), off by default. Only
+  ReplayForge knows whether a channel belongs to the linked workspace, so a switched-on
+  channel's first pick goes alone, and the rest go once ReplayForge accepts it; a gate refusal
+  holds the channel until it is switched on again (``outbox``'s channel check).
 - ``link`` trades a one-time code from ReplayForge's Settings for a token; ``unlink`` forgets it.
 - ``status``: counts, the link's state, and a warning a week before the link ends.
 
@@ -35,6 +38,15 @@ from . import outbox
 from .replayforge import API_ENV, SCOPES, CredentialLink, Link, LinkError, LinkStore, ReplayForge
 
 ACTIONS = ("preview", "send", "results", "status", "channel", "channels", "link", "unlink")
+_CHECK = {
+    "unconfirmed": "not confirmed yet (its first pick goes alone)",
+    "confirmed": "confirmed (it accepted a pick)",
+    "refused": "refused (not in your workspace, not invited, or held)",
+}
+_REFUSED_HINT = (
+    "picks: ReplayForge refused {n} channel(s): add the channel to your ReplayForge workspace (or clear"
+    " its hold), then run `chatbrain picks channel NAME on` again"
+)
 _CHANNEL = re.compile(r"[a-z0-9_]{1,25}")
 _CODE = re.compile(r"[A-Za-z0-9-]{4,64}")
 
@@ -76,9 +88,11 @@ def run(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> in
     if action == "channel":
         return _channel(store, now, extra)
     if action == "channels":
-        for ch, on, at in outbox.channels(store):
-            print(f"  {ch}: {'on' if on else 'off'} since {at:%Y-%m-%d %H:%M} UTC")
-        print(f"picks: {sum(on for _, on, _ in outbox.channels(store))} channel(s) on; every other channel is off")
+        chs = outbox.channels(store)
+        for ch in chs:
+            word = f"; ReplayForge: {_CHECK[ch.rf_check]}" if ch.on else ""
+            print(f"  {ch.name}: {'on' if ch.on else 'off'} since {ch.changed_at:%Y-%m-%d %H:%M} UTC{word}")
+        print(f"picks: {sum(ch.on for ch in chs)} channel(s) on; every other channel is off")
         return 0
     if action == "status":
         return _status(store, now, links)
@@ -117,7 +131,12 @@ def _channel(store: Store, now: datetime, extra: list[str]) -> int:
         print("picks channel: give a lowercase channel login and on or off")
         return 2
     outbox.set_channel(store, extra[0], extra[1] == "on", now)
-    print(f"picks: channel {extra[1]}" + (" (its picks refused by a gate may go again)" if extra[1] == "on" else ""))
+    if extra[1] == "off":
+        print("picks: channel off")
+        return 0
+    print("picks: channel on (its picks refused by a gate may go again). Switch on only a channel your"
+          " ReplayForge workspace may clip: its first pick goes alone as the check, the rest once"
+          " ReplayForge accepts it")  # fmt: skip
     return 0
 
 
@@ -136,6 +155,10 @@ def _preview(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
     bodies += rep.previews
     if args.vod is not None:
         bodies = [b for b in bodies if b["source"]["vod_id"] == args.vod]
+    checks = {ch.name: ch.rf_check for ch in outbox.channels(store) if ch.on}
+    refused = [b for b in bodies if checks.get(b["source"]["channel"]) == "refused"]
+    bodies = [b for b in bodies if checks.get(b["source"]["channel"]) != "refused"]
+    unconfirmed = {b["source"]["channel"] for b in bodies if checks.get(b["source"]["channel"]) == "unconfirmed"}
     by_vod: dict[str, list[dict]] = {}
     for b in bodies:
         by_vod.setdefault(b["source"]["vod_id"], []).append(b)
@@ -143,6 +166,11 @@ def _preview(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         for i in range(0, len(picks), 25):
             print(json.dumps({"picks": picks[i : i + 25]}, indent=2, ensure_ascii=False))
     print(f"picks preview: {len(bodies)} pick(s) from {len(by_vod)} VOD(s) would be sent; nothing was sent")
+    if unconfirmed:
+        print(f"picks: {len(unconfirmed)} channel(s) not confirmed by ReplayForge yet: the first pick goes alone,"
+              " the rest once ReplayForge accepts it")  # fmt: skip
+    if refused:
+        print(f"picks: {len(refused)} pick(s) held: ReplayForge refused their channel")
     if found:
         print(f"picks: {found} new VOD(s) found")
     if rep.waiting:
@@ -173,8 +201,12 @@ def _send(store: Store, data: Path, now: datetime, rf: ReplayForge) -> int:
         print(f"picks: {rep.retried_refusals} refused pick(s) go again: their cause changed")
     if rep.expired:
         print(f"picks: {rep.expired} pick(s) given up: 14 days after their VOD")
+    if rep.channels["confirmed"]:
+        print(f"picks: ReplayForge confirmed {rep.channels['confirmed']} channel(s): their picks go from now on")
     if rep.held:
         print(f"picks: held: {_counts(rep.held)}")
+    if rep.held["channel_refused"]:
+        print(_REFUSED_HINT.format(n=sum(ch.rf_check == "refused" for ch in outbox.channels(store) if ch.on)))
     if rep.warnings:
         print(f"picks: warnings: {_counts(rep.warnings)}")
     if rep.support_ids:
@@ -230,10 +262,14 @@ def _status(store: Store, now: datetime, links: LinkStore) -> int:
     api = _api()
     row = outbox.link_row(store)
     c = outbox.status_counts(store)
-    on = sum(m for _, m, _ in outbox.channels(store))
+    on = [ch for ch in outbox.channels(store) if ch.on]
+    checked = Counter(ch.rf_check for ch in on)
     print(f"picks: {'on' if api else f'off ({API_ENV} is not set)'}; link: "
           + ("none" if row is None or links.get() is None else row["state"]))  # fmt: skip
-    print(f"picks: {on} channel(s) on; VODs: {_counts(c['vods'])}")
+    print(f"picks: {len(on)} channel(s) on ({checked['confirmed']} confirmed by ReplayForge, {checked['unconfirmed']}"
+          f" not yet, {checked['refused']} refused); VODs: {_counts(c['vods'])}")  # fmt: skip
+    if checked["refused"]:
+        print(_REFUSED_HINT.format(n=checked["refused"]))
     print(f"picks: {_counts(c['picks'])}; refused by code: {_counts(c['refused'])}")
     print(f"picks: results stored as review: {_counts(c['results'])}")
     warn = outbox.link_warning(row, now)

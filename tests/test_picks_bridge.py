@@ -250,12 +250,20 @@ def test_preview_is_a_dry_run(world):
 
 @pytest.fixture
 def planned(world):
+    """A planned VOD on a channel ReplayForge already confirmed (the channel-check tests switch
+    it on again to start over)."""
     vid = add_vod(world, world.new)
     outbox.set_channel(world.store, "fakechan01", True, NOW)
     outbox.record_link(world.store, API, NOW)
     plan(world)
     assert rows(world)
+    with world.store.transaction() as c:
+        c.execute("UPDATE pick_channels SET rf_check = 'confirmed'")
     return vid
+
+
+def check_of(w, channel="fakechan01"):
+    return {ch.name: ch.rf_check for ch in outbox.channels(w.store)}[channel]
 
 
 def send(world, fake_rf, now=NOW, version=VERSION):
@@ -387,6 +395,75 @@ def test_a_changed_stored_body_is_never_sent(world, planned, fake_rf):
     with pytest.raises(RuntimeError):
         send(world, fake_rf)
     assert fake_rf.pick_requests == []
+
+
+# --- the channel check: ReplayForge confirms a channel before the rest of its picks go -----------------
+
+
+def test_a_new_channel_sends_its_first_pick_alone_and_the_rest_once_accepted(world, planned, fake_rf):
+    outbox.set_channel(world.store, "fakechan01", True, NOW)  # switched on again: checked again
+    assert check_of(world) == "unconfirmed"
+    n = len(rows(world))
+    assert n > 1
+    rep = send(world, fake_rf)
+    bodies = [json.loads(r.content)["picks"] for r in fake_rf.pick_requests]
+    assert [len(b) for b in bodies] == [1, n - 1] and bodies[0][0]["rank"]["position"] == 1
+    assert rep.channels == {"confirmed": 1} and check_of(world) == "confirmed"
+    assert all(r["status"] in ("drafted", "idea") for r in rows(world))
+
+
+def test_a_channel_replayforge_refuses_holds_every_pick_until_marked_again(
+    world, planned, fake_rf, monkeypatch, capsys
+):  # fmt: skip
+    old = add_vod(world, world.old)
+    plan(world)
+    outbox.set_channel(world.store, "fakechan01", True, NOW)
+    first = rows(world, old)[0]["pick_id"]  # the older VOD goes first
+    fake_rf.always_refuse[first] = "source_not_authorized"
+    total = len(rows(world))
+    rep = send(world, fake_rf)
+    assert rep.requests == 1 and rep.refused == {"source_not_authorized": 1}
+    assert rep.held == {"channel_refused": total - 1} and check_of(world) == "refused"
+    rep = send(world, fake_rf, NOW + timedelta(days=1))
+    assert rep.requests == 0 and rep.held == {"channel_refused": total - 1}
+    _cli_env(monkeypatch, fake_rf)
+    assert _picks(world, "preview") == 0
+    out = capsys.readouterr().out
+    assert "0 pick(s) from 0 VOD(s)" in out and f"{total - 1} pick(s) held: ReplayForge refused" in out
+    assert _picks(world, "status") == 0 and "1 refused" in capsys.readouterr().out
+    # the owner adds the channel to the workspace in ReplayForge, then switches it on again
+    del fake_rf.always_refuse[first]
+    outbox.set_channel(world.store, "fakechan01", True, NOW + timedelta(days=1))
+    rep = send(world, fake_rf, NOW + timedelta(days=1, minutes=1))
+    assert rep.retried_refusals == 1 and rep.channels == {"confirmed": 1}
+    assert all(r["status"] in ("drafted", "idea") for r in rows(world))
+
+
+def test_a_gate_refusal_on_a_confirmed_channel_holds_its_later_vods(world, planned, fake_rf):
+    old = add_vod(world, world.old)
+    plan(world)
+    fake_rf.always_refuse[rows(world, old)[0]["pick_id"]] = "source_admission_held"
+    rep = send(world, fake_rf)
+    assert rep.requests == 1 and rep.held == {"channel_refused": len(rows(world, planned))}
+    assert check_of(world) == "refused" and rep.support_ids == ["sup_123"] and rep.channels == {"refused": 1}
+
+
+def test_a_first_pick_that_times_out_is_the_only_one_tried_until_it_lands(world, planned, fake_rf):
+    outbox.set_channel(world.store, "fakechan01", True, NOW)
+    n = len(rows(world))
+    fake_rf.answer = [httpx.ConnectTimeout("made-up")]
+    rep = send(world, fake_rf)
+    assert rep.requests == 1 and rep.retrying == 1 and rep.held == {"channel_unconfirmed": n - 1}
+    rep = send(world, fake_rf, NOW + timedelta(minutes=1))
+    assert rep.requests == 0 and rep.held == {"waiting_to_retry": 1, "channel_unconfirmed": n - 1}
+    rep = send(world, fake_rf, NOW + timedelta(minutes=3))
+    assert rep.requests == 2 and rep.channels == {"confirmed": 1}
+
+
+def test_a_new_link_checks_every_channel_again(world, planned):
+    assert check_of(world) == "confirmed"
+    outbox.record_link(world.store, API, NOW + timedelta(days=1))  # maybe another workspace
+    assert check_of(world) == "unconfirmed"
 
 
 # --- the results feed ---------------------------------------------------------------------------------
@@ -554,10 +631,12 @@ def test_the_commands_end_to_end(world, fake_rf, monkeypatch, capsys):
     assert fake_rf.pick_requests == []  # preview sends nothing
     assert _picks(world, "send") == 0
     out = capsys.readouterr().out
-    assert "1 request(s)" in out and TOKEN not in out
+    # the first pick goes alone as the channel check, the rest once ReplayForge accepts it
+    assert "2 request(s)" in out and "ReplayForge confirmed 1 channel(s)" in out and TOKEN not in out
+    assert _picks(world, "channels") == 0 and "ReplayForge: confirmed" in capsys.readouterr().out
     assert _picks(world, "status") == 0
     out = capsys.readouterr().out
-    assert "link: linked" in out and "1 channel(s) on" in out
+    assert "link: linked" in out and "1 channel(s) on (1 confirmed by ReplayForge" in out
     assert _picks(world, "unlink") == 0 and links.get() is None
 
 

@@ -135,7 +135,6 @@ def test_gibberish_still_answers(world):
     ("question", "reason"),
     [
         ("who started it", "identity"),
-        ("who was chat dunking on", "identity"),
         ("is s4 the same guy from yesterday", "identity"),
         ("what is the username of s3?", "identity"),
         ("whats s2's real name", "identity"),
@@ -158,6 +157,35 @@ def test_refusal_pre_check(question, reason):
 )  # fmt: skip
 def test_ordinary_questions_are_not_refused(question):
     assert keywords.refusal(question) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["Who was chat annoyed at?", "At who?", "who was chat dunking on", "who did chat roast the most",
+     "who were people mad at", "Who was the hate aimed at?", "who was the target of the jokes",
+     "whose side was chat on", "who's chat cheering for", "who was everyone laughing at at 22:03"],
+)  # fmt: skip
+def test_who_questions_about_what_chat_aimed_at_are_not_refused(question):
+    assert keywords.refusal(question) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["who said lol first", "who was spamming KEKW", "who were the chatters", "who chatted the most",
+     "who was the chatter everyone laughed at", "who is the guy chat was yelling at",
+     "who were the people chat roasted", "who was chat mad at and who started it", "whose message was that",
+     "who did s2 reply to", "who did the mods ban", "who are they", "who was first to say gg",
+     "who were the most active chatters"],
+)  # fmt: skip
+def test_who_questions_that_point_at_a_chatter_stay_refused(question):
+    assert keywords.refusal(question) == "identity"
+
+
+def test_who_was_chat_aimed_at_reads_the_aimed_at_question(world):
+    for question in ("Who was chat annoyed at?", "At who?", "who did chat roast the most"):
+        got = parse(world, question)
+        assert got.refused is None and got.query["intent"] != "cant_answer"
+        assert got.query["about"] == "aimed_at"
 
 
 def test_refused_question_gets_a_cant_answer_query(world):

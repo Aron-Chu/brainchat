@@ -234,6 +234,28 @@ def test_model_level_off_topic_refusal_and_identity_hard_refusal(world):
         nr.close()
 
 
+def test_who_was_chat_aimed_at_reaches_the_model_and_who_said_it_does_not(world):
+    wid = world.new_moments[0]
+    nr, bodies = _scripted_gateway(lambda msgs: _read_then_answer(
+        {"messages": msgs}, wid,
+        {"action": "answer", "answer": "Chat aimed it at the streamer [1].", "window_ids": [wid], "follow_ups": []},
+    ))
+    try:
+        c = _agent_client(world, nr)
+        _t1, id1, _l1 = post_ask(c, "who said lol first")
+        assert bodies == []
+        assert world.store.conn.execute("SELECT question FROM asks WHERE id = ?", (id1,)).fetchone()[0] == (
+            "[refused: identity]"
+        )
+
+        _t2, id2, _l2 = post_ask(c, "Who was chat annoyed at?")
+        article = _run_model(c, id2)
+        assert "Chat aimed it at the streamer" in article
+        assert "aimed_at labels" in bodies[0]["messages"][0]["content"]
+    finally:
+        nr.close()
+
+
 # --- 3. SQL sandbox, expiry enforcement, rate limit, deletion invalidation, fallback ------------
 
 

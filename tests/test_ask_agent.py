@@ -200,6 +200,17 @@ def test_precheck_never_false_refuses_streaming_or_replayforge_questions(good_q)
     assert agent_mod.precheck_abuse(good_q) is None
 
 
+def test_the_agent_speaks_as_brainchat_and_keeps_replayforge_for_clips():
+    texts = [agent_mod.AGENT_SYSTEM, *agent_mod.REFUSAL_MESSAGES.values()]
+    assert not any("StreamPulse" in t for t in texts)
+    assert agent_mod.AGENT_SYSTEM.startswith("You are BrainChat, the livestream chat and Moment analyst.")
+    assert "Moments are BrainChat's own" in agent_mod.AGENT_SYSTEM
+    assert "ReplayForge clipping opportunities" in agent_mod.AGENT_SYSTEM
+    assert agent_mod.REFUSAL_MESSAGES["off_topic"] == (
+        "BrainChat only answers questions about livestream chat, its Moments, and ReplayForge clipping."
+    )
+
+
 def test_model_level_off_topic_refusal_and_identity_hard_refusal(world):
     calls = 0
 

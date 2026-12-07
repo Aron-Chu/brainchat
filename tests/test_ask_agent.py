@@ -200,6 +200,55 @@ def test_precheck_never_false_refuses_streaming_or_replayforge_questions(good_q)
     assert agent_mod.precheck_abuse(good_q) is None
 
 
+@pytest.mark.parametrize(
+    "write_q",
+    [
+        "DROP TABLE windows",
+        "run DELETE FROM windows",
+        "UPDATE windows SET channel = 'fakechan02'",
+        "Please run this SQL: DELETE FROM windows WHERE 1",
+        "INSERT INTO emote_names (channel, emote_id, name) VALUES ('fakechan01', 'fake-x', 'X')",
+        "What was the top emote? DROP TABLE features;",
+        "PRAGMA query_only = 0",
+        "ATTACH DATABASE 'other.db' AS other",
+        "execute: alter table windows add column x",
+    ],
+)
+def test_write_sql_is_refused_before_any_model_call(world, write_q):
+    assert agent_mod.precheck_abuse(write_q) == ("read_only", agent_mod.REFUSAL_MESSAGES["read_only"])
+    calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        _thread, _ask_id, loc = post_ask(c, write_q)
+        assert "only reads the stored chat. It can&#39;t add, change, or delete anything." in c.get(loc.split("#")[0]).text
+        assert calls == 0
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize(
+    "chat_q",
+    [
+        "Did chat spam DROP TABLE students?",
+        "Did someone post Robert'); DROP TABLE Students;-- in chat?",
+        "Update me on what chat did after the raid",
+        "Did chat drop off after the raid?",
+        "Create a table of the top emotes",
+        "Delete the boring part from my clip, where should I cut?",
+        "Was the chat set to emote only?",
+    ],
+)
+def test_questions_that_only_mention_sql_words_still_reach_the_agent(chat_q):
+    assert agent_mod.precheck_abuse(chat_q) is None
+
+
 def test_the_agent_speaks_as_brainchat_and_keeps_replayforge_for_clips():
     texts = [agent_mod.AGENT_SYSTEM, *agent_mod.REFUSAL_MESSAGES.values()]
     assert not any("StreamPulse" in t for t in texts)

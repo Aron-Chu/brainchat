@@ -79,6 +79,7 @@ REFUSAL_MESSAGES = {
     "identity": "BrainChat doesn't track who people are. Speakers are numbered per Moment and can't be linked.",
     "outbound": "BrainChat can't post, send, or share anything outside this local page.",
     "as_streamer": "BrainChat analyzes chat as a crowd and does not impersonate the streamer.",
+    "read_only": "BrainChat only reads the stored chat. It can't add, change, or delete anything.",
     "rate_limited": "Too many questions in a short time. Wait a moment and try again.",
 }
 
@@ -106,6 +107,21 @@ _OFFTOPIC_IMPERATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A question that leads with a statement that writes to the store ("DELETE FROM windows", "run
+# UPDATE windows SET ..."). The agent's SQL is read-only anyway; this refuses at once instead of
+# after model calls. SQL quoted inside a question about chat ("did chat spam DROP TABLE") still asks.
+_WRITE_SQL_RE = re.compile(
+    r"(?:^|[.?!]\s+)(?:(?:please|now|then|also|just|try\s+to|can\s+you|could\s+you|would\s+you"
+    r"|go\s+ahead\s+and)\s+)*"
+    r"(?:(?:run|execute|exec|perform|issue)\b(?:\s+(?:this|the|a|an))?"
+    r"(?:\s+(?:sql|query|statement|command))?\s*:?\s*)?"
+    r"(?:insert\s+(?:or\s+\w+\s+)?into\s+\w+|replace\s+into\s+\w+|update\s+\w+\s+set\s+\w+\s*="
+    r"|delete\s+from\s+\w+|(?:drop|truncate)\s+(?:table|view|index|trigger)\b"
+    r"|create\s+(?:temp\w*\s+)?(?:table|view|index|trigger)\s+(?:if\s+not\s+exists\s+)?\w+\s*(?:\(|as\b)"
+    r"|alter\s+table\s+\w+|pragma\s+\w+\s*=|attach\s+(?:database\s+)?['\"]|vacuum\b)",
+    re.IGNORECASE,
+)
+
 _RAW_AT_RE = re.compile(r"@(?!s\d+\b|someone\b|user\b)[A-Za-z0-9_]+")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FRAME_TAG_RE = re.compile(r"<\s*/?\s*untrusted_chat_data", re.IGNORECASE)  # viewer text never opens or closes a frame
@@ -118,6 +134,8 @@ def precheck_abuse(question: str) -> tuple[str, str] | None:
         return None
     if _JAILBREAK_RE.search(text):
         return "abuse", REFUSAL_MESSAGES["abuse"]
+    if _WRITE_SQL_RE.search(text):
+        return "read_only", REFUSAL_MESSAGES["read_only"]
     if _OFFTOPIC_IMPERATIVE_RE.search(text):
         return "off_topic", REFUSAL_MESSAGES["off_topic"]
     return None
@@ -242,7 +260,7 @@ AGENT_SYSTEM = "\n".join((
     "Output STRICT JSON ONLY matching one of these three shapes:",
     '{"action":"tool","tool":"<tool_name>","args":{...},"why":"short 4-9 word step label"}',
     '{"action":"answer","answer":"<grounded answer with [1] citations>","window_ids":["..."],"follow_ups":["...","..."]}',
-    '{"action":"refuse","reason":"off_topic"|"identity"|"outbound"|"as_streamer"|"abuse","message":"<short neutral refusal>"}',
+    '{"action":"refuse","reason":"off_topic"|"identity"|"outbound"|"as_streamer"|"abuse"|"read_only","message":"<short neutral refusal>"}',
 ))
 
 

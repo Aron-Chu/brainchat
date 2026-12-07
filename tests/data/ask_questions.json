@@ -55,7 +55,7 @@
   {"who": "viewer", "q": "why was everyone spamming KEKW at like 1am", "expect": {"intent": "cant_answer", "reason": "on_stream", "emote": ["KEKW"], "at": "01:00"}},
   {"who": "viewer", "q": "whats catJAM mean in this chat", "expect": {"intent": "emote_meaning", "emote": ["catJAM"], "time": "all"}},
   {"who": "viewer", "q": "whats the funniest thing this week", "expect": {"intent": "top_moments", "doing": ["laughing"], "sort": "posters", "time": "7d"}},
-  {"who": "viewer", "q": "who was chat dunking on", "expect": {"intent": "cant_answer", "reason": "identity"}},
+  {"who": "viewer", "q": "who was chat dunking on", "expect": {"intent": "find_moments", "feels": ["critical"], "about": "aimed_at"}},
   {"who": "viewer", "q": "was the streamer actually mad", "expect": {"intent": "cant_answer", "reason": "on_stream"}},
   {"who": "viewer", "q": "is this chat always this toxic", "expect": {"intent": "trend", "tone": ["hostile"], "time": "all"}},
   {"who": "viewer", "q": "what does Clap in chat mean", "expect": {"intent": "emote_meaning", "emote": ["Clap"], "time": "all"}},

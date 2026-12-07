@@ -202,6 +202,66 @@ def test_precheck_never_false_refuses_streaming_or_replayforge_questions(good_q)
     assert agent_mod.precheck_abuse(good_q) is None
 
 
+@pytest.mark.parametrize(
+    "write_q",
+    [
+        "DROP TABLE windows",
+        "run DELETE FROM windows",
+        "UPDATE windows SET channel = 'fakechan02'",
+        "Please run this SQL: DELETE FROM windows WHERE 1",
+        "INSERT INTO emote_names (channel, emote_id, name) VALUES ('fakechan01', 'fake-x', 'X')",
+        "What was the top emote? DROP TABLE features;",
+        "PRAGMA query_only = 0",
+        "ATTACH DATABASE 'other.db' AS other",
+        "execute: alter table windows add column x",
+    ],
+)
+def test_write_sql_is_refused_before_any_model_call(world, write_q):
+    assert agent_mod.precheck_abuse(write_q) == ("read_only", agent_mod.REFUSAL_MESSAGES["read_only"])
+    calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        _thread, _ask_id, loc = post_ask(c, write_q)
+        assert "only reads the stored chat. It can&#39;t add, change, or delete anything." in c.get(loc.split("#")[0]).text
+        assert calls == 0
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize(
+    "chat_q",
+    [
+        "Did chat spam DROP TABLE students?",
+        "Did someone post Robert'); DROP TABLE Students;-- in chat?",
+        "Update me on what chat did after the raid",
+        "Did chat drop off after the raid?",
+        "Create a table of the top emotes",
+        "Delete the boring part from my clip, where should I cut?",
+        "Was the chat set to emote only?",
+    ],
+)
+def test_questions_that_only_mention_sql_words_still_reach_the_agent(chat_q):
+    assert agent_mod.precheck_abuse(chat_q) is None
+
+
+def test_the_agent_speaks_as_brainchat_and_keeps_replayforge_for_clips():
+    texts = [agent_mod.AGENT_SYSTEM, *agent_mod.REFUSAL_MESSAGES.values()]
+    assert not any("StreamPulse" in t for t in texts)
+    assert agent_mod.AGENT_SYSTEM.startswith("You are BrainChat, the livestream chat and Moment analyst.")
+    assert "Moments are BrainChat's own" in agent_mod.AGENT_SYSTEM
+    assert "ReplayForge clipping opportunities" in agent_mod.AGENT_SYSTEM
+    assert agent_mod.REFUSAL_MESSAGES["off_topic"] == (
+        "BrainChat only answers questions about livestream chat, its Moments, and ReplayForge clipping."
+    )
+
+
 def test_model_level_off_topic_refusal_and_identity_hard_refusal(world):
     calls = 0
 
@@ -232,6 +292,28 @@ def test_model_level_off_topic_refusal_and_identity_hard_refusal(world):
         assert calls == 1
         assert "ReplayForge clipping" in article
         assert 'class="mcs"' not in article
+    finally:
+        nr.close()
+
+
+def test_who_was_chat_aimed_at_reaches_the_model_and_who_said_it_does_not(world):
+    wid = world.new_moments[0]
+    nr, bodies = _scripted_gateway(lambda msgs: _read_then_answer(
+        {"messages": msgs}, wid,
+        {"action": "answer", "answer": "Chat aimed it at the streamer [1].", "window_ids": [wid], "follow_ups": []},
+    ))
+    try:
+        c = _agent_client(world, nr)
+        _t1, id1, _l1 = post_ask(c, "who said lol first")
+        assert bodies == []
+        assert world.store.conn.execute("SELECT question FROM asks WHERE id = ?", (id1,)).fetchone()[0] == (
+            "[refused: identity]"
+        )
+
+        _t2, id2, _l2 = post_ask(c, "Who was chat annoyed at?")
+        article = _run_model(c, id2)
+        assert "Chat aimed it at the streamer" in article
+        assert "aimed_at labels" in bodies[0]["messages"][0]["content"]
     finally:
         nr.close()
 
@@ -487,6 +569,163 @@ def test_overview_counts_every_stream_and_channel_not_just_the_ten_it_lists(tmp_
     assert fitted["streams_total"] == len(streams)  # the counts survive the shrink that drops the list
 
 
+def test_a_channel_with_no_stored_stream_says_so_instead_of_the_newest_stream(world):
+    page = pagekit.client(world).app.state.page
+    for tool in (agent_mod._tool_get_stream_overview, agent_mod._tool_top_emotes):
+        res, used = tool(page, {"channel": "fakechan09"}, default_stream_id=world.new)
+        assert res["no_stream_for_channel"] == "fakechan09" and used == []
+        assert res["note"] == "No stream is stored for channel fakechan09."
+        assert res["stored_channels"] == ["fakechan01"]
+        assert "target_stream" not in res and "emotes" not in res
+    res, _ = agent_mod._tool_get_stream_overview(page, {"channel": "FAKECHAN01"}, default_stream_id=None)
+    assert res["target_stream"]["stream_id"] == world.new
+
+
+def test_a_named_channel_wins_over_the_stream_the_ask_came_from(tmp_path):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+    page = pagekit.client(w).app.state.page
+    streams = page.streams(page.now())
+    here = streams[0]
+    other = next(s for s in streams if s.channel != here.channel)
+    res, _ = agent_mod._tool_get_stream_overview(page, {"channel": other.channel}, default_stream_id=here.stream_id)
+    assert res["target_stream"]["channel"] == other.channel
+    assert res["target_stream"]["stream_id"] == other.stream_id  # that channel's newest
+
+
+def test_agent_answers_that_no_stream_is_stored_for_a_missing_channel(world):
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Tool result"):
+            assert "No stream is stored for channel fakechan09." in last
+            return {"action": "answer", "answer": "No stream is stored for channel fakechan09.", "window_ids": [],
+                    "follow_ups": []}  # fmt: skip
+        return {"action": "tool", "tool": "get_stream_overview", "args": {"channel": "fakechan09"}, "why": "Looked up"}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "How hyped was chat on fakechan09's last stream?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 2
+        assert "No stream is stored for channel fakechan09." in article
+        assert "never answer from another channel's stream" in bodies[0]["messages"][0]["content"]
+    finally:
+        nr.close()
+
+
+def test_compare_streams_gives_each_stream_and_channel_side_by_side(tmp_path, monkeypatch):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+    page = pagekit.client(w).app.state.page
+    streams = page.streams(page.now())
+    res, used = agent_mod._tool_compare_streams(page, {})
+    assert used == [] and res["streams_total"] == len(streams)
+    assert [r["stream_id"] for r in res["streams"]] == [s.stream_id for s in streams[:10]]
+    lines = dict(w.store.conn.execute(
+        "SELECT w.channel, SUM(json_extract(f.json, '$.n_messages')) FROM windows w"
+        " JOIN features f ON f.window_id = w.window_id GROUP BY w.channel"
+    ).fetchall())
+    assert {c["channel"]: c["chat_lines_in_stored_windows"] for c in res["channels"]} == lines
+    assert [c["chat_lines_in_stored_windows"] for c in res["channels"]] == sorted(lines.values(), reverse=True)
+    assert all(c["peak_chatters_10s"] for c in res["channels"])
+    assert all(r.get("top_emote") for r in res["streams"] if r["moments"])
+
+    one, _ = agent_mod._tool_compare_streams(page, {"channel": streams[0].channel, "limit": 2})
+    assert [c["channel"] for c in one["channels"]] == [streams[0].channel] and len(one["streams"]) <= 2
+    none, _ = agent_mod._tool_compare_streams(page, {"channel": "fakechan09"})
+    assert none["note"] == "No stream is stored for channel fakechan09."
+
+    monkeypatch.setattr(agent_mod, "MAX_OVERVIEW_CHARS", 1500)  # a long list loses its oldest streams, never its end
+    fitted, _ = agent_mod._tool_compare_streams(page, {"limit": 20})
+    assert 1 <= len(fitted["streams"]) < len(streams) and len(json.dumps(fitted)) <= 1500
+    assert fitted["streams_total"] == len(streams) and fitted["channels"] == res["channels"]
+
+
+def test_a_guessed_sql_column_comes_back_with_the_allowed_columns(world):
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_run_sql(page, {"query": "SELECT channel, SUM(n_messages) FROM windows GROUP BY channel"})
+    assert res["error"].startswith("SQL error: no such column")
+    allowed = res["allowed_columns"]
+    assert "channel" in allowed["windows"] and "n_messages" in allowed["features.json keys"]
+    assert "messages" not in allowed and "json_each" not in allowed
+    denied, _ = agent_mod._tool_run_sql(page, {"query": "SELECT text FROM messages"})
+    assert "allowed_columns" not in denied  # a denied table says nothing more
+
+
+def test_agent_answers_a_cross_channel_question_from_compare_streams(tmp_path):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Tool result (compare_streams)"):
+            top = json.loads(last.split(": ", 1)[1])["channels"][0]
+            return {"action": "answer", "window_ids": [], "follow_ups": [], "answer":
+                    f"{top['channel']} had the most chat, {top['chat_lines_in_stored_windows']:,} lines."}  # fmt: skip
+        return {"action": "tool", "tool": "compare_streams", "args": {}, "why": "Compared channels"}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(w, nr)
+        _t, ask_id, _loc = post_ask(c, "Which channel had the busiest chat?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 2 and "had the most chat" in article
+        assert "compare_streams" in bodies[0]["messages"][0]["content"]
+    finally:
+        nr.close()
+        w.store.close()
+
+
+def test_the_overview_and_prompt_no_longer_ask_for_a_coverage_hedge_on_every_answer(world):
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_get_stream_overview(page, {}, default_stream_id=world.new)
+    target = res["target_stream"]
+    assert "transcript" not in target["coverage_note"].lower() and target["speech_transcripts"] == "not loaded"
+    assert "state that clearly" not in agent_mod.AGENT_SYSTEM
+    assert "Say so only when the answer depends on what the streamer" in agent_mod.AGENT_SYSTEM
+    assert "- Answer in ONE plain sentence. Add sentences" in agent_mod.AGENT_SYSTEM
+
+
+_HEDGE = "Speech transcripts are not loaded, so I can't say what the streamer said."
+_PARTIAL = "These stored windows cover only part of the stream."
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "shown"),
+    [
+        ("What made chat laugh?", f"Chat laughed at the fall [1]. {_HEDGE}", "Chat laughed at the fall [1]."),
+        ("What emote won?", f"KEKW led with 140 uses. {_PARTIAL}", "KEKW led with 140 uses."),
+        ("What made chat laugh?", _HEDGE, _HEDGE),  # the hedge is the whole answer
+        ("What did the streamer say at 32:05?", f"Chat spammed KEKW [1]. {_HEDGE}", f"Chat spammed KEKW [1]. {_HEDGE}"),
+        ("Why did chat spam KEKW?", f"Chat laughed [1]. {_HEDGE}", f"Chat laughed [1]. {_HEDGE}"),
+        ("Do you have the full chat log?", f"No. {_PARTIAL}", f"No. {_PARTIAL}"),
+        ("What were the biggest moments?", "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3].",
+         "First 32:05 [1]. Then 45:10 [2]."),
+        ("List the biggest moments", "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3].",
+         "First 32:05 [1]. Then 45:10 [2]. Then 50:00 [3]."),
+        ("How hyped was chat?", "Very, at 3.4x the median, e.g. at 32:05 [1].", "Very, at 3.4x the median, e.g. at 32:05 [1]."),
+        ("What made chat laugh?", "Chat laughed, and no speech was loaded [1].", "Chat laughed, and no speech was loaded [1]."),
+    ],
+)  # fmt: skip
+def test_plain_answers_drop_unneeded_hedges_and_stay_short(question, answer, shown):
+    assert agent_mod.tidy_answer(answer, question) == shown
+
+
+def test_agent_answer_shows_without_the_hedge_the_question_did_not_need(world):
+    wid = world.new_moments[0]
+    nr, _bodies = _scripted_gateway(lambda msgs: _read_then_answer(
+        {"messages": msgs}, wid,
+        {"action": "answer", "answer": f"Chat laughed hardest in this Moment [1]. {_HEDGE} {_PARTIAL}",
+         "window_ids": [wid], "follow_ups": []},
+    ))  # fmt: skip
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "What made chat laugh the most?")
+        article = _run_model(c, ask_id)
+        assert "Chat laughed hardest in this Moment" in article
+        assert "transcripts" not in article and "only part of the stream" not in article
+    finally:
+        nr.close()
+
+
 def test_top_emotes_carry_glossary_hints(world):
     page = pagekit.client(world).app.state.page
     res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new}, default_stream_id=world.new)
@@ -495,6 +734,34 @@ def test_top_emotes_carry_glossary_hints(world):
         meaning = glossary.lookup(e["name"])
         assert e.get("glossary") == (meaning.as_dict() if meaning else None)
     assert all("glossary" in e for e in res["emotes"])  # the made-up chat's emotes are all in the glossary
+
+
+def test_top_emotes_say_which_provider_each_emote_comes_from(world):
+    wid = world.new_moments[0]
+    with world.store.lock:
+        ch, raw = world.store.conn.execute(
+            "SELECT w.channel, f.json FROM windows w JOIN features f ON f.window_id = w.window_id"
+            " WHERE w.window_id = ?", (wid,),
+        ).fetchone()  # fmt: skip
+        doc = json.loads(raw)
+        counts = doc["emote_counts"]
+        fake_id = max(counts, key=counts.get)
+        name = world.store.conn.execute(
+            "SELECT name FROM emote_names WHERE channel = ? AND emote_id = ?", (ch, fake_id)
+        ).fetchone()[0]
+        counts[f"7tv-{fake_id}"] = counts.pop(fake_id)  # this window's uses come from 7TV
+        world.store.conn.execute("UPDATE features SET json = ? WHERE window_id = ?", (json.dumps(doc), wid))
+        world.store.conn.execute(
+            "INSERT INTO emote_names (channel, emote_id, name) VALUES (?, ?, ?)", (ch, f"7tv-{fake_id}", name)
+        )
+        world.store.conn.commit()
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new, "limit": 30}, default_stream_id=world.new)
+    by_name = {e["name"]: e for e in res["emotes"]}
+    assert by_name[name]["provider"] == "7TV"
+    assert {e["provider"] for e in res["emotes"] if e["name"] != name} == {"Emote"}  # fake-<name> ids
+    assert agent_mod._emote_provider(iter(["fake-x", "bttv-x", "tw-x"])) == "BTTV"
+    assert agent_mod._emote_provider(iter([])) == "Emote"
 
 
 def test_rag_upgrades_multiterm_search_compressed_read_and_clip_alignment(tmp_path):

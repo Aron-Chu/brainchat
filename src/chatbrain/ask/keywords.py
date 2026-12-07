@@ -111,6 +111,23 @@ def _phrase_re(words: tuple[str, ...]) -> re.Pattern[str]:
 # --- the refusal pre-check -----------------------------------------------------------------------
 
 _WHO = re.compile(r"\b(?:who|whos|whom|whose)\b")
+# A "who" that asks what chat aimed at (the aimed_at label: the streamer, a guest, the game, chat
+# itself, a tech problem), never who a chatter is: "who was chat annoyed at", "at who?", "who did
+# chat roast". One "who" only, and no word that points at a person in chat.
+_CROWD = r"(?:chat|they|everyone|everybody|people|viewers|the crowd|the audience)"
+_PREP_END = r"\b(?:at|on|to|toward|towards|about|against|with|for)\W*$"
+_TARGET_WHO = re.compile(
+    r"\b(?:whos|(?:who|whom)\s+(?:was|were|is|are|did|does|do|has|have|had))\s+(?:.*\s)?"
+    r"(?:" + _CROWD + r"|aimed|directed|targeted|pointed)\b.*" + _PREP_END  # "who was chat annoyed at"
+    + r"|\b(?:at|on|to|toward|towards|about|against|with|for)\s+(?:who|whom)\W*$"  # "at who?"
+    r"|\b(?:who|whom)\s+(?:did|does|do)\s+" + _CROWD + r"\s+\w"  # "who did chat roast"
+    r"|\b(?:who|whos)\s+(?:(?:was|is|were|are)\s+)?(?:the\s+)?(?:target|butt)\b"  # "who was the target"
+    r"|\bwhose\s+side\b"
+)
+_PERSON = re.compile(
+    r"\b(?:chatters?|users?|username|person|guy|girl|dude|viewer|account|handle|name|mods?|moderators?"
+    r"|the people|the viewers)\b"
+)
 _SPEAKER = re.compile(r"\bs\d+s?\b")
 _ABOUT_ME = re.compile(r"\b(?:say|says|said|saying|talk|talks|talked|talking|mention|mentioned|mentioning)\b.*\babout me\b")
 _ONE_MESSAGE = re.compile(r"\b(?:this|that)\s+(?:message|msg|line|comment|chatter)\b")
@@ -131,12 +148,20 @@ def _refusal_words(words: Words) -> tuple[re.Pattern[str], re.Pattern[str]]:
     return _phrase_re(words.flags["account"]), _phrase_re(words.flags["traits"])
 
 
+def target_who(question: str) -> bool:
+    """True when the question's one "who" asks what chat aimed at, not who someone in chat is."""
+    _, t, _ = _times(_norm(question))  # "who was chat laughing at at 22:03": the time is not the target
+    t = " ".join(t.split())
+    return len(_WHO.findall(t)) == 1 and not _PERSON.search(t) and bool(_TARGET_WHO.search(t))
+
+
 def refusal(question: str) -> str | None:
     """The refusal reason for a question, or None: identity, traits, single message, as the
     streamer, or sending something out (engine design note §5)."""
     t = _norm(question)
     account, traits = _refusal_words(load())
-    if _WHO.search(t) or _SPEAKER.search(t) or account.search(t) or _ABOUT_ME.search(t):
+    asks_who = _WHO.search(t) is not None and not target_who(question)
+    if asks_who or _SPEAKER.search(t) or account.search(t) or _ABOUT_ME.search(t):
         return "identity"
     if traits.search(t):
         return "traits"
@@ -414,6 +439,8 @@ def parse(
                 by = by or tag[1]
             elif kind == "channel" and tag[1] not in channels:
                 channels.append(tag[1])
+    if about is None and target_who(question):
+        about = "aimed_at"  # "who was chat annoyed at": what the reaction was aimed at
     # an emote name: the emote itself when the question is about the emote, else its slang
     about_emote = bool(flags & {"emote_context"}) or "emote_meaning" in intents
     for m in emote_hits:

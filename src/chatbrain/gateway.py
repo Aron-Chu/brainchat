@@ -59,7 +59,9 @@ log = logging.getLogger("chatbrain.gateway")
 
 # Tier 1: empirically proven recent, fast, Pareto-optimal workhorses (normalized with "-" for ".").
 # Measured on the agent eval (5 Dec 2026): gpt-6.2-sol fastest, gpt-6.1-sol steadiest; this order
-# outranks price and the public latency figure among models equally healthy.
+# outranks price and the public latency figure among models equally healthy. Ranking looks only at
+# the live catalog, so an entry the provider no longer lists is ignored (claude-haiku-5-5 left
+# ModelGateway's catalog by 6 Dec 2026 and was dropped; it would still rank as tier 2 "recent").
 _TIER1_ORDER: tuple[str, ...] = (
     "gpt-6-2-sol",
     "gpt-6-1-sol",
@@ -67,7 +69,6 @@ _TIER1_ORDER: tuple[str, ...] = (
     "gemini-3-8-flash",
     "deepseek-v4-pro",
     "gemini-4-hydrogen",
-    "claude-haiku-5-5",
     "claude-sonnet-5-5",
 )
 _TIER1_INDEX: dict[str, int] = {name: i for i, name in enumerate(_TIER1_ORDER)}

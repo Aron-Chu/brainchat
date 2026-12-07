@@ -119,6 +119,9 @@ def test_classify_and_filter_recent_vs_legacy_heavy_superseded() -> None:
 
     for recent in ("gpt-6.2-sol", "gemini-3.8-flash", "claude-haiku-5-5", "claude-sonnet-5-5", "deepseek-v4-chat", "qwen3-32b"):
         assert by_id[recent].runnable, f"{recent} should be runnable"
+    # claude-haiku-5-5 left the live catalog (6 Dec 2026): no longer tier 1, still a recent model
+    assert by_id["claude-haiku-5-5"].tier == 2 and by_id["claude-haiku-5-5"].reason == "recent"
+    assert by_id["claude-sonnet-5-5"].tier == 1
 
     for legacy in ("gpt-4o", "gpt-5-mini", "claude-3-5-sonnet", "claude-sonnet-4", "gemini-2.5-flash", "deepseek-v3", "qwen2.5-7b", "llama-3.1-8b"):
         assert not by_id[legacy].runnable

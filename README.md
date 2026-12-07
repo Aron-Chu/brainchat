@@ -77,6 +77,17 @@ to private design notes that are not part of this repo.
    first and prints counts and status only. `--data-dir PATH` overrides `CHATBRAIN_DATA`
    for one run; `expire --now ISO` sets the clock for checks on made-up data.
 
+   Expiry runs only when a command runs, so set up a daily run once (C27). From the main
+   checkout, with `CHATBRAIN_DATA` set for your user (`setx CHATBRAIN_DATA <folder>`):
+
+   ```
+   powershell -ExecutionPolicy Bypass -File scripts\schedule-expiry.ps1 [-At 04:00] [-Remove]
+   ```
+
+   It registers a Task Scheduler task that runs `uv run chatbrain expire` from this folder
+   every day and shows only what that prints; its Last Run Result `0x0` means expiry finished
+   clean.
+
 4. Label Studio runs in Docker on `127.0.0.1:14610` only, with its files in
    `<data>/labelstudio`. Start Docker Desktop, then from this folder (with
    `CHATBRAIN_DATA` set):
@@ -262,6 +273,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
 - `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
+- `scripts/schedule-expiry.ps1`: registers the daily `chatbrain expire` task (C27).
 - `compose.yaml`: Label Studio 1.23.2 (pinned by digest) on `127.0.0.1:14610`, telemetry off, every Linux capability dropped and `no-new-privileges`.
 - `docs/LABELING_GUIDE.md`: the labeling guide (`cb_guide_2026_11_06_v1`); its definitions equal `labels_v1.json` `help`.
 - `docs/decisions.md`: the builder's calls, one line per choice the spec leaves open.

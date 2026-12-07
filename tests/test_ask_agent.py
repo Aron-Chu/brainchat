@@ -518,6 +518,50 @@ def test_overview_counts_every_stream_and_channel_not_just_the_ten_it_lists(tmp_
     assert fitted["streams_total"] == len(streams)  # the counts survive the shrink that drops the list
 
 
+def test_a_channel_with_no_stored_stream_says_so_instead_of_the_newest_stream(world):
+    page = pagekit.client(world).app.state.page
+    for tool in (agent_mod._tool_get_stream_overview, agent_mod._tool_top_emotes):
+        res, used = tool(page, {"channel": "fakechan09"}, default_stream_id=world.new)
+        assert res["no_stream_for_channel"] == "fakechan09" and used == []
+        assert res["note"] == "No stream is stored for channel fakechan09."
+        assert res["stored_channels"] == ["fakechan01"]
+        assert "target_stream" not in res and "emotes" not in res
+    res, _ = agent_mod._tool_get_stream_overview(page, {"channel": "FAKECHAN01"}, default_stream_id=None)
+    assert res["target_stream"]["stream_id"] == world.new
+
+
+def test_a_named_channel_wins_over_the_stream_the_ask_came_from(tmp_path):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+    page = pagekit.client(w).app.state.page
+    streams = page.streams(page.now())
+    here = streams[0]
+    other = next(s for s in streams if s.channel != here.channel)
+    res, _ = agent_mod._tool_get_stream_overview(page, {"channel": other.channel}, default_stream_id=here.stream_id)
+    assert res["target_stream"]["channel"] == other.channel
+    assert res["target_stream"]["stream_id"] == other.stream_id  # that channel's newest
+
+
+def test_agent_answers_that_no_stream_is_stored_for_a_missing_channel(world):
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Tool result"):
+            assert "No stream is stored for channel fakechan09." in last
+            return {"action": "answer", "answer": "No stream is stored for channel fakechan09.", "window_ids": [],
+                    "follow_ups": []}  # fmt: skip
+        return {"action": "tool", "tool": "get_stream_overview", "args": {"channel": "fakechan09"}, "why": "Looked up"}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "How hyped was chat on fakechan09's last stream?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 2
+        assert "No stream is stored for channel fakechan09." in article
+        assert "never answer from another channel's stream" in bodies[0]["messages"][0]["content"]
+    finally:
+        nr.close()
+
+
 def test_top_emotes_carry_glossary_hints(world):
     page = pagekit.client(world).app.state.page
     res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new}, default_stream_id=world.new)

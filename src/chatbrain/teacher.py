@@ -429,8 +429,12 @@ def run_gateway(
     timeout_s: float = TIMEOUT_S,
     clock: Callable[[], float] = time.monotonic,
     all_moments: bool = False,
+    stream_id: str | None = None,
 ) -> int:
-    """Suggest for up to ``limit`` eligible windows using ModelGateway; returns recorded row count."""
+    """Suggest for up to ``limit`` eligible windows using ModelGateway; returns recorded row count.
+
+    With ``all_moments``, ``stream_id`` keeps the batch to that stream's Moments (``after-stream``).
+    """
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
         raise ValueError("limit must be a whole number >= 0")
     now_s = iso(now)
@@ -443,7 +447,7 @@ def run_gateway(
         return iso(now + timedelta(seconds=clock() - started))
 
     recorded = 0
-    for window_id in _candidates(store, now_s, limit, all_moments=all_moments):
+    for window_id in _candidates(store, now_s, limit, all_moments=all_moments, stream_id=stream_id):
         with store.lock:
             if not _qualifies(store.conn, window_id, moment(), all_moments=all_moments):
                 continue
@@ -457,11 +461,16 @@ def run_gateway(
     return recorded
 
 
-def _candidates(store: Store, now_s: str, limit: int, *, all_moments: bool = False) -> list[str]:
+def _candidates(
+    store: Store, now_s: str, limit: int, *, all_moments: bool = False, stream_id: str | None = None
+) -> list[str]:
+    if stream_id is not None and not all_moments:
+        raise ValueError("stream_id needs all_moments")
     with store.lock:
         if all_moments:
+            only = "" if stream_id is None else " AND w.stream_id = :stream"
             sql = (
-                f"SELECT w.window_id FROM windows w WHERE {_ELIGIBLE_ALL_MOMENTS}"
+                f"SELECT w.window_id FROM windows w WHERE {_ELIGIBLE_ALL_MOMENTS}{only}"
                 " ORDER BY w.anchor_at, w.window_id LIMIT :limit"
             )
         else:
@@ -469,7 +478,7 @@ def _candidates(store: Store, now_s: str, limit: int, *, all_moments: bool = Fal
                 "SELECT w.window_id FROM windows w JOIN assignments a ON a.window_id = w.window_id"
                 f" WHERE {_ELIGIBLE} ORDER BY w.text_expires_at, w.window_id LIMIT :limit"
             )
-        rows = store.conn.execute(sql, {"now": now_s, "limit": limit}).fetchall()
+        rows = store.conn.execute(sql, {"now": now_s, "limit": limit, "stream": stream_id}).fetchall()
     return [r[0] for r in rows]
 
 

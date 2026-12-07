@@ -1,8 +1,9 @@
 """The ``chatbrain`` command: ``import``, ``deletions``, ``window-list``, ``expire``,
 ``assign``, ``repeats``, ``pick-rare``, ``ls-setup``, ``ls-push``, ``ls-pull``, ``suggest``,
 ``train``, ``page``, ``ask-eval``, ``demo``, ``account`` (sign-ins, off unless
-``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``) and ``picks`` (the
-ReplayForge pick bridge; see ``chatbrain.picks.commands``).
+``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``), ``picks`` (the
+ReplayForge pick bridge; see ``chatbrain.picks.commands``) and ``after-stream`` (one ended
+stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``).
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -404,6 +405,20 @@ def _parser() -> argparse.ArgumentParser:
         help="skip reading the VOD's viewer clip titles (title, offset and views only) on live exports",
     )
     p.set_defaults(command=_export_vod)
+
+    p = sub.add_parser(
+        "after-stream",
+        help="one ended stream, start to finish: export-vod --import, suggest for each of its Moments, then"
+        f" picks send (picks preview while {picks_replayforge.API_ENV} is not set)",
+    )
+    p.add_argument("vod", metavar="VOD", help="Twitch VOD ID or URL")
+    p.add_argument(
+        "--provider", default=providers.DEFAULT, choices=hosted,
+        help=f"who reads the Moments (default: {providers.DEFAULT})",
+    )  # fmt: skip
+    p.add_argument("--model", default=None, type=_model, metavar="NAME", help="model name (default: auto)")
+    p.add_argument("--no-fallback", action="store_true", help="pin to --model without automatic failover")
+    p.set_defaults(command=_after_stream)
 
     p = sub.add_parser("demo", help="run the whole loop on made-up chat in <data>/demo")
     p.add_argument("--seed", required=True, type=_int_seed, metavar="S", help="the made-up chat and every other seed")
@@ -895,8 +910,9 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
             gw = _hosted_narrator(entry, args)
             try:
                 recorded = teacher.run_gateway(
-                    store, scheme_module.load(), now, args.limit, gw, all_moments=all_moments
-                )
+                    store, scheme_module.load(), now, args.limit, gw, all_moments=all_moments,
+                    stream_id=getattr(args, "stream", None),
+                )  # fmt: skip
             finally:
                 gw_summary = gw.stats_summary()
                 gw.close()
@@ -1163,6 +1179,67 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
             f" {imp.skipped_language} skipped (language), {imp.skipped_expired} skipped (expired)"
         )
     return 0
+
+
+AFTER_STREAM_SUGGEST = 100  # above export-vod's Moment cap, so each of the stream's Moments is read
+
+
+def _after_stream(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    """One ended stream, start to finish, as the existing commands do it, in order.
+
+    1. ``export-vod VOD --import``;
+    2. ``suggest --all-moments`` on this stream's Moments only;
+    3. ``picks send``, or ``picks preview --vod`` while ReplayForge isn't set up.
+
+    Safe to run again: the import counts duplicates, a Moment with a suggestion isn't asked
+    about twice, and a pick's ``pick_id`` makes a repeat send a no-op. Counts and status only.
+    """
+    try:
+        vod_id = vod_export.parse_vod_id(args.vod)
+    except vod_export.VodExportError as exc:
+        print(f"after-stream: {exc}")
+        return 2
+    parser = _parser()
+
+    def step(argv: list[str], **extra: object) -> argparse.Namespace:
+        ns = parser.parse_args(argv)
+        ns.ls = args.ls
+        for k, v in extra.items():
+            setattr(ns, k, v)
+        return ns
+
+    print("after-stream 1/3: export-vod --import")
+    rc = _export_vod(store, data, now, step(["export-vod", vod_id, "--import"]))
+    if rc != 0:
+        return rc
+    stream_id = f"twvod-{vod_id}"
+    with store.lock:
+        channel = store.conn.execute("SELECT MIN(channel) FROM windows WHERE stream_id = ?", (stream_id,)).fetchone()[0]
+    if channel is None:
+        print("after-stream: this VOD gave no windows (language or expiry); nothing to read or pick")
+        return 1
+
+    print(f"after-stream 2/3: suggest for this stream's Moments ({args.provider})")
+    argv = ["suggest", "--provider", args.provider, "--all-moments", "--limit", str(AFTER_STREAM_SUGGEST)]
+    if args.model:
+        argv += ["--model", args.model]
+    if args.no_fallback:
+        argv.append("--no-fallback")
+    rc = _suggest(store, data, now, step(argv, stream=stream_id))
+    if rc != 0:
+        print("after-stream: stopped before picks; run it again to finish (done steps aren't repeated)")
+        return rc
+
+    print("after-stream 3/3: picks")
+    picks_outbox.ensure(store)
+    if not any(ch.on for ch in picks_outbox.channels(store) if ch.name == channel):
+        print(f"after-stream: picks are off for {channel}. Switch it on once, only if your ReplayForge workspace"
+              f" may clip it: uv run chatbrain picks channel {channel} on")  # fmt: skip
+        return 0
+    if os.environ.get(picks_replayforge.API_ENV, "").strip():
+        return picks_commands.run(store, data, now, step(["picks", "send"]))
+    print(f"after-stream: {picks_replayforge.API_ENV} is not set, so this is a preview; nothing is sent")
+    return picks_commands.run(store, data, now, step(["picks", "preview", "--vod", vod_id]))
 
 
 def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:

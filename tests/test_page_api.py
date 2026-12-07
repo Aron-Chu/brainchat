@@ -443,6 +443,7 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             world_json = c.get("/api/v1/world").json()
             assert world_json["model"] is True
             assert world_json["model_provider"] == "modelgateway"
+            assert world_json["model_provider_label"] == "ModelGateway"
             home_html = c.get("/").text
             assert "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption." in home_html
             assert "Runs on this PC." not in home_html

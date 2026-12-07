@@ -243,6 +243,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/lstudio/sync.py`: push, pull with provenance, and adoption of tasks the store lost track of.
 - `src/chatbrain/ollama.py`: the one gate in front of Ollama: a loopback-only client with no proxies or redirects, and the 0.31.2 version check.
 - `src/chatbrain/gateway.py`: ModelGateway (`https://www.modelgateway.co` only) recent-model selector, live health ranker, probe and failover narrator (`--provider modelgateway`).
+- `src/chatbrain/providers.py`: the hosted-provider registry. Each entry gives a name, label, base URL, allowed hosts, Credential Manager entry and optional status feed; `--provider` choices and `chatbrain key set [--provider NAME]` come from it. It ships with ModelGateway only.
 - `src/chatbrain/vod_export.py`: privacy-hardened public Twitch VOD exporter (`https://gql.twitch.tv/gql` + optional 7TV/BTTV/FFZ emote catalogs, or `--from-json`) producing validated `chatbrain-export/3` files (`/2` offline or with `--no-clips`).
 - `src/chatbrain/teacher.py`: teacher suggestions: the JSON schema, the prompt, reading the reply, and the batch over suggested windows.
 - `src/chatbrain/features.py`: model inputs: counted numbers and emote-ID counts (rung 0), one document per window (rung 1).

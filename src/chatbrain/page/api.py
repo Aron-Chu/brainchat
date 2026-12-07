@@ -37,6 +37,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from .. import providers
 from ..export_format import iso
 from . import app as app_mod
 
@@ -238,9 +239,18 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         "made_up": p.made_up,
         "model": page.narrator is not None,
         "model_provider": getattr(page.narrator, "provider", "ollama") if page.narrator is not None else "none",
+        "model_provider_label": _provider_label(page.narrator),
         "model_name": page.narrator.model if page.narrator is not None else None,
         "streams": out,
     }
+
+
+def _provider_label(nr: Any) -> str | None:
+    """What Studio shows for the model: the hosted provider's label, "Ollama", or None for no model."""
+    if nr is None:
+        return None
+    entry = providers.hosted(nr)
+    return entry.label if entry is not None else "Ollama"
 
 
 def _caption_text(parts: list[Any] | None) -> str | None:

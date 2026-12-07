@@ -83,7 +83,7 @@ def run(
     if limit is not None:
         entries = entries[:limit]
     is_gateway = isinstance(nr, gateway.GatewayNarrator)
-    provider = "ModelGateway" if is_gateway else "Ollama"
+    provider = nr.label if is_gateway else "Ollama"
     try:
         nr.check()
     except (ollama.OllamaError, gateway.GatewayError) as exc:

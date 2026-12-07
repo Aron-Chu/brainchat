@@ -116,7 +116,7 @@ from pathlib import Path
 
 import httpx
 
-from . import assign, expiry, fake, gateway, ingest, keystore, narrator, ollama, paths, teacher, vod_export
+from . import assign, expiry, fake, gateway, ingest, keystore, narrator, ollama, paths, providers, teacher, vod_export
 from . import scheme as scheme_module
 from .export_format import ExportRejected, iso, parse_dt, parse_export
 from .lstudio import client as lsclient
@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         args.name == "ask-eval"
         and args.stream is None
         and not args.report
-        and (args.provider == "modelgateway" or args.mode == "agent")
+        and (args.provider != "ollama" or args.mode == "agent")
         and args.data_dir is None
         and not os.environ.get(paths.ENV_VAR)
     ):
@@ -200,6 +200,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--data-dir", metavar="PATH", help="data folder for this run (default: CHATBRAIN_DATA)")
     sub = parser.add_subparsers(dest="name", required=True, metavar="COMMAND")
+    hosted = providers.names()  # the hosted providers in ``providers.REGISTRY``
+    model_providers = ("ollama", *hosted)
+    hosted_or = " or ".join(hosted)
+    hosted_labels = " or ".join(providers.get(n).label for n in hosted)
 
     p = sub.add_parser("import", help="import export files (default: every export in <data>/inbox), then delete them")
     p.add_argument("paths", nargs="*", metavar="PATH")
@@ -240,23 +244,25 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ls-pull", help="store your Label Studio annotations as labels")
     p.set_defaults(command=_ls_pull)
 
-    p = sub.add_parser("suggest", help="ask the teacher (Ollama or ModelGateway) to suggest answers for suggested windows")
+    p = sub.add_parser(
+        "suggest", help=f"ask the teacher (Ollama or {hosted_labels}) to suggest answers for suggested windows"
+    )
     p.add_argument("--limit", required=True, type=_limit, metavar="N", help="at most this many windows")
     p.add_argument(
-        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        "--provider", default="ollama", choices=model_providers,
         help="teacher provider (default: ollama)",
     )  # fmt: skip
     p.add_argument(
         "--model", default=None, type=_model, metavar="NAME",
-        help=f"model name (default: {teacher.DEFAULT_MODEL} for ollama, auto for modelgateway)",
+        help=f"model name (default: {teacher.DEFAULT_MODEL} for ollama, auto for {hosted_or})",
     )
     p.add_argument(
         "--no-fallback", action="store_true",
-        help="with --provider modelgateway, pin to --model without automatic failover",
+        help=f"with --provider {hosted_or}, pin to --model without automatic failover",
     )  # fmt: skip
     p.add_argument(
         "--all-moments", action="store_true",
-        help="with --provider modelgateway, suggest for all unlabeled Moments without needing assign",
+        help=f"with --provider {hosted_or}, suggest for all unlabeled Moments without needing assign",
     )  # fmt: skip
     p.set_defaults(command=_suggest)
 
@@ -275,25 +281,25 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--port", default=PAGE_PORT, type=_port, metavar="N", help=f"default: {PAGE_PORT}")
     p.add_argument(
-        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        "--provider", default="ollama", choices=model_providers,
         help="model provider for ask reading and captions (default: ollama)",
     )  # fmt: skip
     p.add_argument(
         "--model", default=None, type=_model, metavar="NAME",
-        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for modelgateway)",
+        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for {hosted_or})",
     )  # fmt: skip
     p.add_argument(
         "--no-fallback", action="store_true",
-        help="with --provider modelgateway, pin to --model without automatic failover",
+        help=f"with --provider {hosted_or}, pin to --model without automatic failover",
     )  # fmt: skip
     p.add_argument("--cpu-captions", action="store_true", help="write captions even while the model runs on the CPU")
     p.add_argument(
         "--show-suggestions", action="store_true",
-        help="show teacher/ModelGateway suggestions on unlabeled Moments (opt-in)",
+        help=f"show teacher/{hosted_labels} suggestions on unlabeled Moments (opt-in)",
     )  # fmt: skip
     p.add_argument(
         "--ask-mode", default="auto", choices=("auto", "agent", "classic"),
-        help="ask engine: agent (open-ended streaming/ReplayForge analyst, default for modelgateway) or classic",
+        help=f"ask engine: agent (open-ended streaming/ReplayForge analyst, default for {hosted_or}) or classic",
     )  # fmt: skip
     p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call a model")
     p.set_defaults(command=_page)
@@ -304,16 +310,16 @@ def _parser() -> argparse.ArgumentParser:
         help="classic (60 fixed-intent questions) or agent (streaming/ReplayForge prompt database)",
     )  # fmt: skip
     p.add_argument(
-        "--provider", default="ollama", choices=("ollama", "modelgateway"),
+        "--provider", default="ollama", choices=model_providers,
         help="model provider (default: ollama)",
     )  # fmt: skip
     p.add_argument(
         "--model", default=None, type=_model, metavar="NAME",
-        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for modelgateway)",
+        help=f"model name (default: {narrator.DEFAULT_MODEL} for ollama, auto for {hosted_or})",
     )  # fmt: skip
     p.add_argument(
         "--no-fallback", action="store_true",
-        help="with --provider modelgateway, pin to --model without automatic failover",
+        help=f"with --provider {hosted_or}, pin to --model without automatic failover",
     )  # fmt: skip
     p.add_argument("--limit", type=_limit, default=None, metavar="N", help="evaluate only the first N questions")
     p.add_argument(
@@ -344,8 +350,12 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "gateway-models",
-        help="rank recent/efficient ModelGateway models by live health and optionally probe them",
+        help="rank a hosted provider's recent/efficient models by live health and optionally probe them",
     )
+    p.add_argument(
+        "--provider", default=providers.DEFAULT, choices=hosted,
+        help=f"the hosted provider (default: {providers.DEFAULT})",
+    )  # fmt: skip
     p.add_argument("--all", action="store_true", help="also show excluded legacy, heavy, and superseded models")
     p.add_argument(
         "--probe", action="store_true",
@@ -399,8 +409,12 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     p.set_defaults(command=_demo)
 
-    p = sub.add_parser("key", help="store, check or remove the ModelGateway key in Windows Credential Manager")
+    p = sub.add_parser("key", help="store, check or remove a hosted provider's key in Windows Credential Manager")
     p.add_argument("action", choices=("set", "status", "clear"), help="set: type it in hidden; never printed")
+    p.add_argument(
+        "--provider", default=providers.DEFAULT, choices=hosted,
+        help=f"whose key: each has its own entry (default: {providers.DEFAULT})",
+    )  # fmt: skip
 
     p = sub.add_parser(
         "account", help="sign in with Twitch or Kick, or link StreamPulse (off unless CHATBRAIN_ACCOUNTS=1)"
@@ -857,15 +871,11 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
     code = 0
     started = time.monotonic()
     gw_summary: dict[str, object] | None = None
+    entry = _hosted(args)
     try:
         all_moments = bool(getattr(args, "all_moments", False))
-        if getattr(args, "provider", "ollama") == "modelgateway":
-            gw = gateway.GatewayNarrator(
-                gateway.api_key(),
-                model=args.model or "auto",
-                allow_fallback=not getattr(args, "no_fallback", False),
-                transport=_gateway_transport(),
-            )
+        if entry is not None:
+            gw = _hosted_narrator(entry, args)
             try:
                 recorded = teacher.run_gateway(
                     store, scheme_module.load(), now, args.limit, gw, all_moments=all_moments
@@ -875,7 +885,7 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
                 gw.close()
         else:
             if all_moments:
-                print("suggest: --all-moments is supported with --provider modelgateway only")
+                print(f"suggest: --all-moments is supported with --provider {' or '.join(providers.names())} only")
                 return 1
             with _ollama_client() as client:
                 recorded = teacher.run(
@@ -888,7 +898,7 @@ def _suggest(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         print(f"Ollama: {exc}")
         code = 1
     except gateway.GatewayError as exc:
-        print(f"ModelGateway: {exc}")
+        print(f"{entry.label if entry is not None else 'Hosted model'}: {exc}")
         code = 1
     else:
         line = f"recorded {recorded} suggestion(s)"
@@ -1001,8 +1011,25 @@ def _print_adopted(recorded: int, unknown: int) -> None:
 
 
 def _gateway_transport() -> httpx.BaseTransport | None:
-    """Optional httpx transport for ModelGateway (tests replace this with a MockTransport)."""
+    """Optional httpx transport for the hosted provider (tests replace this with a MockTransport)."""
     return None
+
+
+def _hosted(args: argparse.Namespace) -> providers.Provider | None:
+    """The hosted provider ``--provider`` names, or None for the local model (Ollama)."""
+    name = getattr(args, "provider", "ollama")
+    return None if name == "ollama" else providers.get(name)
+
+
+def _hosted_narrator(entry: providers.Provider, args: argparse.Namespace) -> gateway.GatewayNarrator:
+    """A narrator on ``entry`` with its own key, ``--model`` (default auto) and ``--no-fallback``."""
+    return gateway.GatewayNarrator(
+        gateway.api_key(entry),
+        provider=entry,
+        model=args.model or "auto",
+        allow_fallback=not getattr(args, "no_fallback", False),
+        transport=_gateway_transport(),
+    )
 
 
 def _twitch_transport() -> httpx.BaseTransport | None:
@@ -1124,16 +1151,11 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
 
     _run_expiry(store, data, now, args.ls)  # with Label Studio, so its annotations are pulled first (B11)
     gw: gateway.GatewayNarrator | None = None
+    entry = _hosted(args)
     if args.no_model:
         nr = None
-    elif args.provider == "modelgateway":
-        model_spec = args.model or "auto"
-        gw = gateway.GatewayNarrator(
-            gateway.api_key(),
-            model=model_spec,
-            allow_fallback=not args.no_fallback,
-            transport=_gateway_transport(),
-        )
+    elif entry is not None:
+        gw = _hosted_narrator(entry, args)
         nr = gw
     else:
         model_name = args.model or narrator.DEFAULT_MODEL
@@ -1141,7 +1163,7 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     show_sug = bool(getattr(args, "show_suggestions", False))
     raw_mode = getattr(args, "ask_mode", "auto")
     if raw_mode == "auto":
-        ask_mode = "agent" if (nr is not None and args.provider == "modelgateway") else "classic"
+        ask_mode = "agent" if (nr is not None and entry is not None) else "classic"
     else:
         ask_mode = raw_mode if nr is not None else "classic"
     app = page_app.create_app(
@@ -1210,14 +1232,9 @@ def _run_ask_eval(
         questions = args.questions if args.questions is not None else ASK_QUESTIONS
         return evaluate.run(nr, scheme_module.load(), questions, now, print, limit=args.limit)
 
-    if args.provider == "modelgateway":
-        model_spec = args.model or "auto"
-        nr = gateway.GatewayNarrator(
-            gateway.api_key(),
-            model=model_spec,
-            allow_fallback=not args.no_fallback,
-            transport=_gateway_transport(),
-        )
+    entry = _hosted(args)
+    if entry is not None:
+        nr = _hosted_narrator(entry, args)
         try:
             return _invoke(nr)
         finally:
@@ -1268,46 +1285,52 @@ def _account(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
 
 
 def _key(args: argparse.Namespace) -> int:
-    """``chatbrain key``: the ModelGateway key in Windows Credential Manager. It is never printed."""
+    """``chatbrain key``: a hosted provider's key in Windows Credential Manager, under that provider's
+    own entry. It is never printed."""
+    entry = providers.get(args.provider)
+    name = entry.label
     try:
         if args.action == "status":
-            src = gateway.key_source()
-            print(f"ModelGateway key: from {src}" if src else "ModelGateway key: not set. Run: uv run chatbrain key set")
+            src = gateway.key_source(entry)
+            print(f"{name} key: from {src}" if src else f"{name} key: not set. Run: {entry.key_command()}")
             return 0
         if args.action == "clear":
-            gone = keystore.delete()
-            print("ModelGateway key: removed from Windows Credential Manager" if gone else "ModelGateway key: none stored")
-            if gateway._env_key():
-                print("MODELGATEWAY_API_KEY is still set in this environment, and BrainChat still uses it.")
+            gone = keystore.delete(entry.key_target)
+            print(f"{name} key: removed from Windows Credential Manager" if gone else f"{name} key: none stored")
+            if var := gateway._env_var(entry):
+                print(f"{var} is still set in this environment, and BrainChat still uses it.")
             return 0
-        key = getpass.getpass("ModelGateway key (typed in hidden; Enter stores it): ")
-        keystore.write(key)
+        key = getpass.getpass(f"{name} key (typed in hidden; Enter stores it): ")
+        keystore.write(entry.key_target, key, name)
     except (ValueError, OSError) as exc:
         print(f"key: {exc}")
         return 1
-    print(f"ModelGateway key: stored in Windows Credential Manager ({keystore.TARGET}).")
+    print(f"{name} key: stored in Windows Credential Manager ({entry.key_target}).")
     print("The page and BrainChat's own commands read it from there; restart a running page to use it.")
-    if gateway._env_key():
-        print("MODELGATEWAY_API_KEY is also set in this environment, and it wins while it is.")
+    if var := gateway._env_var(entry):
+        print(f"{var} is also set in this environment, and it wins while it is.")
     return 0
 
 
 def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
-    api_key = gateway.api_key()
+    entry = providers.get(getattr(args, "provider", providers.DEFAULT))
+    name = entry.label
+    api_key = gateway.api_key(entry)
     transport = _gateway_transport()
     try:
         ranked, catalog_from_key, health_ok = gateway.inspect_gateway_models(
             api_key=api_key,
+            provider=entry,
             transport=transport,
         )
     except gateway.GatewayError as exc:
-        print(f"ModelGateway: {exc}")
+        print(f"{name}: {exc}")
         return 1
     runnable = [r for r in ranked if r.runnable]
     excluded = [r for r in ranked if not r.runnable]
     src_parts = ["v1/models" if catalog_from_key else "public-status-only"]
     src_parts.append("24h-metrics" if health_ok else "no-metrics")
-    print(f"ModelGateway ({', '.join(src_parts)}): {len(runnable)} recent runnable, {len(excluded)} excluded")
+    print(f"{name} ({', '.join(src_parts)}): {len(runnable)} recent runnable, {len(excluded)} excluded")
     shown = ranked if args.all else runnable
     if not shown:
         print("  (no runnable recent models found)")
@@ -1317,7 +1340,7 @@ def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
     if not args.probe:
         return 0
     if not api_key:
-        print("ModelGateway: no key; run uv run chatbrain key set to run --probe")
+        print(f"{name}: no key; run {entry.key_command()} to run --probe")
         return 1
     try:
         results = gateway.probe_recent_models(
@@ -1327,10 +1350,11 @@ def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
             now=now,
             limit=args.limit,
             timeout_s=args.timeout,
+            provider=entry,
             transport=transport,
         )
     except gateway.GatewayError as exc:
-        print(f"ModelGateway: {exc}")
+        print(f"{name}: {exc}")
         return 1
     print(f"probe (top {len(results)} runnable, 1 made-up BrainChat check):")
     if not results:

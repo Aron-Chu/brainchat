@@ -41,7 +41,7 @@ from typing import Any
 
 from .. import glossary
 from .. import narrator as nar
-from .. import ollama
+from .. import ollama, providers
 from ..export_format import iso
 from ..gateway import GatewayError
 from ..page import app as app_mod
@@ -1457,7 +1457,8 @@ def run_agent(
                         follow_ups.append(fclean)
                         if len(follow_ups) >= MAX_FOLLOW_UPS:
                             break
-            prov_label = "ModelGateway" if getattr(nr, "provider", "") == "modelgateway" else "local model"
+            entry = providers.hosted(nr)
+            prov_label = entry.label if entry is not None else "local model"
             steps.append({"text": f"Answered with {prov_label} ({nr.model})", "state": "done", "ms": call_ms})
             log.info(
                 "agent outcome=ok tools=%d cited=%d touched=%d ms=%d",

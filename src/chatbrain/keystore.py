@@ -1,10 +1,11 @@
-"""The ModelGateway key, kept in Windows Credential Manager (5 Dec 2026).
+"""Each hosted model provider's key, kept in Windows Credential Manager (5 Dec 2026).
 
-``chatbrain key set`` stores it once, typed in hidden; the page and BrainChat's own commands read it
-in their own process. It never sits in a file, the repo or the data folder, and it goes into one
-place only: the Authorization header of a request to modelgateway.co (``gateway.make_client``). No
-prompt, tool result, log line or page ever holds it, so nothing typed in chat or asked on the page
-can make a model repeat it: the model never sees it.
+``chatbrain key set [--provider NAME]`` stores one, typed in hidden, under that provider's own entry
+(``providers.Provider.key_target``; ModelGateway's is ``chatbrain/modelgateway``). The page and
+BrainChat's own commands read it in their own process. It never sits in a file, the repo or the data
+folder, and it goes into one place only: the Authorization header of a request to that provider's
+allowed hosts (``gateway.make_client``). No prompt, tool result, log line or page ever holds it, so
+nothing typed in chat or asked on the page can make a model repeat it: the model never sees it.
 
 Credential Manager keeps it encrypted for this Windows user on this PC (not roaming). Any program
 running as this user can still read it, as with an environment variable.
@@ -16,7 +17,6 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-TARGET = "chatbrain/modelgateway"
 _GENERIC = 1  # CRED_TYPE_GENERIC
 _LOCAL_MACHINE = 2  # CRED_PERSIST_LOCAL_MACHINE: this user, this PC, across sign-ins; never roams
 _NOT_FOUND = 1168  # ERROR_NOT_FOUND
@@ -111,23 +111,24 @@ def delete_secret(target: str) -> bool:
     raise OSError(err, "Windows Credential Manager refused to remove the entry")
 
 
-def read() -> str | None:
-    """The stored key, or None when there is none (or this isn't Windows)."""
-    return read_secret(TARGET)
+def read(target: str) -> str | None:
+    """The key stored under ``target``, or None when there is none (or this isn't Windows)."""
+    return read_secret(target)
 
 
 def valid(key: str) -> bool:
     return 0 < len(key) <= KEY_MAX and not any(ch.isspace() for ch in key) and key.isprintable()
 
 
-def write(key: str) -> None:
-    """Store ``key``, replacing any stored one. Raises ValueError for a blank or odd key, OSError on failure."""
+def write(target: str, key: str, label: str) -> None:
+    """Store ``key`` under ``target``, replacing any stored one. ``label`` names the provider in the
+    entry's comment. Raises ValueError for a blank or odd key, OSError on failure."""
     key = key.strip()
     if not valid(key):
         raise ValueError("the key must be 1-512 printable characters with no spaces")
-    write_secret(TARGET, key, "BrainChat: ModelGateway API key")
+    write_secret(target, key, f"BrainChat: {label} API key")
 
 
-def delete() -> bool:
-    """Remove the stored key. False when there was none."""
-    return delete_secret(TARGET)
+def delete(target: str) -> bool:
+    """Remove the key stored under ``target``. False when there was none."""
+    return delete_secret(target)

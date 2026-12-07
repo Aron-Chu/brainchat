@@ -16,7 +16,7 @@ def _no_real_data_folder(monkeypatch):
 def _no_stored_gateway_key(monkeypatch):
     # No test may pick up the owner's real ModelGateway key from Windows Credential Manager: a test
     # that needs a key passes a made-up one, or sets MODELGATEWAY_API_KEY to one.
-    monkeypatch.setattr(keystore, "read", lambda: None)
+    monkeypatch.setattr(keystore, "read", lambda target: None)
 
 
 TEST_TARGET = "chatbrain-test/"  # the only Credential Manager names a test may reach for real

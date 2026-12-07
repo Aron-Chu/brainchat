@@ -83,7 +83,8 @@ class Asked:
     refined: bool = False  # step 1 swapped the chips
     caption: list[Any] = field(default_factory=list)  # text and (n, window_id) citations
     no_caption: str | None = None  # why there is no caption, when one was wanted
-    provider: str = "ollama"  # "none", "ollama", or "modelgateway"
+    provider: str = "ollama"  # "none", "ollama", or a hosted provider's name (``providers``)
+    provider_label: str | None = None  # the hosted provider's label, e.g. "ModelGateway"; None for local
     answer_parts: list[Any] = field(default_factory=list)  # agent answer text & (n, window_id) citations
     agent_refused: bool = False  # True when the agent refused off-topic / abuse / rate-limit
     agent_follow_ups: list[str] = field(default_factory=list)  # natural-language follow-up questions

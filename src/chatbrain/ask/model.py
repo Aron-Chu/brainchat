@@ -44,13 +44,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import narrator as nar
-from .. import ollama
+from .. import ollama, providers
 from ..export_format import parse_dt
 from ..gateway import GatewayError
 from ..page import app as app_mod
 
 PROVIDER_ERRORS = (ollama.OllamaError, GatewayError)
 from ..page.app import Refused
+from ..providers import Provider
 from . import query as q_mod
 from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _size, at_read_note, ms_of, run
 
@@ -87,7 +88,7 @@ READ_LINE = {
     "old": _NOT_RUNNING,
     "missing": _NOT_RUNNING,
     "not_loopback": _NOT_RUNNING,
-    "no_key": "No ModelGateway key is set; words were matched to filters",
+    "no_key": "No {label} key is set; words were matched to filters",
 }
 FALLBACK = ("unusable", "failed", "timeout", "busy", "off", "old", "missing", "not_loopback", "no_key", "stopped")
 # How a step 1 row ends (F3's icons): it ran and didn't finish, or it never ran; else done.
@@ -109,25 +110,26 @@ _CITE = re.compile(r"\[(\d+)\]")
 # --- the dock --------------------------------------------------------------------------------------
 
 
-def _fix(problem: str | None, model: str) -> tuple[str, str | None, str] | None:
+def _fix(problem: str | None, model: str, entry: Provider | None) -> tuple[str, str | None, str] | None:
     """The banner's fix as (text before, code, text after)."""
+    key_command = entry.key_command() if entry is not None else "uv run chatbrain key set"
     return {
         "off": ("Start Ollama with ", "ollama serve", "."),
         "old": ("Update Ollama to 0.31.2 or newer.", None, ""),
         "missing": ("Get the model with ", f"ollama pull {model}", "."),
         "not_loopback": ("BrainChat uses Ollama only on this PC (127.0.0.1).", None, ""),
-        "no_key": ("Store the key once with ", "uv run chatbrain key set", ", then restart the page."),
+        "no_key": ("Store the key once with ", key_command, ", then restart the page."),
         "timeout": ("BrainChat asks the model again in half a minute.", None, ""),
     }.get(problem or "")
 
 
 LOC_LOCAL = "Runs on this PC. Numbers come from stored labels and counts."
-LOC_GATEWAY = (
-    "Uses ModelGateway (modelgateway.co): sends your question, and up to 5 chat lines (no names) per caption."
+LOC_HOSTED = (
+    "Uses {label} ({site}): sends your question, and up to 5 chat lines (no names) per caption."
     " Numbers come from stored labels and counts."
 )
-LOC_GATEWAY_AGENT = (
-    "Uses ModelGateway (modelgateway.co): streaming & ReplayForge chat analyst. Sends your question and anonymized"
+LOC_HOSTED_AGENT = (
+    "Uses {label} ({site}): streaming & ReplayForge chat analyst. Sends your question and anonymized"
     " chat excerpts (s1…; never usernames)."
 )
 
@@ -136,26 +138,35 @@ def _provider(nr: Any) -> str:
     return getattr(nr, "provider", "ollama") if nr is not None else "none"
 
 
+def _label(entry: Provider | None) -> str:
+    """The hosted provider's name in a sentence, or "the local model"."""
+    return entry.label if entry is not None else "the local model"
+
+
 def dock(page: Any) -> dict[str, Any]:
     """What the dock says about the model: the amber banner only on a fallback (with its fix),
     and the CPU line when the model runs there."""
     nr = page.narrator
     prov = _provider(nr)
+    entry = providers.hosted(nr)
     is_agent = getattr(page, "ask_mode", "classic") == "agent"
-    loc = (LOC_GATEWAY_AGENT if is_agent else LOC_GATEWAY) if prov == "modelgateway" else LOC_LOCAL
+    if entry is not None:
+        loc = (LOC_HOSTED_AGENT if is_agent else LOC_HOSTED).format(label=entry.label, site=entry.site)
+    else:
+        loc = LOC_LOCAL
     if nr is None:  # ``page --no-model``: 10b's banner
         return {"banner": True, "head": HEAD_OFF, "body": BODY, "fix": None, "slow": None, "provider": prov, "loc": loc}
     st = nr.state()
     if not st.ok:
-        if prov == "modelgateway":
+        if entry is not None:
             head = (
-                "Asking is limited: ModelGateway didn't answer in time."
+                f"Asking is limited: {entry.label} didn't answer in time."
                 if st.problem == "timeout"
-                else "Asking is limited: ModelGateway isn't ready."
+                else f"Asking is limited: {entry.label} isn't ready."
             )
         else:
             head = HEAD_TIMEOUT if st.problem == "timeout" else HEAD_OFF
-        return {"banner": True, "head": head, "body": BODY, "fix": _fix(st.problem, nr.model), "slow": None, "provider": prov, "loc": loc}
+        return {"banner": True, "head": head, "body": BODY, "fix": _fix(st.problem, nr.model, entry), "slow": None, "provider": prov, "loc": loc}
     slow = SLOW_DOCK + ("" if page.cpu_captions else CAPTIONS_OFF) if st.cpu else None
     return {"banner": False, "head": None, "body": None, "fix": None, "slow": slow, "provider": prov, "loc": loc}
 
@@ -711,6 +722,8 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
     a = asked.answer
     nr = page.narrator
     asked.provider = _provider(nr)
+    entry = providers.hosted(nr)
+    asked.provider_label = entry.label if entry is not None else None
     stage = m.get("stage")
     read, cap = m.get("read"), m.get("caption")
     ms = notes.get("ms") or {}
@@ -769,7 +782,8 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
 
     if read in READ_LINE:
         state = READ_STATE.get(read, "done")
-        a.steps.append(Step(READ_LINE[read], state, ms_of(ms.get("read")) if state != "skipped" else None))
+        line = READ_LINE[read].format(label=_label(entry))
+        a.steps.append(Step(line, state, ms_of(ms.get("read")) if state != "skipped" else None))
     if read in FALLBACK:
         a.how = "keywords"
     asked.refined = read == "refined"

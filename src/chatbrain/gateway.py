@@ -1,13 +1,14 @@
-"""ModelGateway recent-model selector, availability probe, and failover narrator.
+"""Hosted-model recent-model selector, availability probe, and failover narrator.
 
-Selects recent, efficient chat models from ``https://www.modelgateway.co/v1/models``
-using live 24h health/latency/error-rate metrics from
-``https://www.modelgateway.co/api/perf-metrics/summary``, automatically skips old or
-heavy models and unhealthy endpoints, and fails over cleanly across healthy recent
-candidates when a model returns 404/429/5xx, times out, or emits invalid JSON.
+Works with any OpenAI-compatible provider in ``providers.REGISTRY`` (shipped: ModelGateway only).
+Selects recent, efficient chat models from the provider's ``v1/models`` using, where the provider
+has one, its live 24h health/latency/error-rate feed (ModelGateway's
+``https://www.modelgateway.co/api/perf-metrics/summary``), automatically skips old or heavy models
+and unhealthy endpoints, and fails over cleanly across healthy recent candidates when a model
+returns 404/429/5xx, times out, or emits invalid JSON.
 
 Security and privacy invariants:
-- Only ``https://modelgateway.co`` and ``https://www.modelgateway.co`` are permitted.
+- Only https URLs on the provider entry's ``allowed_hosts`` are permitted.
 - ``trust_env=False`` and ``follow_redirects=False`` on all HTTP clients.
 - API keys, user questions, prompts, chat text, and raw response bodies are never logged
   or included in exception messages.
@@ -29,17 +30,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
 
 from . import fake, ingest, keystore, narrator
+from .providers import MODELGATEWAY, Provider, url_ok
 from .scheme import Scheme
 from .store import Store
 
-BASE_URL = "https://www.modelgateway.co/v1/"
-STATUS_URL = "https://www.modelgateway.co/api/perf-metrics/summary"
-ALLOWED_HOSTS = frozenset({"modelgateway.co", "www.modelgateway.co"})
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}\Z")
 _FENCE = re.compile(r"```(?:json)?\s*([\s\S]+?)\s*```")
 
@@ -134,7 +132,7 @@ _RECENT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 class GatewayError(RuntimeError):
-    """ModelGateway cannot serve a request (auth, unreachable, bad host, or no candidates)."""
+    """The hosted provider cannot serve a request (auth, unreachable, bad host, or no candidates)."""
 
 
 @dataclass(frozen=True)
@@ -213,38 +211,37 @@ class _ModelStats:
 # --- URL & key helpers -------------------------------------------------------------------------
 
 
-def require_gateway_url(url: str) -> str:
-    """Validate that ``url`` is an HTTPS ModelGateway URL with no credentials, query, or fragment."""
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if (
-        parts.scheme != "https"
-        or host not in ALLOWED_HOSTS
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
-    ):
-        raise GatewayError("ModelGateway URL must use https on modelgateway.co with no query or credentials")
+def require_gateway_url(url: str, provider: Provider = MODELGATEWAY) -> str:
+    """Validate that ``url`` is https on one of ``provider``'s allowed hosts, with no credentials,
+    query, or fragment."""
+    if not url_ok(url, provider.allowed_hosts):
+        raise GatewayError(f"{provider.label} URL must use https on {provider.site} with no query or credentials")
     return url
 
 
-def _env_key() -> str | None:
-    raw = os.environ.get("MODELGATEWAY_API_KEY") or os.environ.get("MODEL_GATEWAY_API_KEY") or ""
-    return raw.strip() or None
+def _env_var(provider: Provider = MODELGATEWAY) -> str | None:
+    """The first of ``provider``'s key variables that is set in this environment, or None."""
+    return next((v for v in provider.key_env if (os.environ.get(v) or "").strip()), None)
 
 
-def api_key() -> str | None:
-    """The ModelGateway API key: MODELGATEWAY_API_KEY when set, else the one ``chatbrain key set``
-    stored in Windows Credential Manager (``keystore``), else None."""
-    return _env_key() or keystore.read()
+def _env_key(provider: Provider = MODELGATEWAY) -> str | None:
+    var = _env_var(provider)
+    return os.environ[var].strip() if var else None
 
 
-def key_source() -> str | None:
+def api_key(provider: Provider = MODELGATEWAY) -> str | None:
+    """``provider``'s API key: its environment variable when set (MODELGATEWAY_API_KEY for
+    ModelGateway), else the one ``chatbrain key set`` stored in Windows Credential Manager under
+    the provider's own entry (``keystore``), else None."""
+    return _env_key(provider) or keystore.read(provider.key_target)
+
+
+def key_source(provider: Provider = MODELGATEWAY) -> str | None:
     """Where ``api_key`` finds the key, in words, or None. Never the key itself."""
-    if _env_key():
-        return "the MODELGATEWAY_API_KEY environment variable"
-    if keystore.read():
+    var = _env_var(provider)
+    if var:
+        return f"the {var} environment variable"
+    if keystore.read(provider.key_target):
         return "Windows Credential Manager"
     return None
 
@@ -252,11 +249,12 @@ def key_source() -> str | None:
 def make_client(
     api_key: str | None = None,
     *,
-    base_url: str = BASE_URL,
+    provider: Provider = MODELGATEWAY,
+    base_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
-    """Build a hardened sync httpx.Client for ModelGateway."""
-    url = require_gateway_url(base_url)
+    """Build a hardened sync httpx.Client for ``provider`` (its own base URL unless one is given)."""
+    url = require_gateway_url(base_url or provider.base_url, provider)
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -365,7 +363,7 @@ def _norm_id(model_id: str) -> str:
 
 
 def classify_model(model_id: str) -> tuple[bool, int, str]:
-    """Return ``(eligible_for_auto, tier, reason)`` for a ModelGateway model ID."""
+    """Return ``(eligible_for_auto, tier, reason)`` for a model ID (any provider; vendor prefixes ignored)."""
     norm = _norm_id(model_id)
     for pat in _LEGACY_PATTERNS:
         if pat.search(norm):
@@ -420,7 +418,7 @@ def rank_models(
     preferred: str | None = None,
     allow_fallback: bool = True,
 ) -> list[RankedModel]:
-    """Rank ModelGateway models by recency, Pareto value, efficiency, and live health."""
+    """Rank a provider's models by recency, Pareto value, efficiency, and live health."""
     cleaned = sorted({m for m in catalog if isinstance(m, str) and MODEL_ID.fullmatch(m)})
     superseded = _superseded_ids(cleaned, health_map)
     cd = cooldowns or {}
@@ -541,24 +539,26 @@ def _supports_low_effort(row: Mapping[str, Any]) -> bool:
 def fetch_catalog_details(
     client: httpx.Client,
     *,
+    provider: Provider = MODELGATEWAY,
     timeout_s: float = PROBE_TIMEOUT_S,
 ) -> dict[str, CatalogModel]:
     """Fetch available OpenAI/chat-compatible models with pricing & reasoning options from ``GET models``."""
+    name = provider.label
     try:
         r = client.get("models", timeout=timeout_s)
     except httpx.HTTPError as exc:
-        raise GatewayError(f"ModelGateway is not reachable ({type(exc).__name__})") from None
+        raise GatewayError(f"{name} is not reachable ({type(exc).__name__})") from None
     if r.status_code in (401, 403):
-        raise GatewayError(f"ModelGateway rejected the API key (HTTP {r.status_code})")
+        raise GatewayError(f"{name} rejected the API key (HTTP {r.status_code})")
     if r.status_code != 200:
-        raise GatewayError(f"ModelGateway /models answered HTTP {r.status_code}")
+        raise GatewayError(f"{name} /models answered HTTP {r.status_code}")
     try:
         doc = r.json()
     except ValueError:
-        raise GatewayError("ModelGateway /models returned invalid JSON") from None
+        raise GatewayError(f"{name} /models returned invalid JSON") from None
     rows = doc.get("data") if isinstance(doc, dict) else None
     if not isinstance(rows, list):
-        raise GatewayError("ModelGateway /models returned an unexpected shape")
+        raise GatewayError(f"{name} /models returned an unexpected shape")
     out: dict[str, CatalogModel] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -577,29 +577,36 @@ def fetch_catalog_details(
     return out
 
 
-def fetch_catalog(client: httpx.Client, *, timeout_s: float = PROBE_TIMEOUT_S) -> list[str]:
+def fetch_catalog(
+    client: httpx.Client, *, provider: Provider = MODELGATEWAY, timeout_s: float = PROBE_TIMEOUT_S
+) -> list[str]:
     """Fetch available OpenAI/chat-compatible model IDs from ``GET models``."""
-    return sorted(fetch_catalog_details(client, timeout_s=timeout_s).keys())
+    return sorted(fetch_catalog_details(client, provider=provider, timeout_s=timeout_s).keys())
 
 
 def fetch_public_status(
     client: httpx.Client,
     *,
-    status_url: str = STATUS_URL,
+    provider: Provider = MODELGATEWAY,
+    status_url: str | None = None,
     timeout_s: float = PROBE_TIMEOUT_S,
 ) -> dict[str, ModelHealth]:
-    """Fetch public 24h gateway health metrics (no API key required)."""
-    url = require_gateway_url(status_url)
+    """Fetch the provider's public 24h health metrics (no API key required)."""
+    name = provider.label
+    target = status_url or provider.status_url
+    if not target:
+        raise GatewayError(f"{name} has no public status feed")
+    url = require_gateway_url(target, provider)
     try:
         r = client.get(url, timeout=timeout_s, headers={})
     except httpx.HTTPError as exc:
-        raise GatewayError(f"ModelGateway public metrics unreachable ({type(exc).__name__})") from None
+        raise GatewayError(f"{name} public metrics unreachable ({type(exc).__name__})") from None
     if r.status_code != 200:
-        raise GatewayError(f"ModelGateway public metrics answered HTTP {r.status_code}")
+        raise GatewayError(f"{name} public metrics answered HTTP {r.status_code}")
     try:
         doc = r.json()
     except ValueError:
-        raise GatewayError("ModelGateway public metrics returned invalid JSON") from None
+        raise GatewayError(f"{name} public metrics returned invalid JSON") from None
     return parse_public_status(doc)
 
 
@@ -608,8 +615,9 @@ def inspect_gateway_models(
     api_key: str | None = None,
     preferred: str | None = None,
     allow_fallback: bool = True,
-    base_url: str = BASE_URL,
-    status_url: str = STATUS_URL,
+    provider: Provider = MODELGATEWAY,
+    base_url: str | None = None,
+    status_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[list[RankedModel], bool, bool]:
     """Return ``(ranked_models, catalog_from_key, health_ok)``.
@@ -617,27 +625,32 @@ def inspect_gateway_models(
     When ``api_key`` is absent, falls back to the model names present in the public
     24h status feed so operators can still inspect recent model health without a key.
     """
-    require_gateway_url(base_url)
-    require_gateway_url(status_url)
-    with make_client(api_key, base_url=base_url, transport=transport) as client:
+    base = require_gateway_url(base_url or provider.base_url, provider)
+    status = status_url or provider.status_url
+    if status:
+        require_gateway_url(status, provider)
+    with make_client(api_key, provider=provider, base_url=base, transport=transport) as client:
         health: dict[str, ModelHealth] = {}
         health_ok = False
-        try:
-            health = fetch_public_status(client, status_url=status_url)
-            health_ok = True
-        except GatewayError:
-            health = {}
+        if status:
+            try:
+                health = fetch_public_status(client, provider=provider, status_url=status)
+                health_ok = True
+            except GatewayError:
+                health = {}
 
         catalog_from_key = False
         pricing_map: dict[str, ModelPricing] = {}
         if api_key:
-            details = fetch_catalog_details(client)
+            details = fetch_catalog_details(client, provider=provider)
             catalog = sorted(details.keys())
             pricing_map = {k: v.pricing for k, v in details.items() if v.pricing is not None}
             catalog_from_key = True
         else:
             if not health_ok:
-                raise GatewayError("ModelGateway public metrics are unreachable and no API key is set")
+                if not status:
+                    raise GatewayError(provider.no_key())
+                raise GatewayError(f"{provider.label} public metrics are unreachable and no API key is set")
             catalog = sorted(health.keys())
 
     ranked = rank_models(
@@ -664,26 +677,30 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
 
 
 class GatewayNarrator:
-    """OpenAI-compatible ModelGateway narrator with live recent-model selection and failover."""
-
-    provider: str = "modelgateway"
+    """OpenAI-compatible hosted narrator (one ``providers`` entry; ModelGateway by default) with
+    live recent-model selection and failover."""
 
     def __init__(
         self,
         api_key: str | None,
         *,
+        provider: Provider = MODELGATEWAY,
         model: str = "auto",
         allow_fallback: bool = True,
-        base_url: str = BASE_URL,
-        status_url: str = STATUS_URL,
+        base_url: str | None = None,
+        status_url: str | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_attempts: int = MAX_FAILOVER_ATTEMPTS,
         cooldown_s: float = COOLDOWN_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._base_url = require_gateway_url(base_url)
-        self._status_url = require_gateway_url(status_url)
+        self.entry = provider
+        self.provider = provider.name  # what the page and Studio compare: "ollama", "none" or this
+        self.label = provider.label
+        self._base_url = require_gateway_url(base_url or provider.base_url, provider)
+        status = status_url or provider.status_url
+        self._status_url = require_gateway_url(status, provider) if status else None
         self._api_key = (api_key or "").strip() or None
         self._preferred = None if not model or model == "auto" else model
         self._allow_fallback = allow_fallback
@@ -691,7 +708,7 @@ class GatewayNarrator:
         self._max_attempts = max(1, max_attempts)
         self._cooldown_s = cooldown_s
         self._clock = clock
-        self._client = make_client(self._api_key, base_url=self._base_url, transport=transport)
+        self._client = make_client(self._api_key, provider=provider, base_url=self._base_url, transport=transport)
 
         self._lock = threading.Lock()
         self._catalog: list[str] = []
@@ -725,6 +742,15 @@ class GatewayNarrator:
     def _pricing_map_locked(self) -> dict[str, ModelPricing]:
         return {k: v.pricing for k, v in self._catalog_meta.items() if v.pricing is not None}
 
+    def _fetch_health(self) -> dict[str, ModelHealth]:
+        """The provider's public 24h health feed, or {} when it has none or the feed can't be read."""
+        if self._status_url is None:
+            return {}
+        try:
+            return fetch_public_status(self._client, provider=self.entry, status_url=self._status_url)
+        except GatewayError:
+            return {}
+
     def _refresh_catalog_locked(self, *, fresh: bool) -> bool:
         now = self._clock()
         if not fresh and self._catalog and now < self._catalog_until:
@@ -732,14 +758,10 @@ class GatewayNarrator:
         if not self._api_key:
             return False
         try:
-            details = fetch_catalog_details(self._client)
+            details = fetch_catalog_details(self._client, provider=self.entry)
         except GatewayError:
             return False
-        health = self._health
-        try:
-            health = fetch_public_status(self._client, status_url=self._status_url)
-        except GatewayError:
-            health = {}
+        health = self._fetch_health()
         self._catalog_meta = details
         self._catalog = sorted(details.keys())
         self._key_verified = True
@@ -773,14 +795,11 @@ class GatewayNarrator:
 
     def check(self) -> None:
         """Raise ``GatewayError`` if key is missing, gateway is unreachable, or no recent models can run."""
-        require_gateway_url(self._base_url)
+        require_gateway_url(self._base_url, self.entry)
         if not self._api_key:
-            raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
-        details = fetch_catalog_details(self._client)
-        try:
-            health = fetch_public_status(self._client, status_url=self._status_url)
-        except GatewayError:
-            health = {}
+            raise GatewayError(self.entry.no_key())
+        details = fetch_catalog_details(self._client, provider=self.entry)
+        health = self._fetch_health()
         with self._lock:
             self._catalog_meta = details
             self._catalog = sorted(details.keys())
@@ -798,8 +817,8 @@ class GatewayNarrator:
             )
         if not any(r.runnable for r in ranked):
             if self._preferred:
-                raise GatewayError(f"ModelGateway has no runnable model for {self._preferred!r}")
-            raise GatewayError("ModelGateway has no healthy recent models available")
+                raise GatewayError(f"{self.label} has no runnable model for {self._preferred!r}")
+            raise GatewayError(f"{self.label} has no healthy recent models available")
 
     def state(self, *, fresh: bool = False) -> narrator.State:
         with self._lock:
@@ -922,12 +941,12 @@ class GatewayNarrator:
         except httpx.TimeoutException:
             raise narrator.StepTimeout from None
         except httpx.HTTPError as exc:
-            raise GatewayError(f"ModelGateway request failed ({type(exc).__name__})") from None
+            raise GatewayError(f"{self.label} request failed ({type(exc).__name__})") from None
         ms = round((self._clock() - started) * 1000)
         if r.status_code in (401, 402, 403):
             if key_verified:
                 raise narrator.StepFailed(f"http_{r.status_code}")
-            raise GatewayError(f"ModelGateway rejected the API key (HTTP {r.status_code})")
+            raise GatewayError(f"{self.label} rejected the API key (HTTP {r.status_code})")
         if r.status_code != 200:
             raise narrator.StepFailed(f"http_{r.status_code}")
         try:
@@ -951,7 +970,7 @@ class GatewayNarrator:
         timeout_s: float | None,
     ) -> tuple[str, dict[str, Any] | None]:
         if not self._api_key:
-            raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
+            raise GatewayError(self.entry.no_key())
         if stop is not None and stop.is_set():
             log.info("%s stopped ms=0", step)
             raise narrator.Stopped
@@ -964,7 +983,7 @@ class GatewayNarrator:
         if not candidates:
             candidates = self._cooldown_fallback_candidates()
         if not candidates:
-            raise GatewayError("No healthy recent ModelGateway models are available")
+            raise GatewayError(f"No healthy recent {self.label} models are available")
 
         attempt_limit = 1 if not self._allow_fallback else min(self._max_attempts, len(candidates))
         tried = 0
@@ -1048,7 +1067,7 @@ class GatewayNarrator:
         if tried > 0 and all_timeouts:
             raise narrator.StepTimeout
         if tried > 0 and all_auth_errors:
-            raise GatewayError(f"ModelGateway rejected all attempted models ({last_code})")
+            raise GatewayError(f"{self.label} rejected all attempted models ({last_code})")
         if last_code == "bad_json":
             raise narrator.StepFailed("bad_json")
         if last_gateway_err is not None and last_code == "unreachable":
@@ -1176,8 +1195,9 @@ def probe_recent_models(
     now: datetime | None = None,
     limit: int = 3,
     timeout_s: float = PROBE_CALL_TIMEOUT_S,
-    base_url: str = BASE_URL,
-    status_url: str = STATUS_URL,
+    provider: Provider = MODELGATEWAY,
+    base_url: str | None = None,
+    status_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> list[ProbeResult]:
     """Run a 1-question made-up BrainChat JSON-schema check against the top ``limit`` recent models."""
@@ -1185,7 +1205,7 @@ def probe_recent_models(
     from .ask import query as q_mod
 
     if not api_key:
-        raise GatewayError("No ModelGateway key: run uv run chatbrain key set (or set MODELGATEWAY_API_KEY)")
+        raise GatewayError(provider.no_key())
     entries = json.loads(Path(questions_path).read_text(encoding="utf-8"))
     sample = entries[14] if len(entries) > 14 else entries[0]
     question = sample["q"]
@@ -1194,6 +1214,7 @@ def probe_recent_models(
 
     ranked, _, _ = inspect_gateway_models(
         api_key=api_key,
+        provider=provider,
         base_url=base_url,
         status_url=status_url,
         transport=transport,
@@ -1216,6 +1237,7 @@ def probe_recent_models(
         health_status = item.health.status if item.health is not None else "unknown"
         nr = GatewayNarrator(
             api_key,
+            provider=provider,
             model=item.model_id,
             allow_fallback=False,
             base_url=base_url,

@@ -709,7 +709,7 @@ def run(
     """Run the agent prompt database on either a synthetic /3 VOD or an existing stored stream."""
     cases = load_bank(bank_path)
     is_gateway = isinstance(nr, gateway.GatewayNarrator)
-    provider = "ModelGateway" if is_gateway else "Ollama"
+    provider = nr.label if is_gateway else "Ollama"
     try:
         nr.check()
     except (ollama.OllamaError, gateway.GatewayError) as exc:

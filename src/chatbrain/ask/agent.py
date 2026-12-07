@@ -222,7 +222,7 @@ AGENT_SYSTEM = "\n".join((
     "   (window_id, offset, clock, peak_10s, pace_multiplier, linked_clips, posters, top_emote,",
     "   labels/suggestions, has_text), and coverage_note.",
     '2. top_emotes: args {"stream_id"?: str, "window_id"?: str, "channel"?: str, "limit"?: int (1-30)}',
-    "   Exact ranked emote counts (uses, windows, top_window_id, glossary) across stored windows.",
+    "   Exact ranked emote counts (provider, uses, windows, top_window_id, glossary) across stored windows.",
     '3. search_chat: args {"query"?: str, "terms"?: [str] (up to 6 OR synonyms/concepts),',
     '   "stream_id"?: str, "window_id"?: str, "emote"?: str, "from_s"?: int, "to_s"?: int, "limit"?: int (1-40)}',
     "   Searches anonymized chat text (s1...) in kept windows; use `terms` to search synonyms in one call",
@@ -538,6 +538,15 @@ def _tool_get_stream_overview(
     return _fit_overview(doc), []
 
 
+def _emote_provider(emote_ids: Iterator[str]) -> str:
+    """Where an emote name comes from (7TV, BTTV, FFZ, Twitch), the best-ranked of its ids, as the
+    page's emote list shows it."""
+    from ..page import api as api_mod
+
+    provs = [api_mod.emote_provider(e) for e in emote_ids]
+    return min(provs, key=lambda p: api_mod._EMOTE_PROVIDER_RANK.get(p, 99), default="Emote")
+
+
 def _tool_top_emotes(
     page: Any,
     args: dict[str, Any],
@@ -611,8 +620,19 @@ def _tool_top_emotes(
                 f" LIMIT 1",
                 [*params, name],
             )
+            ids = ro.rows(
+                f"SELECT DISTINCT e.key"
+                f" FROM windows w"
+                f" JOIN features f ON f.window_id = w.window_id"
+                f" JOIN json_each(f.json, '$.emote_counts') e"
+                f" JOIN emote_names n ON n.emote_id = e.key AND n.channel = w.channel"
+                f" WHERE {where_sql} AND n.name = ?"
+                f" LIMIT 10",
+                [*params, name],
+            )
             entry: dict[str, Any] = {
                 "name": str(name),
+                "provider": _emote_provider(str(r[0]) for r in ids),
                 "uses": int(uses or 0),
                 "windows": int(win_cnt or 0),
                 "top_window_id": str(top_w[0]) if top_w else None,

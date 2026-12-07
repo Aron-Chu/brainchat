@@ -685,6 +685,34 @@ def test_top_emotes_carry_glossary_hints(world):
     assert all("glossary" in e for e in res["emotes"])  # the made-up chat's emotes are all in the glossary
 
 
+def test_top_emotes_say_which_provider_each_emote_comes_from(world):
+    wid = world.new_moments[0]
+    with world.store.lock:
+        ch, raw = world.store.conn.execute(
+            "SELECT w.channel, f.json FROM windows w JOIN features f ON f.window_id = w.window_id"
+            " WHERE w.window_id = ?", (wid,),
+        ).fetchone()  # fmt: skip
+        doc = json.loads(raw)
+        counts = doc["emote_counts"]
+        fake_id = max(counts, key=counts.get)
+        name = world.store.conn.execute(
+            "SELECT name FROM emote_names WHERE channel = ? AND emote_id = ?", (ch, fake_id)
+        ).fetchone()[0]
+        counts[f"7tv-{fake_id}"] = counts.pop(fake_id)  # this window's uses come from 7TV
+        world.store.conn.execute("UPDATE features SET json = ? WHERE window_id = ?", (json.dumps(doc), wid))
+        world.store.conn.execute(
+            "INSERT INTO emote_names (channel, emote_id, name) VALUES (?, ?, ?)", (ch, f"7tv-{fake_id}", name)
+        )
+        world.store.conn.commit()
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new, "limit": 30}, default_stream_id=world.new)
+    by_name = {e["name"]: e for e in res["emotes"]}
+    assert by_name[name]["provider"] == "7TV"
+    assert {e["provider"] for e in res["emotes"] if e["name"] != name} == {"Emote"}  # fake-<name> ids
+    assert agent_mod._emote_provider(iter(["fake-x", "bttv-x", "tw-x"])) == "BTTV"
+    assert agent_mod._emote_provider(iter([])) == "Emote"
+
+
 def test_rag_upgrades_multiterm_search_compressed_read_and_clip_alignment(tmp_path):
     from datetime import datetime, timezone
     from chatbrain import scheme as scheme_mod

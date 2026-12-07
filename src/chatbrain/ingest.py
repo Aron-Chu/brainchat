@@ -31,6 +31,16 @@ whose channel differs from a window of the same stream, in the file or already s
 refuses the whole file (C22). A path's ``imported_streams`` rows go when its last open
 ``imported_files`` row is closed.
 
+Scrub at import (7 Dec, export privacy): before anything is stored, every message's text
+and every clip title goes through ``scrub.scrub_imported``. A file carries no names, so
+only what needs none is replaced: a handle in any script other than ``@s<N>`` of a
+speaker in the window or ``@user`` (the contract's ASCII rule can't see ``@名前``), the
+name after ``!so`` / ``/shoutout``, twitch links, emails, phone numbers and IP addresses.
+``ImportResult.scrubbed`` counts them; nothing else about them is kept. Lines
+``export-vod`` already scrubbed come back unchanged. Message IDs are stored as the file
+gives them: a deletion check names them, so only the side that wrote the file can number
+them per window (``export-vod`` does; the StreamPulse server must do it before export).
+
 An export also counts as deletion-check coverage (ruling B7): it lists only messages
 that still existed at its ``exported_at``, so every window it adds is recorded in
 ``checked_windows`` as of ``min(exported_at, now)``. A window the store already holds
@@ -61,11 +71,11 @@ import json
 import os
 import sqlite3
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import spread
+from . import scrub, spread
 from .export_format import (
     DELETION_CHECK_FORMAT,
     EXPORT_FORMAT,
@@ -74,6 +84,7 @@ from .export_format import (
     EXPORT_FORMATS,
     WINDOW_LIST_FORMAT,
     DeletionCheck,
+    Export,
     ExportRejected,
     iso,
     parse_deletion_check,
@@ -108,6 +119,8 @@ class ImportResult:
     streams_expired_skipped: int = 0
     # Viewer clip titles stored from a /3 file's newly written streams.
     clips_written: int = 0
+    # What the import-time scrub replaced in the file's lines and clip titles: counts only.
+    scrubbed: scrub.Counts = field(default_factory=scrub.Counts)
 
 
 @dataclass(frozen=True)
@@ -142,7 +155,8 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
     del imported_dir  # ruling C3: the source is deleted, never moved
     iso(now)  # refuses a naive datetime before anything is read
     real = Path(os.path.realpath(path))
-    export = parse_export(real.read_bytes())
+    scrubbed = scrub.Counts()
+    export = _scrubbed(parse_export(real.read_bytes()), scrubbed)
     logged = os.path.normcase(str(real))
     window_channels: dict[str, set[str]] = {}
     for w in export.windows:
@@ -216,7 +230,22 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
         streams_written=streams_written,
         streams_expired_skipped=streams_expired,
         clips_written=clips_written,
+        scrubbed=scrubbed,
     )
+
+
+def _scrubbed(export: Export, counts: scrub.Counts) -> Export:
+    """``export`` with every message's text and clip title through ``scrub.scrub_imported``."""
+    windows = []
+    for w in export.windows:
+        speakers = {m.speaker for m in w.messages}
+        messages = tuple(replace(m, text=scrub.scrub_imported(m.text, speakers, counts)) for m in w.messages)
+        windows.append(replace(w, messages=messages))
+    streams = tuple(
+        replace(s, clips=tuple(replace(c, title=scrub.scrub_imported(c.title, (), counts)) for c in s.clips))
+        for s in export.streams
+    )
+    return replace(export, windows=tuple(windows), streams=streams)
 
 
 _CHANNEL_DIFFERS = "export.streams[{}].channel: differs from the channel of a window of the same stream"

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from chatbrain import expiry, fake, ingest, spread
+from chatbrain import expiry, fake, ingest, scrub, spread, vod_export
 from chatbrain.export_format import (
     EXPORT_FORMAT,
     EXPORT_FORMAT_V2,
@@ -1065,3 +1065,68 @@ def test_expiry_sweeps_clips_of_a_marked_stream(tmp_path):
     assert store.stream_clips("fs-01", now=NOW) == []  # hidden at once
     expiry.run(store, NOW, tmp_path / "imported")
     assert _clip_rows(store) == []  # and gone at the next sweep
+
+
+# --- scrub at import (export privacy, 7 Dec; made-up names only) ---------------------------------
+
+
+def test_import_scrubs_what_needs_no_names_and_keeps_message_ids(tmp_path):
+    store = Store(tmp_path / "cb.db")
+    texts = (
+        "@s2 KEKW",  # a mention the contract allows stays
+        "@名前テスト KEKW",  # a handle the contract's ASCII rule can't see
+        "＠fakeviewer9 hi",  # a full-width at sign
+        "@s1さん すごい",  # a speaker run straight into kana stays
+        "!so fakechan02",
+        "twitch.tv/fakechan02 LUL",
+        "call 555-123-4567",
+        "host 10.0.0.7",
+        "@user said 3-2 at 12:30",
+    )
+    w = _win("w-1", texts)
+    clips = (Clip(30, "fake clip @名前テスト", 5),)
+    r = _import_v3(store, tmp_path, (w,), (dataclasses.replace(_stream("fs-01"), clips=clips),))
+    assert r.windows_added == 1
+    assert [m.text for m in store.messages("w-1")] == [
+        "@s2 KEKW",
+        "@user KEKW",
+        "@user hi",
+        "@s1さん すごい",
+        "!so someone",
+        "[twitch link] LUL",
+        "call [phone]",
+        "host [ip]",
+        "@user said 3-2 at 12:30",
+    ]
+    assert [c.title for c in store.stream_clips("fs-01", now=NOW)] == ["fake clip @user"]
+    assert r.scrubbed == scrub.Counts(mentions=3, shoutouts=1, links=1, phones=1, ips=1)
+    # a deletion check names the file's IDs, so they are stored as the file gave them
+    assert _ids(store, "w-1") == [m.message_id for m in w.messages]
+
+
+def test_import_leaves_export_vod_output_as_it_was(tmp_path, monkeypatch):
+    meta = vod_export.VodMeta(
+        vod_id="777000333", channel="fakechan01", title="Import after export",
+        started_at=NOW - timedelta(hours=3), duration_s=600,
+    )  # fmt: skip
+    lines = ["@名前テストさん すごい", "fakeviewer1 is right", "!so fakechan02", "twitch.tv/fakeviewer1",
+             "call 555-123-4567", "@stranger hi", "!so fakeviewer1", "KEKW"]  # fmt: skip
+    comments = [
+        vod_export.RawComment(f"cid-{i}", (200 + i) * 1000, f"uid-{i}", f"fakeviewer{i}", text, (),
+                              "名前テスト" if i == 2 else None)
+        for i, text in enumerate(lines)
+    ]  # fmt: skip
+    monkeypatch.setattr(vod_export, "detect_moments", lambda *a, **k: [205])
+    monkeypatch.setattr(vod_export, "pick_ordinary", lambda *a, **k: [])
+    res = vod_export.build_vod_export(meta, comments, now=NOW)
+    assert res.scrubbed.total() > 0
+    src = tmp_path / "inbox" / "vod.json"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(res.payload)
+    exported = {w.window_id: [m.text for m in w.messages] for w in parse_export(res.payload).windows}
+
+    store = Store(tmp_path / "cb.db")
+    r = ingest.import_export(store, src, tmp_path / "imported", NOW)
+    assert r.windows_added == len(exported) == 1
+    assert r.scrubbed.total() == 0
+    assert {wid: [m.text for m in store.messages(wid)] for wid in exported} == exported

@@ -91,13 +91,17 @@ These formats cross the line:
 
 Ordinary windows are a random minute from the same streams as the Moments, at
 least 5 minutes from every Moment anchor in their stream (spec §5). Windows may
-overlap; a message in two windows appears in both with the same `message_id`.
+overlap, but a message is exported in at most one window: `chatbrain export-vod`
+gives each message to the first window that holds it, Moments before ordinary
+windows and each kind in anchor order, and the server should do the same. The PC
+does not check this, so an older file that repeats a message in two windows still
+imports.
 
 ### Message
 
 | Field | Type | Rule |
 |---|---|---|
-| `message_id` | ID | the platform's message ID |
+| `message_id` | ID | the message's number in its window: `m1`, `m2`, … in `rel_ms` order. `chatbrain export-vod` pads them to one width per window (`m01` … `m12`). Never the platform's message ID, so a message can't be looked up or linked across windows; the server should number them the same way. The PC accepts any ID here, so older files with platform IDs still import |
 | `rel_ms` | integer | milliseconds after `start_at`, `0 ≤ rel_ms < 120000` (the window is `[start_at, end_at)`). A float or `true` is refused |
 | `speaker` | string | the per-window speaker number `s1`, `s2`, … (no leading zeros). Made from `sender_hash` with a per-window salt that is then discarded, so posters can be counted but not linked across windows. Numbering by order of first post is recommended |
 | `text` | string | the message text with every mention rewritten (below) |
@@ -109,6 +113,33 @@ whole token with `@s<N>`, the mentioned person's speaker number, if they have at
 least one exported message in this window, and with `@user` otherwise. The PC
 refuses any other mention token, including `@S1`, `@users` and `@user_1`, and
 refuses `@s<N>` when no message in the window has speaker `s<N>`.
+
+**What `chatbrain export-vod` also rewrites.** Before it writes a message, the
+exporter compares the text with the login and display name of everyone who chatted
+in the VOD, after NFKC, case-folding and removing zero-width characters, so another
+case, full-width letters or a hidden character don't get a name through. It then:
+
+- treats `@` (or `＠`) followed by any run of letters, in any script, as a mention;
+- rewrites a known name written without `@`, as a whole word (or inside a run of
+  CJK, kana, Hangul or Thai text, which doesn't space its words), to `s<N>` when
+  the person has a message in the window and to `someone` otherwise;
+- rewrites the name after `!so` or `/shoutout` the same way;
+- replaces `twitch.tv/…` links with `[twitch link]`, and email addresses, phone
+  numbers and IP addresses with `[email]`, `[phone]` and `[ip]`.
+
+Emote names are left alone as bare words, and so are one-letter names. A name that
+never chatted in the VOD can't be recognised unless it follows an `@`. The exporter
+prints how many of each kind it replaced, and never a name or a line.
+
+**What the PC rewrites at import.** A file carries no names, so `chatbrain import`
+runs only the part that needs none on every file, the server's included: a handle in
+any script other than `@s<N>` of a speaker in the window or `@user` becomes `@user`
+(the ASCII mention rule above can't see `@名前`), the name after `!so` or `/shoutout`
+becomes `someone`, and twitch links and personal data are replaced as above, in
+message text and clip titles alike. It prints the counts. Lines `export-vod` already
+rewrote come back unchanged. It keeps each `message_id` as the file gives it, because
+a deletion check names those IDs: only the side that wrote the file can number them
+per window.
 
 **Speaker numbers and deleted messages.** The server drops deleted messages first
 and numbers speakers afterwards, from the messages it actually exports. So every
@@ -186,8 +217,10 @@ At most 500 clips per stream. Nothing else about a clip is exported: never who m
 it, its slug, URL or thumbnail.
 
 `chatbrain export-vod` writes `/3` when it fetched the VOD live: it asks Twitch's GQL
-for each clip's title, offset and view count, rewrites every `@name` in a title to
-`@user`, cuts a title over 140 characters between words, and keeps the 500 most
+for each clip's title, offset and view count, rewrites every `@name` in a title, in
+any script, to `@user`, rewrites chatters' names, twitch links and personal data as
+in Message above (a name becomes `someone`), drops a clip whose title is then empty,
+cuts a title over 140 characters between words, and keeps the 500 most
 viewed. A clip fetch that fails leaves the export without clips (an empty list),
 never failing it. `--no-clips` skips the lookup and writes `/2`. An offline export
 (`--from-json`) writes `/2`.

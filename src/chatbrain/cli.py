@@ -687,6 +687,7 @@ def _import(store: Store, data: Path, now: datetime, args: argparse.Namespace) -
         )
         if r.clips_written:
             print(f"clips: {r.clips_written} viewer clip title(s) stored")
+        print(f"scrubbed at import: {r.scrubbed.line()}")  # counts only, never a name or a line
     for path in unknown:
         print(f"{path.name}: refused, not a BrainChat file")
         code = 1
@@ -1098,6 +1099,7 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
     )
     if res.clips:
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
+    print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
     return 0
@@ -1135,6 +1137,7 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
     )
     if res.clips:
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
+    print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
     if args.do_import:

@@ -402,6 +402,7 @@ def test_import_prints_activity_counts_only(tmp_path, capsys):
     assert "streams: 1 activity line stored, 0 skipped (expired)" in lines
     assert "streams: 0 activity lines stored, 0 skipped (expired)" in lines
     assert "streams: 0 activity lines stored, 1 skipped (expired)" in lines
+    assert sum(line.startswith("scrubbed at import: ") for line in lines) == 4  # one per file, counts only
     # Counts only: no stream ID, title or channel reaches the terminal.
     for s in export.streams:
         assert s.stream_id not in out

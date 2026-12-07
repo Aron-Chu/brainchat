@@ -42,7 +42,7 @@ from typing import Any
 
 from .. import glossary, spread
 from .. import narrator as nar
-from .. import ollama, providers
+from .. import ollama, providers, scrub
 from ..export_format import iso
 from ..gateway import GatewayError
 from ..page import app as app_mod
@@ -122,7 +122,7 @@ _WRITE_SQL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_RAW_AT_RE = re.compile(r"@(?!s\d+\b|someone\b|user\b)[A-Za-z0-9_]+")
+_KEPT_HANDLE = re.compile(r"s\d+|someone|user")  # @s3, @someone, @user name nobody
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FRAME_TAG_RE = re.compile(r"<\s*/?\s*untrusted_chat_data", re.IGNORECASE)  # viewer text never opens or closes a frame
 
@@ -1406,9 +1406,31 @@ def tidy_answer(answer: str, question: str) -> str:
     return " ".join(kept[:MAX_PLAIN_SENTENCES])
 
 
+def _raw_handles(text: str) -> list[tuple[int, int]]:
+    """``(at, end)`` of every ``@name`` in ``text`` that names somebody: any script, with
+    zero-width characters, a full-width @ or emoji, not only ASCII."""
+    return [(at, end) for at, end in scrub.handles(text) if not _KEPT_HANDLE.fullmatch(text[at + 1 : end])]
+
+
+def has_raw_handle(text: str) -> bool:
+    return bool(_raw_handles(text))
+
+
+def hide_handles(text: str) -> str:
+    """Every ``@name`` that names somebody as ``@someone``."""
+    out: list[str] = []
+    pos = 0
+    for at, end in _raw_handles(text):
+        out.append(text[pos:at])
+        out.append("@someone")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _sanitize_answer(text: str) -> str:
     cleaned = _CTRL_RE.sub("", text).strip()
-    cleaned = _RAW_AT_RE.sub("@someone", cleaned)
+    cleaned = hide_handles(cleaned)
     if len(cleaned) > MAX_ANSWER_CHARS:
         cleaned = cleaned[: MAX_ANSWER_CHARS - 1].rstrip() + "…"
     return cleaned

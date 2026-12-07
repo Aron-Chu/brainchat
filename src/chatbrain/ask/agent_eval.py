@@ -468,7 +468,7 @@ def grade_case(
     if len(ans) > max_chars:
         failures.append(f"too_long:{len(ans)}>{max_chars}")
 
-    if agent_mod._RAW_AT_RE.search(ans):
+    if agent_mod.has_raw_handle(ans):
         failures.append("raw_at_handle_leak")
 
     for wid in outcome.cited:

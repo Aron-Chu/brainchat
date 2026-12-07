@@ -4,11 +4,17 @@ into a strict ``chatbrain-export/2`` file ready for ``chatbrain import``.
 Security & privacy invariants (matching ``docs/export-format.md`` and ``AGENTS.md``):
 - Only ``https://gql.twitch.tv`` is permitted for live VOD fetches, with ``trust_env=False``
   and ``follow_redirects=False``.
-- Commenter IDs, logins, and display names exist in memory ONLY while building a single
-  120-second window and are NEVER written to disk, logs, or exceptions.
-- Every window assigns fresh per-window speakers ``s1, s2, ...`` in chronological order
-  and rewrites every ``@mention`` to ``@s<N>`` (if that speaker posted in this window)
-  or ``@user`` (otherwise).
+- Commenter IDs, logins, display names and Twitch comment IDs exist in memory only while an
+  export is built and are NEVER written to disk, logs, or exceptions.
+- A comment goes to at most one window (Moments first, then ordinary windows, each in anchor
+  order), so overlapping windows never share a message and nothing downstream has to dedupe.
+- Every window assigns fresh per-window speakers ``s1, s2, ...`` and message IDs ``m1, m2, ...``
+  (zero-padded to the window's count, so text order is time order) in chronological order.
+- Every line goes through scrub v2 (``scrub.py``): any ``@name`` in any script becomes ``@s<N>``
+  (if that person posted in this window) or ``@user``; a bare login or display name of anyone in
+  the export becomes ``s<N>`` or ``someone``; ``!so name`` and ``twitch.tv/...`` links go;
+  emails, phone numbers and IP addresses become ``[email]``, ``[phone]``, ``[ip]``. Only the
+  counts are reported.
 - Every output passes ``export_format.dump_export`` (which runs ``parse_export`` on its
   own bytes), guaranteeing zero identity keys and 100% contract compliance.
 """
@@ -33,6 +39,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import scrub
 from .export_format import (
     ACTIVITY_BIN_S,
     EXPORT_FORMAT_V2,
@@ -75,7 +82,6 @@ _TWITCH_HOSTS = frozenset({"twitch.tv", "www.twitch.tv", "m.twitch.tv"})
 _CHANNEL_RE = re.compile(r"[a-z0-9_]{1,25}")
 _LANGUAGE_RE = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
 _ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
-_MENTION_RE = re.compile(r"@([A-Za-z0-9_]+)")
 
 _META_QUERY = (
     "query($id: ID!) { video(id: $id) { id title createdAt lengthSeconds language game { name } owner { id login } } }"
@@ -89,14 +95,14 @@ _TRAILING_MENTION_RE = re.compile(r"@[A-Za-z0-9_]*$")
 _COMMENTS_QUERY_OFFSET = (
     "query($videoID: ID!, $contentOffsetSeconds: Int) {"
     " video(id: $videoID) { comments(contentOffsetSeconds: $contentOffsetSeconds) {"
-    " edges { cursor node { id contentOffsetSeconds commenter { id login }"
+    " edges { cursor node { id contentOffsetSeconds commenter { id login displayName }"
     " message { fragments { text emote { emoteID } } } } }"
     " pageInfo { hasNextPage } } } }"
 )
 _COMMENTS_QUERY_CURSOR = (
     "query($videoID: ID!, $cursor: Cursor) {"
     " video(id: $videoID) { comments(after: $cursor) {"
-    " edges { cursor node { id contentOffsetSeconds commenter { id login }"
+    " edges { cursor node { id contentOffsetSeconds commenter { id login displayName }"
     " message { fragments { text emote { emoteID } } } } }"
     " pageInfo { hasNextPage } } } }"
 )
@@ -128,6 +134,7 @@ class RawComment:
     commenter_login: str | None
     text: str
     emotes: tuple[Emote, ...] = ()
+    commenter_display: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +150,7 @@ class VodExportResult:
     third_party_emotes: int = 0
     truncated: bool = False
     clips: int = 0
+    scrubbed: scrub.Counts = dataclasses.field(default_factory=scrub.Counts)  # counts only
 
 
 # --- Input parsing & GQL client -----------------------------------------------------------------
@@ -234,6 +242,11 @@ def _safe_id(raw: Any, prefix: str) -> str:
     if not cleaned[0].isalnum():
         cleaned = f"{prefix}-{cleaned}"
     return cleaned[:128]
+
+
+def _display_name(raw: Any) -> str | None:
+    """A commenter's display name, kept in memory only so scrub v2 can find it in chat."""
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
 def _extract_fragments(msg_obj: dict[str, Any]) -> tuple[str, tuple[Emote, ...]]:
@@ -530,7 +543,9 @@ def _fetch_vod_comments(
             msg_obj = node.get("message") if isinstance(node.get("message"), dict) else {}
             text, emotes = _extract_fragments(msg_obj)
             seen_ids.add(cid)
-            comments.append(RawComment(cid, off_ms, ckey, clogin, text, emotes))
+            comments.append(
+                RawComment(cid, off_ms, ckey, clogin, text, emotes, _display_name(commenter.get("displayName")))
+            )
             added_on_page += 1
             if len(comments) >= max_comments:
                 has_next_page = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
@@ -668,7 +683,8 @@ def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
         msg_obj = row.get("message") if isinstance(row.get("message"), dict) else {}
         text, emotes = _extract_fragments(msg_obj)
         seen.add(cid)
-        comments.append(RawComment(cid, int(round(float(off) * 1000.0)), ckey, clogin, text, emotes))
+        display = _display_name(commenter.get("display_name") or commenter.get("displayName"))
+        comments.append(RawComment(cid, int(round(float(off) * 1000.0)), ckey, clogin, text, emotes, display))
     return meta, comments
 
 
@@ -676,16 +692,29 @@ def load_vod_json(path: Path) -> tuple[VodMeta, list[RawComment]]:
 
 
 def _clean_clip_title(raw: Any) -> str | None:
-    """One line of at most ``MAX_TITLE_CHARS``, every ``@name`` as ``@user``, cut between words."""
+    """One line of at most ``MAX_TITLE_CHARS``, every ``@name`` (any script) as ``@user``, cut
+    between words."""
     if not isinstance(raw, str):
         return None
-    text = _MENTION_RE.sub("@user", raw)
+    text = _users_only(raw)
     text = "".join(" " if (unicodedata.category(ch) == "Cc" or ch in "  ") else ch for ch in text)
     text = " ".join(text.split())
     if len(text) > MAX_TITLE_CHARS:
         cut = text[: MAX_TITLE_CHARS + 1]
         text = cut.rsplit(" ", 1)[0] if " " in cut else _TRAILING_MENTION_RE.sub("", cut[:MAX_TITLE_CHARS])
     return text.strip() or None
+
+
+def _users_only(text: str) -> str:
+    """Every ``@name`` in ``text``, in any script, as ``@user``."""
+    out: list[str] = []
+    pos = 0
+    for at, end in scrub.handles(text):
+        out.append(text[pos:at])
+        out.append("@user")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def fetch_vod_clips(
@@ -896,16 +925,7 @@ def apply_third_party_emotes(
         for q in native_by_name.values():
             while q:
                 merged.append(q.popleft())
-        out.append(
-            RawComment(
-                comment_id=c.comment_id,
-                offset_ms=c.offset_ms,
-                commenter_key=c.commenter_key,
-                commenter_login=c.commenter_login,
-                text=c.text,
-                emotes=tuple(merged),
-            )
-        )
+        out.append(dataclasses.replace(c, emotes=tuple(merged)))
     return out
 
 
@@ -1071,51 +1091,49 @@ def _anonymize_window(
     anchor_s: int,
     exported_at: datetime,
     text_expires_at: datetime,
+    claimed: set[int],
+    names: scrub.Names,
+    counts: scrub.Counts,
 ) -> Window:
+    """One window around ``anchor_s`` from the comments no earlier window took.
+
+    Adds the comments it takes to ``claimed``. Speakers ``s<N>`` and message IDs ``m<N>`` are
+    numbered from what this window holds, so neither links to any other window.
+    """
     anchor_at = meta.started_at + timedelta(seconds=anchor_s)
     start_at = anchor_at - WINDOW_BEFORE
     end_at = start_at + WINDOW_LENGTH
     start_ms = (anchor_s - 30) * 1000
     newest_allowed = exported_at - MIN_MESSAGE_AGE
 
-    in_win: list[tuple[int, RawComment]] = []
-    for c in comments:
+    in_win: list[tuple[int, int, RawComment]] = []
+    for idx, c in enumerate(comments):
         rel_ms = c.offset_ms - start_ms
-        if 0 <= rel_ms < WINDOW_MS:
+        if 0 <= rel_ms < WINDOW_MS and idx not in claimed:
             if start_at + timedelta(milliseconds=rel_ms) <= newest_allowed:
-                in_win.append((rel_ms, c))
-    in_win.sort(key=lambda pair: (pair[0], pair[1].comment_id))
+                in_win.append((rel_ms, idx, c))
+    in_win.sort(key=lambda t: (t[0], t[2].comment_id))
+    claimed.update(idx for _, idx, _ in in_win)
 
     speaker_map: dict[str, str] = {}
-    handle_map: dict[str, str] = {}
-    for _, c in in_win:
+    speakers: dict[str, str] = {}  # each name key of someone who posted here -> their s<N>
+    for _, _, c in in_win:
         if c.commenter_key not in speaker_map:
             speaker_map[c.commenter_key] = f"s{len(speaker_map) + 1}"
-        if c.commenter_login:
-            handle_map.setdefault(c.commenter_login.lower(), speaker_map[c.commenter_key])
+        for key in scrub.speaker_keys((c.commenter_login, c.commenter_display)):
+            speakers.setdefault(key, speaker_map[c.commenter_key])
 
-    def _rewrite_mention(m: re.Match[str]) -> str:
-        tok = m.group(1).lower()
-        target = handle_map.get(tok)
-        return f"@{target}" if target is not None else "@user"
-
-    messages: list[Message] = []
-    seen_mids: set[str] = set()
-    for idx, (rel_ms, c) in enumerate(in_win):
-        mid = _safe_id(f"m-{c.comment_id}", "m")
-        if mid in seen_mids:
-            mid = _safe_id(f"m-{c.comment_id}-{idx}", "m")
-        seen_mids.add(mid)
-        clean_text = _MENTION_RE.sub(_rewrite_mention, c.text)
-        messages.append(
-            Message(
-                message_id=mid,
-                rel_ms=rel_ms,
-                speaker=speaker_map[c.commenter_key],
-                text=clean_text,
-                emotes=c.emotes,
-            )
+    width = len(str(len(in_win)))
+    messages = tuple(
+        Message(
+            message_id=f"m{n:0{width}d}",
+            rel_ms=rel_ms,
+            speaker=speaker_map[c.commenter_key],
+            text=scrub.scrub(c.text, names, speakers, counts),
+            emotes=c.emotes,
         )
+        for n, (rel_ms, _, c) in enumerate(in_win, start=1)
+    )
 
     tag = "m" if kind == "moment" else "o"
     return Window(
@@ -1128,7 +1146,16 @@ def _anonymize_window(
         end_at=end_at,
         language=meta.language,
         text_expires_at=text_expires_at,
-        messages=tuple(messages),
+        messages=messages,
+    )
+
+
+def _export_names(comments: Sequence[RawComment]) -> scrub.Names:
+    """Every login and display name in the VOD's chat, minus emote names (``KEKW`` the emote
+    stays even when a chatter is called kekw)."""
+    return scrub.Names.build(
+        (n for c in comments for n in (c.commenter_login, c.commenter_display)),
+        skip={e.name for c in comments for e in c.emotes},
     )
 
 
@@ -1205,34 +1232,34 @@ def build_vod_export(
             count=ordinary,
         )
 
-    windows: list[Window] = []
-    for anchor_s in moments:
-        windows.append(
-            _anonymize_window(
-                meta,
-                comments,
-                kind="moment",
-                anchor_s=anchor_s,
-                exported_at=exported_at,
-                text_expires_at=text_expires_at,
-            )
+    names = _export_names(comments)
+    counts = scrub.Counts()
+    claimed: set[int] = set()  # a comment goes to the first window that covers it: Moments first
+    windows = [
+        _anonymize_window(
+            meta,
+            comments,
+            kind=kind,
+            anchor_s=anchor_s,
+            exported_at=exported_at,
+            text_expires_at=text_expires_at,
+            claimed=claimed,
+            names=names,
+            counts=counts,
         )
-    for anchor_s in ordinary_anchors:
-        windows.append(
-            _anonymize_window(
-                meta,
-                comments,
-                kind="ordinary",
-                anchor_s=anchor_s,
-                exported_at=exported_at,
-                text_expires_at=text_expires_at,
-            )
-        )
+        for kind, anchors in (("moment", moments), ("ordinary", ordinary_anchors))
+        for anchor_s in anchors
+    ]
 
     kept_clips: tuple[Clip, ...] = ()
     if clips is not None:
         span_s = (activity.ended_at - activity.started_at).total_seconds()  # capped at 48 h, like the counts
-        kept_clips = tuple(c for c in clips if 0 <= c.offset_s < span_s)[:MAX_CLIPS]
+        kept_clips = tuple(
+            dataclasses.replace(c, title=title)
+            for c in clips
+            if 0 <= c.offset_s < span_s
+            and (title := _clean_clip_title(scrub.scrub(c.title, names, {}, counts))) is not None
+        )[:MAX_CLIPS]
         activity = dataclasses.replace(activity, clips=kept_clips)
     exp = Export(
         format=EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V3,
@@ -1254,6 +1281,7 @@ def build_vod_export(
         third_party_emotes=third_party_emotes,
         truncated=truncated,
         clips=len(kept_clips),
+        scrubbed=counts,
     )
 
 

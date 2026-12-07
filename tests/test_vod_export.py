@@ -7,6 +7,9 @@ Never touches real Twitch VODs, real chat, or ``CHATBRAIN_DATA``.
 from __future__ import annotations
 
 import json
+import random
+import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -876,8 +879,11 @@ def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
     spans = sorted((w.start_at, w.end_at) for w in exp.windows)
     for (_s1, e1), (s2, _e2) in zip(spans, spans[1:]):
         assert e1 <= s2
-    all_mids = [m.message_id for w in exp.windows for m in w.messages]
-    assert len(all_mids) == len(set(all_mids))
+    # Each window numbers its own messages m01, m02, ...: no Twitch comment ID reaches the file
+    for w in exp.windows:
+        width = len(str(len(w.messages)))
+        assert [m.message_id for m in w.messages] == [f"m{i:0{width}d}" for i in range(1, len(w.messages) + 1)]
+    assert b"m-c" not in res.payload and b"m-s" not in res.payload
     assert b"slogin" not in res.payload and b"login0" not in res.payload
 
 
@@ -1101,3 +1107,195 @@ def test_build_keeps_only_clips_inside_the_48_hour_activity_line() -> None:
     exp = export_format.parse_export(res.payload)
     assert res.clips == 1
     assert [c.title for c in exp.streams[0].clips] == ["last second of the counts"]
+
+
+# --- Scrub v2 and per-window message IDs (made-up names only) -------------------------------------
+
+_ZW = ("​", "‌", "‍", "⁠", "﻿")
+_FAKE_CHATTERS = [  # (login, display name): Latin, CJK, Hangul, emoji and an emoji ZWJ sequence
+    ("fakeviewer9", "FakeViewer9"),
+    ("fakeviewer10", "名前テスト"),
+    ("fakeviewer11", "🦊kitsune"),
+    ("fakeviewer12", "가짜시청자"),
+    ("fakeviewer13", "🧑‍🚀astro"),
+    ("fakeviewer14", "ねこ好き"),
+    ("fake_viewer_15", "Fake_Viewer_15"),
+    ("fakeviewer16", "假名观众"),
+]
+_TEMPLATES = (
+    "{n} is right",
+    "@{n}",
+    "lol @{n}, same",
+    "!so {n}",
+    "twitch.tv/{n}",
+    "https://www.twitch.tv/{n}/clip/FakeSlug",
+    "{n}さん草",
+    "gg {n}!!",
+    "KEKW {n} KEKW",
+    "({n})",
+    "{n}: hi",
+)
+
+
+def _plain(text: str) -> str:
+    """NFKC, case-folded, format characters dropped: written apart from ``scrub.norm`` on purpose."""
+    return unicodedata.normalize("NFKC", "".join(ch for ch in text if unicodedata.category(ch) != "Cf")).casefold()
+
+
+def _name_survives(key: str, line: str) -> bool:
+    if re.fullmatch(r"[a-z0-9_]+", key):
+        return re.search(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])", line) is not None
+    return key in line
+
+
+def _disguise(rng: random.Random, name: str) -> str:
+    """The name as chat might type it: another case, full-width, a zero-width character inside."""
+    s = rng.choice([name, name.upper(), name.lower(), name.title()])
+    if s.isascii() and rng.random() < 0.3:
+        s = "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in s)
+    if len(s) > 1 and rng.random() < 0.5:
+        k = rng.randrange(1, len(s))
+        s = s[:k] + rng.choice(_ZW) + s[k:]
+    return s
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_no_known_login_or_display_name_survives_in_any_exported_line(seed: int) -> None:
+    rng = random.Random(seed)
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
+    meta = vod_export.VodMeta(
+        vod_id="777000111", channel="fakechan01", title="Scrub property test",
+        started_at=now - timedelta(hours=3), duration_s=900,
+    )  # fmt: skip
+    comments: list[vod_export.RawComment] = []
+    for i in range(700):
+        off_s = rng.choice([rng.randrange(0, 890), 400 + rng.randrange(0, 20)])  # chatter + one burst
+        who = rng.randrange(len(_FAKE_CHATTERS))
+        target = rng.choice(_FAKE_CHATTERS)[rng.randrange(2)]
+        text = rng.choice(_TEMPLATES).format(n=_disguise(rng, target))
+        login, display = _FAKE_CHATTERS[who]
+        comments.append(vod_export.RawComment(f"cid-{i}", off_s * 1000, f"uid-{who}", login, text, (), display))
+    comments.sort(key=lambda c: c.offset_ms)
+    clips = [
+        export_format.Clip(offset_s=60 * k, title=f"{_disguise(rng, d)} vs @{_disguise(rng, lg)}", views=k)
+        for k, (lg, d) in enumerate(_FAKE_CHATTERS, start=1)
+    ]
+
+    res = vod_export.build_vod_export(meta, comments, now=now, max_moments=3, full_chat=True, clips=clips)
+    exp = export_format.parse_export(res.payload)  # the PC's own mention rule passes on every line
+    lines = [m.text for w in exp.windows for m in w.messages] + [c.title for c in exp.streams[0].clips]
+    assert len(lines) > 400 and len(exp.streams[0].clips) == len(_FAKE_CHATTERS)
+
+    keys = {_plain(n) for pair in _FAKE_CHATTERS for n in pair}
+    for line in lines:
+        plain = _plain(line)
+        assert not [k for k in keys if _name_survives(k, plain)], "a name survived the scrub"
+    raw = res.payload.decode("utf-8")
+    assert "fakeviewer" not in raw and "fake_viewer" not in raw and "cid-" not in raw and "uid-" not in raw
+    assert any("@s" in t for t in lines) and any("@user" in t for t in lines)
+    counts = res.scrubbed
+    assert min(counts.mentions, counts.names, counts.shoutouts, counts.links) > 0
+    assert counts.emails == counts.phones == counts.ips == 0
+
+
+def test_overlapping_windows_share_no_message_and_number_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Moments claim their comments first, then ordinary windows, so a message is never in two windows,
+    and each window numbers its own speakers and message IDs from what it holds."""
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
+    meta = vod_export.VodMeta(
+        vod_id="777000222", channel="fakechan01", title="Overlap test",
+        started_at=now - timedelta(hours=3), duration_s=600,
+    )  # fmt: skip
+    comments = [
+        vod_export.RawComment(f"cid-{s}", s * 1000, f"uid-{s % 7}", f"fakeviewer{s % 7}", f"line {s}")
+        for s in range(150, 340, 2)
+    ]
+    comments += [
+        vod_export.RawComment("cid-a", 291_000, "uid-21", "fakeviewer21", "first post"),  # in B only
+        vod_export.RawComment("cid-b", 297_000, "uid-22", "fakeviewer22", "@fakeviewer21 hi"),  # B: posted here
+        vod_export.RawComment("cid-c", 321_000, "uid-23", "fakeviewer23", "@fakeviewer21 bye"),  # C: never posted
+    ]
+    comments.sort(key=lambda c: c.offset_ms)
+    # A [155, 275) and B [185, 305) are Moments, C [215, 335) is ordinary: all three overlap
+    monkeypatch.setattr(vod_export, "detect_moments", lambda *a, **k: [185, 215])
+    monkeypatch.setattr(vod_export, "pick_ordinary", lambda *a, **k: [245])
+
+    res = vod_export.build_vod_export(meta, comments, now=now)
+    exp = export_format.parse_export(res.payload)
+    a, b, c = exp.windows
+    assert (a.anchor_kind, b.anchor_kind, c.anchor_kind) == ("moment", "moment", "ordinary")
+    assert a.end_at > b.start_at and b.end_at > c.start_at  # the windows overlap
+
+    texts = [m.text for w in exp.windows for m in w.messages]
+    assert len(texts) == len(set(texts)) == sum(155_000 <= x.offset_ms < 335_000 for x in comments)
+    assert {m.text for m in a.messages} == {f"line {s}" for s in range(156, 275, 2)}
+    assert all(m.rel_ms >= 90_000 for m in b.messages)  # B keeps only what A didn't take
+    for w in exp.windows:
+        width = len(str(len(w.messages)))
+        assert [m.message_id for m in w.messages] == [f"m{i:0{width}d}" for i in range(1, len(w.messages) + 1)]
+        assert w.messages[0].speaker == "s1"
+    assert next(m.text for m in b.messages if m.text.endswith(" hi")).startswith("@s")
+    assert next(m.text for m in c.messages if m.text.endswith(" bye")) == "@user bye"
+    assert b"cid-" not in res.payload and b"uid-" not in res.payload  # comment and user IDs stay in memory
+
+
+def test_export_from_json_scrubs_display_names_and_pii_and_prints_counts_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    now = datetime.now(timezone.utc)
+    started_at = now - timedelta(hours=4)
+    lines = [
+        "@名前テスト KEKW",
+        "名前テストさん草 KEKW",
+        "fakeviewer3 is right KEKW",
+        "!so fakechan02 KEKW",
+        "twitch.tv/fakeviewer3 KEKW",
+        "mail fake.viewer@example.com KEKW",
+        "call 555-123-4567 KEKW",
+        "host 10.0.0.7 KEKW",
+        "KEKW",
+        "KEKW KEKW",
+    ]
+    td_doc = {
+        "streamer": {"name": "fakechan01", "id": 12345},
+        "video": {
+            "id": "888777000",
+            "title": "Scrub CLI test",
+            "created_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "length": 600,
+        },
+        "comments": [
+            {
+                "_id": f"td-{i}",
+                "content_offset_seconds": 180 + i,
+                "commenter": {
+                    "_id": f"u-{i}",
+                    "name": f"fakeviewer{i}",
+                    "display_name": "名前テスト" if i == 9 else f"FakeViewer{i}",
+                },
+                "message": {"body": text, "fragments": [{"text": text}]},
+            }
+            for i, text in enumerate(lines)
+        ],
+    }
+    src = tmp_path / "dump.json"
+    out = tmp_path / "out-export.json"
+    src.write_text(json.dumps(td_doc, ensure_ascii=False), encoding="utf-8")
+
+    rc = cli.main(["export-vod", "--from-json", str(src), "--out", str(out)])
+    stdout = capsys.readouterr().out
+    assert rc == 0, stdout
+    texts = [m.text for w in export_format.parse_export(out.read_bytes()).windows for m in w.messages]
+    assert texts and not [t for t in texts if "名前" in t or "fakeviewer" in t or "fakechan02" in t]
+    for gone in ("example.com", "555-123", "10.0.0.7"):
+        assert not [t for t in texts if gone in t]
+    scrub_line = next(line for line in stdout.splitlines() if "scrubbed" in line)
+    assert scrub_line == (
+        "export-vod: scrubbed 1 mention(s), 2 name(s), 1 shoutout(s), 1 twitch link(s), 1 email(s),"
+        " 1 phone number(s), 1 IP address(es)"
+    )
+    for leak in ("名前", "fakeviewer", "fakechan02", "example.com", "555-123", "KEKW"):
+        assert leak not in stdout

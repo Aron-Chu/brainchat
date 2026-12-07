@@ -572,7 +572,7 @@
       "expect": {
         "status": "ok",
         "min_tools": 1,
-        "any_tools": ["get_stream_overview", "run_sql"],
+        "any_tools": ["get_stream_overview", "compare_streams", "run_sql"],
         "must_mention_any": ["geoguessr"]
       }
     },

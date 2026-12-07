@@ -562,6 +562,67 @@ def test_agent_answers_that_no_stream_is_stored_for_a_missing_channel(world):
         nr.close()
 
 
+def test_compare_streams_gives_each_stream_and_channel_side_by_side(tmp_path, monkeypatch):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+    page = pagekit.client(w).app.state.page
+    streams = page.streams(page.now())
+    res, used = agent_mod._tool_compare_streams(page, {})
+    assert used == [] and res["streams_total"] == len(streams)
+    assert [r["stream_id"] for r in res["streams"]] == [s.stream_id for s in streams[:10]]
+    lines = dict(w.store.conn.execute(
+        "SELECT w.channel, SUM(json_extract(f.json, '$.n_messages')) FROM windows w"
+        " JOIN features f ON f.window_id = w.window_id GROUP BY w.channel"
+    ).fetchall())
+    assert {c["channel"]: c["chat_lines_in_stored_windows"] for c in res["channels"]} == lines
+    assert [c["chat_lines_in_stored_windows"] for c in res["channels"]] == sorted(lines.values(), reverse=True)
+    assert all(c["peak_chatters_10s"] for c in res["channels"])
+    assert all(r.get("top_emote") for r in res["streams"] if r["moments"])
+
+    one, _ = agent_mod._tool_compare_streams(page, {"channel": streams[0].channel, "limit": 2})
+    assert [c["channel"] for c in one["channels"]] == [streams[0].channel] and len(one["streams"]) <= 2
+    none, _ = agent_mod._tool_compare_streams(page, {"channel": "fakechan09"})
+    assert none["note"] == "No stream is stored for channel fakechan09."
+
+    monkeypatch.setattr(agent_mod, "MAX_OVERVIEW_CHARS", 1500)  # a long list loses its oldest streams, never its end
+    fitted, _ = agent_mod._tool_compare_streams(page, {"limit": 20})
+    assert 1 <= len(fitted["streams"]) < len(streams) and len(json.dumps(fitted)) <= 1500
+    assert fitted["streams_total"] == len(streams) and fitted["channels"] == res["channels"]
+
+
+def test_a_guessed_sql_column_comes_back_with_the_allowed_columns(world):
+    page = pagekit.client(world).app.state.page
+    res, _ = agent_mod._tool_run_sql(page, {"query": "SELECT channel, SUM(n_messages) FROM windows GROUP BY channel"})
+    assert res["error"].startswith("SQL error: no such column")
+    allowed = res["allowed_columns"]
+    assert "channel" in allowed["windows"] and "n_messages" in allowed["features.json keys"]
+    assert "messages" not in allowed and "json_each" not in allowed
+    denied, _ = agent_mod._tool_run_sql(page, {"query": "SELECT text FROM messages"})
+    assert "allowed_columns" not in denied  # a denied table says nothing more
+
+
+def test_agent_answers_a_cross_channel_question_from_compare_streams(tmp_path):
+    w = pagekit.build_world(tmp_path, raw=fake.make_export(5, 60, 0, pagekit.NOW, channels=3))
+
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Tool result (compare_streams)"):
+            top = json.loads(last.split(": ", 1)[1])["channels"][0]
+            return {"action": "answer", "window_ids": [], "follow_ups": [], "answer":
+                    f"{top['channel']} had the most chat, {top['chat_lines_in_stored_windows']:,} lines."}  # fmt: skip
+        return {"action": "tool", "tool": "compare_streams", "args": {}, "why": "Compared channels"}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(w, nr)
+        _t, ask_id, _loc = post_ask(c, "Which channel had the busiest chat?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 2 and "had the most chat" in article
+        assert "compare_streams" in bodies[0]["messages"][0]["content"]
+    finally:
+        nr.close()
+        w.store.close()
+
+
 def test_top_emotes_carry_glossary_hints(world):
     page = pagekit.client(world).app.state.page
     res, _ = agent_mod._tool_top_emotes(page, {"stream_id": world.new}, default_stream_id=world.new)

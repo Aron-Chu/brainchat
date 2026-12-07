@@ -24,6 +24,7 @@ Security, privacy, and anti-abuse boundaries enforced in Python:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -39,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import glossary
+from .. import glossary, spread
 from .. import narrator as nar
 from .. import ollama, providers
 from ..export_format import iso
@@ -57,13 +58,15 @@ SQL_DEADLINE_S = 1.5
 SQL_ROW_CAP = 40
 MAX_SQL_CHARS = 1500
 MAX_TOOL_CHARS = 6000
-MAX_OVERVIEW_CHARS = 10000  # the overview lists the stream's Moments, so it gets a larger budget
+MAX_OVERVIEW_CHARS = 10000  # the overview and compare_streams list many rows, so they get a larger budget
 AGENT_COOLDOWN_WAIT_S = 20.0  # longest an ask waits for a benched model before answering with keywords
 MAX_LINE_CHARS = 240
 MAX_ANSWER_CHARS = 2000
 MAX_CITED = 5
 MAX_FOLLOW_UPS = 2
 MAX_OVERVIEW_CLIPS = 12
+MAX_COMPARE_STREAMS = 20
+MAX_COMPARE_CHANNELS = 15
 MAX_CORRECTIONS = 1  # one re-ask when an answer adds facts the tools never returned
 TIME_TOLERANCE_S = 90  # a cited time may sit inside a window the tools returned
 FREE_SMALL_INT = 10  # small counts of what the model can see in the sample
@@ -227,7 +230,11 @@ AGENT_SYSTEM = "\n".join((
     '   "sample_mode"?: "around_anchor" | "chronological" | "spaced" | "compressed"}',
     "   Reads anonymized chat lines + window_emotes (with glossary) from one window. Use",
     '   sample_mode="compressed" on spammy/copypasta spike windows to deduplicate repeats.',
-    '5. run_sql: args {"query": str}',
+    '5. compare_streams: args {"channel"?: str, "limit"?: int (1-20)}',
+    "   Side-by-side numbers per stream (newest first) and per channel: stored windows, Moments,",
+    "   chat lines in stored windows, peak and median chatters per 10 s, top emote. Use it for any",
+    "   question across streams or channels (which was busiest, compare A and B) before run_sql.",
+    '6. run_sql: args {"query": str}',
     "   Runs one read-only SELECT/WITH query over windows, features, emote_names, moment_emotes,",
     "   stream_activity, labels, predictions, suggestions, json_each (no raw messages table).",
     "",
@@ -256,6 +263,11 @@ _AGENT_APPROVED: dict[str, frozenset[str]] = {
     "predictions": frozenset(("id", "window_id", "model_id", "question", "value_json", "confidence", "created_at")),
     "suggestions": frozenset(("id", "window_id", "labels_version", "answers_json", "error", "teacher_model", "created_at")),
     "json_each": frozenset(("key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root")),
+}
+
+# shown with a "no such column" error, so the model's next query uses real names
+_ALLOWED_COLUMNS = {t: sorted(cols) for t, cols in _AGENT_APPROVED.items() if t != "json_each"} | {
+    "features.json keys": sorted(f.name for f in dataclasses.fields(spread.Counts)),
 }
 
 _AGENT_FUNCTIONS = sql_mod.FUNCTIONS | frozenset(("substr", "instr", "replace", "upper", "trim", "typeof", "cast"))
@@ -949,6 +961,96 @@ def _tool_read_window_chat(
     }, [wid]
 
 
+def _tool_compare_streams(page: Any, args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Side-by-side numbers for stored streams and their channels, for questions across them.
+
+    Every stream counts toward its channel's totals; the stream list holds the newest ``limit``.
+    """
+    now = page.now()
+    streams = page.streams(now)
+    if not streams:
+        return {"streams": [], "note": "No streams or windows are stored yet."}, []
+    channel = args.get("channel") if isinstance(args.get("channel"), str) and args["channel"].strip() else None
+    if channel is not None:
+        streams = [s for s in streams if s.channel.lower() == channel.strip().lower()]
+        if not streams:
+            return _no_stream_for(channel, page.streams(now)), []
+    limit = args.get("limit", 10)
+    limit = max(1, min(MAX_COMPARE_STREAMS, int(limit))) if isinstance(limit, int) and not isinstance(limit, bool) else 10
+
+    listed = [s.stream_id for s in streams[:limit]]
+    with page.store.lock:
+        stored = {
+            sid: (int(n or 0), int(mo or 0), int(msgs or 0))
+            for sid, n, mo, msgs in page.store.conn.execute(
+                "SELECT w.stream_id, COUNT(*), SUM(w.anchor_kind = 'moment'),"
+                " SUM(json_extract(f.json, '$.n_messages'))"
+                " FROM windows w LEFT JOIN features f ON f.window_id = w.window_id GROUP BY w.stream_id"
+            ).fetchall()
+        }
+        top: dict[str, tuple[int, str]] = {}
+        for sid, name, uses in page.store.conn.execute(
+            f"SELECT w.stream_id, n.name, SUM(e.value)"
+            f" FROM windows w"
+            f" JOIN features f ON f.window_id = w.window_id"
+            f" JOIN json_each(f.json, '$.emote_counts') e"
+            f" JOIN emote_names n ON n.emote_id = e.key AND n.channel = w.channel"
+            f" WHERE w.stream_id IN ({','.join('?' * len(listed))})"
+            f" GROUP BY w.stream_id, n.name",
+            listed,
+        ).fetchall():
+            if (int(uses or 0), str(name)) > top.get(sid, (0, "")):
+                top[sid] = (int(uses or 0), str(name))
+
+    rows: list[dict[str, Any]] = []
+    for s in streams:
+        _, act = page.counts(s.stream_id, now)
+        base = act.started_at if act is not None else s.start
+        end = max(s.end, act.ended_at) if act is not None else s.end
+        vals = [int(v) for v in act.chatters if v is not None] if act is not None and act.chatters else []
+        n_win, n_mom, n_msg = stored.get(s.stream_id, (0, 0, 0))
+        rows.append({
+            "stream_id": s.stream_id,
+            "channel": s.channel,
+            "title": _clean_line(act.title)[:60] if act is not None and act.title else None,
+            "date": base.date().isoformat(),
+            "duration_s": round((end - base).total_seconds()),
+            "stored_windows": n_win,
+            "moments": n_mom,
+            "chat_lines_in_stored_windows": n_msg,
+            "peak_chatters_10s": max(vals) if vals else None,
+            "median_chatters_10s": round(statistics.median(vals), 1) if vals else None,
+        })
+    for r in rows[:limit]:
+        if r["stream_id"] in top:
+            r["top_emote"], r["top_emote_uses"] = top[r["stream_id"]][1], top[r["stream_id"]][0]
+
+    by_channel: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        c = by_channel.setdefault(r["channel"].lower(), {
+            "channel": r["channel"], "streams": 0, "stored_windows": 0, "moments": 0,
+            "chat_lines_in_stored_windows": 0, "peak_chatters_10s": None,
+        })  # fmt: skip
+        c["streams"] += 1
+        for k in ("stored_windows", "moments", "chat_lines_in_stored_windows"):
+            c[k] += r[k]
+        if r["peak_chatters_10s"] is not None and (c["peak_chatters_10s"] or 0) < r["peak_chatters_10s"]:
+            c["peak_chatters_10s"] = r["peak_chatters_10s"]
+            c["peak_stream_id"] = r["stream_id"]
+    channels = sorted(by_channel.values(), key=lambda c: (-c["chat_lines_in_stored_windows"], c["channel"].lower()))
+    doc = {
+        "scope": {"channel": channel},
+        "streams_total": len(rows),
+        "channels_total": len(channels),
+        "streams": rows[:limit],
+        "channels": channels[:MAX_COMPARE_CHANNELS],  # the busiest channels
+        "note": "chat_lines counts only stored windows; peak and median chatters (per 10 s) cover the whole stream.",
+    }
+    while len(doc["streams"]) > 1 and len(json.dumps(doc, ensure_ascii=False, default=str)) > MAX_OVERVIEW_CHARS - 100:
+        doc["streams"].pop()  # the oldest listed streams go first, so the result is never cut mid-JSON
+    return doc, []
+
+
 def _tool_run_sql(page: Any, args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     raw_sql = args.get("query")
     if not isinstance(raw_sql, str) or not raw_sql.strip():
@@ -979,6 +1081,8 @@ def _tool_run_sql(page: Any, args: dict[str, Any]) -> tuple[dict[str, Any], list
             return {"error": "SQL blocked: not authorized for read-only agent query."}, []
         if "interrupted" in msg.lower():
             return {"error": f"SQL timed out after {SQL_DEADLINE_S:g} s."}, []
+        if "no such column" in msg.lower() or "no such table" in msg.lower():
+            return {"error": f"SQL error: {msg[:200]}", "allowed_columns": _ALLOWED_COLUMNS}, []
         return {"error": f"SQL error: {msg[:200]}"}, []
 
     out_rows = [dict(zip(cols, row)) for row in rows]
@@ -1064,6 +1168,8 @@ def _default_step_label(tool: str, args: dict[str, Any]) -> str:
         return f"Searched chat for {q[:30]!r}" if q else "Searched stored chat lines"
     if tool == "read_window_chat":
         return f"Read chat lines from {str(args.get('window_id') or 'window')[:32]}"
+    if tool == "compare_streams":
+        return "Compared stored streams and channels"
     if tool == "run_sql":
         return "Ran read-only analytics query"
     return f"Ran {tool}"
@@ -1523,6 +1629,8 @@ def run_agent(
                 res, used_wids = _tool_search_chat(page, tool_args, default_stream_id=default_stream_id, seen=seen)
             elif tool_name == "read_window_chat":
                 res, used_wids = _tool_read_window_chat(page, tool_args, seen=seen)
+            elif tool_name == "compare_streams":
+                res, used_wids = _tool_compare_streams(page, tool_args)
             elif tool_name == "run_sql":
                 res, used_wids = _tool_run_sql(page, tool_args)
             else:
@@ -1543,7 +1651,7 @@ def run_agent(
                 else ""
             )
             tool_text = _truncate_tool_result(
-                res, MAX_OVERVIEW_CHARS if tool_name == "get_stream_overview" else MAX_TOOL_CHARS
+                res, MAX_OVERVIEW_CHARS if tool_name in ("get_stream_overview", "compare_streams") else MAX_TOOL_CHARS
             )
             evidence.append(tool_text)
             messages.append({"role": "user", "content": f"Tool result ({tool_name}): {tool_text}{budget_note}"})

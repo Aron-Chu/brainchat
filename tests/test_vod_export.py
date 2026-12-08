@@ -851,6 +851,120 @@ def test_gql_offset_mode_stays_sticky_and_skips_bucket_overlap() -> None:
     assert sum(1 for v in seen_vars if "cursor" in v) == 1
 
 
+LONG_VOD_S = 4 * 3600  # long enough for every part: FETCH_PARTS parts of 40 minutes
+
+
+def _long_vod_edges(duration_s: int = LONG_VOD_S) -> list[dict[str, Any]]:
+    """Made-up chat for a long VOD: a line every 7 s, a 15-speaker burst every 30 minutes, and a
+    line on each part's first second, so neighbouring parts meet on a second that has chat."""
+    lines = [(off, 1 + off % 9, "nice play") for off in range(3, duration_s - 3, 7)]
+    lines += [(b + k, 1 + k, "LETS GO") for b in range(900, duration_s - 60, 1800) for k in range(15)]
+    lines += [(duration_s * i // vod_export.FETCH_PARTS, 1, "on the edge") for i in range(1, vod_export.FETCH_PARTS)]
+    lines.sort()
+    return [
+        {
+            "cursor": f"cur-{i}",
+            "node": {
+                "id": f"cid-{i}",
+                "contentOffsetSeconds": off,
+                "commenter": {"id": f"uid-{s}", "login": f"s{s}", "displayName": f"s{s}"},
+                "message": {"body": text, "fragments": [{"text": text}]},
+            },
+        }
+        for i, (off, s, text) in enumerate(lines)
+    ]
+
+
+def _comments_transport(
+    edges: list[dict[str, Any]], offsets: list[int], *, fail_offset: int | None = None
+) -> httpx.MockTransport:
+    """Comment pages of 25. Like Twitch, a page asked by offset starts a few lines early;
+    ``offsets`` gets each offset asked, and asking for ``fail_offset`` is always HTTP 500."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        v = json.loads(req.content)["variables"]
+        if "cursor" in v:
+            start = int(v["cursor"].removeprefix("cur-")) + 1
+        else:
+            off = int(v.get("contentOffsetSeconds", 0))
+            offsets.append(off)
+            if off == fail_offset:
+                return httpx.Response(500)
+            start = next((i for i, e in enumerate(edges) if e["node"]["contentOffsetSeconds"] >= off - 10), len(edges))
+        page = edges[start : start + 25]
+        info = {"hasNextPage": start + 25 < len(edges)}
+        return httpx.Response(200, json={"data": {"video": {"comments": {"edges": page, "pageInfo": info}}}})
+
+    return httpx.MockTransport(handler)
+
+
+def test_a_long_vod_is_fetched_in_parts_that_merge_to_what_one_fetch_returns() -> None:
+    edges = _long_vod_edges()
+    offsets: list[int] = []
+    transport = _comments_transport(edges, offsets)
+    clients: list[httpx.Client] = []
+
+    def new_client() -> httpx.Client:
+        clients.append(vod_export.make_gql_client(transport=transport))
+        return clients[-1]
+
+    with vod_export.make_gql_client(transport=transport) as client:
+        one, one_cut = vod_export._fetch_vod_comments(client, "999000111", duration_s=LONG_VOD_S)
+        assert [r.comment_id for r in one] == [e["node"]["id"] for e in edges] and not one_cut
+        offsets.clear()
+        parts, cut = vod_export._fetch_comments_in_parts(client, new_client, "999000111", duration_s=LONG_VOD_S)
+        assert parts == one and not cut  # same lines, same order, no repeats where parts meet
+        n = vod_export.FETCH_PARTS
+        assert len(clients) == n and all(c.is_closed for c in clients)  # a client per part, each closed
+        assert sorted(offsets) == [LONG_VOD_S * i // n for i in range(n)]  # each part starts at its own offset
+
+        clients.clear()
+        short, _ = vod_export._fetch_comments_in_parts(client, new_client, "999000111", duration_s=1200)
+        assert clients == [] and short == one  # under an hour: one fetch, on the given client
+
+
+def test_when_a_part_fails_the_vod_is_fetched_again_in_one_go() -> None:
+    edges = _long_vod_edges()
+    offsets: list[int] = []
+    transport = _comments_transport(edges, offsets, fail_offset=LONG_VOD_S // 2)  # the fourth part's start
+
+    with vod_export.make_gql_client(transport=transport) as client:
+        rows, cut = vod_export._fetch_comments_in_parts(
+            client, lambda: vod_export.make_gql_client(transport=transport), "999000111", duration_s=LONG_VOD_S,
+            sleep=lambda _s: None,
+        )  # fmt: skip
+    assert [r.comment_id for r in rows] == [e["node"]["id"] for e in edges] and not cut
+    assert offsets.count(0) == 2  # the first part, then the fetch from the start
+
+
+def test_export_vod_of_a_long_vod_writes_what_one_fetch_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+    started = now - timedelta(hours=6)
+    edges = _long_vod_edges()
+    starts: list[int] = []
+    fetch = vod_export._fetch_vod_comments
+
+    def spy(*a: Any, **k: Any) -> tuple[list[vod_export.RawComment], bool]:
+        starts.append(k.get("start_s", 0))
+        return fetch(*a, **k)
+
+    monkeypatch.setattr(vod_export, "_fetch_vod_comments", spy)
+
+    def export() -> bytes:
+        transport = _mock_twitch_transport(started_at=started, duration_s=LONG_VOD_S, edges=edges)
+        res = vod_export.export_vod("999000111", now=now, max_moments=5, ordinary=2, transport=transport,
+                                    emote_transport=_empty_emote_transport())  # fmt: skip
+        assert res.moments >= 1
+        return res.payload
+
+    in_parts = export()
+    n = vod_export.FETCH_PARTS
+    assert sorted(starts) == [LONG_VOD_S * i // n for i in range(n)]
+    starts.clear()
+    monkeypatch.setattr(vod_export, "PART_MIN_S", 10**9)  # one part: the fetch from the start
+    assert export() == in_parts and starts == [0]
+
+
 def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
     """full_chat=True tiles all active 2-minute intervals outside Moments with zero overlap or identity leaks."""
     now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)

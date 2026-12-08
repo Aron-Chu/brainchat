@@ -133,6 +133,9 @@ def test_runs_import_every_ended_stream_once_and_ask_every_moment(env, capsys):
     assert "fakechan01: 4 ended stream(s) to import, 0 live or ended under an hour ago, 0 done before" in out
     assert "watch: importing the newest 10; 2 wait for the next run" in out
     assert out.count("import ") >= 10 and "import 10/10: VOD" in out
+    for i in range(1, 10):  # each stream is asked about as soon as it is imported, before the next import
+        vod = _num(_line(out, f"import {i}/10: VOD"), r"VOD (\d+)")
+        assert out.index(f"import {i}/10:") < out.index(f"ask: VOD {vod}: ") < out.index(f"import {i + 1}/10:")
     assert "picks: off for every watched channel" in out
     last = _line(out, "watch: 10 imported")
     assert "10 imported, 10 done, 0 failed" in last and _num(last, r"; (\d+) call\(s\)") == env.gw.calls > 0
@@ -224,6 +227,29 @@ def test_the_daily_cap_holds_over_runs(env, capsys):
     out = capsys.readouterr().out
     assert "0 of 20 call(s) for today used, 20 for this run" in out
     assert env.gw.calls == 40
+    _no_chat(out)
+
+
+def test_asking_stops_for_the_run_after_streams_in_a_row_stop_and_picks_up_next_run(env, capsys):
+    env.gw.fail = lambda call: "down"  # every ask call can't reach the model
+    assert env("watch", "add", "fakechan01") == 0  # 4 VODs
+    capsys.readouterr()
+
+    assert env.at(env.now) == 1
+    out = capsys.readouterr().out
+    stop = cli.SCALE_STOP_AFTER
+    assert out.count("then stopped: ModelGateway request failed (ConnectError)") == stop
+    assert f"ask: {stop} streams in a row stopped on ModelGateway; stopping" in out
+    assert out.index("stopping") < out.index("import 4/4:")  # the imports go on, without asking
+    assert f"ask: VOD {_num(_line(out, 'import 4/4: VOD'), r'VOD (\d+)')}" not in out
+    assert "watch: 4 imported, 0 done, 0 failed" in out
+    _no_chat(out)
+
+    env.gw.fail = lambda call: None  # the model is back: the next run asks the streams it imported
+    assert env.at(env.now + timedelta(minutes=60)) == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 0 ended stream(s) to import" in out and out.count("ask: VOD ") == 4
+    assert "watch: 0 imported, 4 done, 0 failed" in out
     _no_chat(out)
 
 

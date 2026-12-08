@@ -31,6 +31,7 @@ import time
 import unicodedata
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -529,16 +530,22 @@ def _fetch_vod_comments(
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
+    start_s: int = 0,
+    end_s: int | None = None,
 ) -> tuple[list[RawComment], bool]:
-    """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``."""
+    """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``.
+
+    ``start_s`` and ``end_s`` fetch one part of the VOD: from that offset, up to but not
+    including ``end_s``. The first page may hold a few lines from before ``start_s``.
+    """
     use_cursor = False
     cursor_disabled = False
     use_inline_query = False
     gql_retries = 0
     empty_offset_steps = 0
     cursor: str | None = None
-    offset_s = 0
-    last_offset_s = 0
+    offset_s = start_s
+    last_offset_s = start_s
     bounds = [x for x in (max_seconds, duration_s) if x is not None]
     limit_s: int | None = min(bounds) if bounds else None
     seen_ids: set[str] = set()
@@ -548,6 +555,8 @@ def _fetch_vod_comments(
 
     while len(comments) < max_comments:
         if not use_cursor and limit_s is not None and offset_s > limit_s:
+            break
+        if not use_cursor and end_s is not None and offset_s >= end_s:
             break
         variables: dict[str, Any] = {"videoID": vod_id}
         if use_cursor and cursor:
@@ -635,7 +644,7 @@ def _fetch_vod_comments(
             saw_valid_node = True
             page_max_offset_s = max(page_max_offset_s, int(off))
             last_offset_s = max(last_offset_s, int(off))
-            if max_seconds is not None and off > max_seconds:
+            if (max_seconds is not None and off > max_seconds) or (end_s is not None and off >= end_s):
                 stop_by_time = True
                 break
             if cid in seen_ids:
@@ -720,6 +729,63 @@ def fetch_vod_comments(
         sleep=sleep,
     )
     return comments
+
+
+FETCH_PARTS = 6  # a long VOD's chat is fetched in up to this many parts at once
+PART_MIN_S = 1800  # one part per 30 minutes of VOD
+
+
+def _fetch_comments_in_parts(
+    client: httpx.Client,
+    new_client: Callable[[], httpx.Client],
+    vod_id: str,
+    *,
+    max_seconds: int | None = None,
+    duration_s: int | None = None,
+    max_comments: int = 200_000,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+    parts: int = FETCH_PARTS,
+) -> tuple[list[RawComment], bool]:
+    """``_fetch_vod_comments``, with a long VOD split into parts fetched at the same time.
+
+    Each part has its own client and stops where the next one starts; lines are merged in
+    time order with repeats dropped, so the result is what one fetch from the start returns.
+    If any part fails (Twitch can push back on requests at once), the whole VOD is fetched
+    again in one go with ``client``.
+    """
+    kw: dict[str, Any] = dict(
+        max_seconds=max_seconds, duration_s=duration_s, max_comments=max_comments,
+        max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep,
+    )  # fmt: skip
+    bounds = [x for x in (max_seconds, duration_s) if x is not None]
+    limit_s = min(bounds) if bounds else None
+    n = 1 if limit_s is None else min(parts, max(1, limit_s // PART_MIN_S))
+    if n <= 1:
+        return _fetch_vod_comments(client, vod_id, **kw)
+    assert limit_s is not None
+    edges = [limit_s * i // n for i in range(n)] + [None]
+
+    def part(i: int) -> tuple[list[RawComment], bool]:
+        with new_client() as c:
+            return _fetch_vod_comments(c, vod_id, start_s=edges[i] or 0, end_s=edges[i + 1], **kw)
+
+    try:
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            got = list(pool.map(part, range(n)))
+    except VodExportError:
+        return _fetch_vod_comments(client, vod_id, **kw)
+    seen: set[str] = set()
+    merged: list[RawComment] = []
+    for rows, _ in got:
+        for row in rows:
+            if row.comment_id not in seen:
+                seen.add(row.comment_id)
+                merged.append(row)
+    merged.sort(key=lambda row: row.offset_ms)  # stable: Twitch's order within a second stays
+    truncated = any(t for _, t in got) or len(merged) > max_comments
+    return merged[:max_comments], truncated
 
 
 # --- Offline JSON loader (TwitchDownloaderCLI / GQL dump) ---------------------------------------
@@ -1427,8 +1493,9 @@ def export_vod(
             )
             # Fail fast on VOD age/duration before fetching comments or third-party emotes.
             _, duration_s, _ = _validate_vod_window(meta, now=now, max_seconds=max_seconds)
-            comments, truncated = _fetch_vod_comments(
+            comments, truncated = _fetch_comments_in_parts(
                 client,
+                lambda: make_gql_client(transport=transport),
                 vod_id,
                 max_seconds=max_seconds,
                 duration_s=duration_s,

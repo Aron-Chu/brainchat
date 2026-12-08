@@ -100,7 +100,8 @@ to private design notes that are not part of this repo.
 
    Each run fetches again every stream last checked over 5 days ago (dropping what Twitch
    deleted since), imports each stream that ended over 1 hour and under 14 days ago, asks
-   ModelGateway about its Moments, and sends picks for channels whose picks are on. It prints
+   ModelGateway about its Moments as soon as it is imported, and sends picks for channels
+   whose picks are on. A long stream's chat downloads in up to 6 parts at once. It prints
    counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
    `watch list` shows each run's result.
 

@@ -1545,10 +1545,12 @@ def _scale_ask(
     max_calls: int | None = None,
     cap_name: str | None = None,
     failed: set[str] | None = None,
+    stopped: set[str] | None = None,
 ) -> tuple[int, int, int, Counter[str], float, float]:
     """Ask about each stream's Moments in turn, until ``max_calls`` calls (``--max-calls``).
 
-    ``failed``, when given, gets each stream whose asking stopped or had errors. Returns (code, asked, answered, errors, seconds, seconds of them spent waiting). Before each
+    ``failed``, when given, gets each stream whose asking stopped or had errors, and ``stopped``
+    each stream whose asking stopped. Returns (code, asked, answered, errors, seconds, seconds of them spent waiting). Before each
     stream it waits while every model is cooling down after failures, since ``run_gateway``'s
     first check refuses then.
     """
@@ -1565,7 +1567,7 @@ def _scale_ask(
     started = time.monotonic()
     n = len(streams)
     for i, (vod_id, sid) in enumerate(streams, 1):
-        head = f"ask {i}/{n}: VOD {vod_id}"
+        head = f"ask {i}/{n}: VOD {vod_id}" if n > 1 else f"ask: VOD {vod_id}"
         if not todo[sid]:
             print(f"{head}: nothing to ask")
             continue
@@ -1579,14 +1581,14 @@ def _scale_ask(
             waited += wait + 0.1
         t0 = time.monotonic()
         at = now + timedelta(seconds=t0 - started)
-        stopped: str | None = None
+        why: str | None = None
         try:
             teacher.run_gateway(store, scheme, at, todo[sid], gw, all_moments=True, stream_id=sid, stop_when=capped)
         except ingest.StaleDeletionCheck as exc:
             print(f"deletion check: stale ({exc})")
             return 1, asked, answered, errors, time.monotonic() - started, waited
         except gateway.GatewayError as exc:
-            stopped = str(exc)
+            why = str(exc)
         got, errs = _batch_results(store, sid, iso(at))
         n_asked = got + sum(errs.values())
         asked += n_asked
@@ -1595,16 +1597,18 @@ def _scale_ask(
         took = time.monotonic() - t0
         per = f" ({took / n_asked:.1f} s per Moment)" if n_asked else ""
         err = f", errors: {_codes(errs)}" if errs else ""
-        if failed is not None and (stopped is not None or errs):
+        if failed is not None and (why is not None or errs):
             failed.add(sid)
-        if stopped is None:
+        if why is None:
             cut = f"; {cap} reached" if n_asked < todo[sid] and capped() else ""
             print(f"{head}: {n_asked} asked, {got} answered{err} in {_dur(took)}{per}{cut}")
             in_a_row = 0
             continue
         code = 1
         in_a_row += 1
-        print(f"{head}: {n_asked} asked, {got} answered{err}, then stopped: {stopped}")
+        if stopped is not None:
+            stopped.add(sid)
+        print(f"{head}: {n_asked} asked, {got} answered{err}, then stopped: {why}")
         if in_a_row >= SCALE_STOP_AFTER:
             print(f"ask: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
             break
@@ -1740,9 +1744,11 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     1. Fetch again each stream last checked over 5 days ago, so the freshness gate (7 days)
        never stops the asking: what Twitch no longer has is dropped, and a VOD that is gone
        has its text dropped.
-    2. Look up each channel's newest past broadcasts; import those that ended over an hour ago
-       and under 14 days ago and aren't done (``--max-vods``, newest first).
-    3. Ask about every imported stream's Moments, within ``--max-calls`` and ``--daily-calls``.
+    2. Ask about the Moments of streams an earlier run imported but didn't finish asking.
+    3. Look up each channel's newest past broadcasts; import those that ended over an hour ago
+       and under 14 days ago and aren't done (``--max-vods``, newest first), and ask about each
+       one's Moments as soon as it is imported, so answers don't wait for the last import. All
+       asking stays within ``--max-calls`` and ``--daily-calls``.
     4. ``picks send`` when ReplayForge is set up and a watched channel's picks are on.
     """
     started = time.monotonic()
@@ -1804,47 +1810,71 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         print(f"watch: importing the newest {args.max_vods}; {len(todo) - args.max_vods} wait for the next run")
         todo = todo[: args.max_vods]
 
-    imported = failed = 0
-    for i, (vod_id, ch, end) in enumerate(todo, 1):
-        rc, rep, took, why = _quiet_import(store, data, now, args, vod_id)
-        head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
-        if rc != 0 or "added" not in rep:
-            failed += 1
-            code = 1
-            state = watch.put_vod(store, vod_id, ch, end, "failed", now, tried=True,
-                                  note=why.removeprefix("export-vod: ")[:200])  # fmt: skip
-            print(f"{head}: {why}" + (f"; given up after {watch.MAX_TRIES} tries" if state == "gave_up" else ""))
-            continue
-        imported += 1
-        watch.put_vod(store, vod_id, ch, end, "imported", now)
-        print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
-              f" {rep['added']} window(s) added")  # fmt: skip
+    failed_asks: set[str] = set()  # streams whose asking stopped or had errors in this run
+    stopped_asks: set[str] = set()  # streams whose asking stopped
+    gw: gateway.GatewayNarrator | None = None
+    no_more = False  # the model is down, or SCALE_STOP_AFTER streams in a row stopped
+    in_a_row = 0
+
+    def ask(vod_id: str) -> None:
+        """Ask about one imported stream's Moments now, within this run's calls."""
+        nonlocal gw, no_more, in_a_row, code
+        sid = f"twvod-{vod_id}"
+        left = teacher.moments_to_ask(store, now, sid)
+        if not left or no_more or budget <= 0:
+            return
+        if gw is None:
+            gw = _hosted_narrator(entry, args)
+            try:
+                gw.check()
+            except gateway.GatewayError as exc:
+                print(f"ask: {entry.label}: {exc}")
+                code, no_more = 1, True
+                return
+        before = _calls(gw)
+        c, *_ = _scale_ask(store, now, args, gw, [(vod_id, sid)], {sid: left}, max_calls=budget,
+                           cap_name=f"this run's {budget} call(s)", failed=failed_asks, stopped=stopped_asks)  # fmt: skip
+        code = code or c
+        if sid in stopped_asks:
+            in_a_row += 1
+            if in_a_row >= SCALE_STOP_AFTER:
+                print(f"ask: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
+                no_more = True
+        elif _calls(gw) > before:
+            in_a_row = 0
+
+    imported = failed = calls = 0
+    try:
+        # streams an earlier run imported but didn't finish asking, newest first, then each new one
+        for r in sorted((r for r in watch.vods(store).values() if r.state == "imported"), key=lambda r: r.ended_at,
+                        reverse=True):  # fmt: skip
+            ask(r.vod_id)
+        for i, (vod_id, ch, end) in enumerate(todo, 1):
+            rc, rep, took, why = _quiet_import(store, data, now, args, vod_id)
+            head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
+            if rc != 0 or "added" not in rep:
+                failed += 1
+                code = 1
+                state = watch.put_vod(store, vod_id, ch, end, "failed", now, tried=True,
+                                      note=why.removeprefix("export-vod: ")[:200])  # fmt: skip
+                print(f"{head}: {why}" + (f"; given up after {watch.MAX_TRIES} tries" if state == "gave_up" else ""))
+                continue
+            imported += 1
+            watch.put_vod(store, vod_id, ch, end, "imported", now)
+            print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
+                  f" {rep['added']} window(s) added")  # fmt: skip
+            ask(vod_id)
+    finally:
+        if gw is not None:
+            calls = _calls(gw)
+            gw.close()
 
     asking = sorted((r for r in watch.vods(store).values() if r.state == "imported"), key=lambda r: r.ended_at,
                     reverse=True)  # fmt: skip
-    streams = [(r.vod_id, f"twvod-{r.vod_id}") for r in asking]
-    todo_m = {sid: teacher.moments_to_ask(store, now, sid) for _, sid in streams}
-    failed_asks: set[str] = set()  # streams whose asking stopped or had errors in this run
-    calls = 0
-    if sum(todo_m.values()):
-        if budget <= 0:
-            print(f"ask: {sum(todo_m.values())} Moment(s) wait: the {args.daily_calls} calls for today are used up")
-        else:
-            gw = _hosted_narrator(entry, args)
-            try:
-                try:
-                    gw.check()
-                except gateway.GatewayError as exc:
-                    print(f"ask: {entry.label}: {exc}")
-                    code = 1
-                else:
-                    cap = f"this run's {budget} call(s)"
-                    c, *_ = _scale_ask(store, now, args, gw, streams, todo_m, max_calls=budget, cap_name=cap,
-                                       failed=failed_asks)  # fmt: skip
-                    code = code or c
-            finally:
-                calls = _calls(gw)
-                gw.close()
+    if budget <= 0:
+        waiting = sum(teacher.moments_to_ask(store, now, f"twvod-{r.vod_id}") for r in asking)
+        if waiting:
+            print(f"ask: {waiting} Moment(s) wait: the {args.daily_calls} calls for today are used up")
 
     done = 0
     for r in asking:

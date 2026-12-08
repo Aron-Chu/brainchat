@@ -146,6 +146,8 @@ class FlakyGateway:
             return httpx.Response(500, json={"error": "made-up outage"})
         if how == "timeout":
             raise httpx.ReadTimeout("made-up timeout", request=req)
+        if how == "down":
+            raise httpx.ConnectError("made-up outage", request=req)
         if how == "bad_json":
             return httpx.Response(200, json={"choices": [{"message": {"content": "not json"}}], "usage": usage})
         answers = {

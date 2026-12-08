@@ -36,7 +36,9 @@ Routes:
   script to swap in;
 - ``POST /ask/<ask_id>/stop``: Stop (204): the ask keeps its keyword or template answer;
 - ``GET /api/v1/world`` and ``POST /api/v1/ask``: the JSON routes Studio reads, numbers and labels
-  only, never chat text (``page.api``).
+  only, never chat text (``page.api``);
+- ``GET /studio`` and ``GET /studio/<path>``: Studio itself, the design lab's built React page,
+  from the bundle committed in ``page/studio/`` (``page.studio``).
 
 The label writes refuse (409) while the deletion check is stale
 (``ingest.require_fresh_deletion_check``), and every POST that another site sent is refused (403).
@@ -1249,7 +1251,7 @@ def create_app(
         response = await call_next(request)
         for k, v in SECURITY_HEADERS.items():
             response.headers.setdefault(k, v)
-        if not request.url.path.startswith("/static/"):
+        if not request.url.path.startswith(("/static/", "/studio/assets/")):  # Studio's assets are hashed
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
@@ -1490,6 +1492,9 @@ def create_app(
     from . import api as api_mod  # the JSON routes Studio reads (numbers and labels only)
 
     api_mod.add_routes(app, page)
+    from . import studio as studio_mod  # Studio's committed bundle at /studio, reading the routes above
+
+    studio_mod.add_routes(app)
     if accounts is not None:
         from . import account_api  # the sign-in routes, there only when accounts are on
 

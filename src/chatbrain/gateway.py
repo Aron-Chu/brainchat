@@ -207,6 +207,9 @@ class _ModelStats:
     ok: int = 0
     failed: Counter[str] = field(default_factory=Counter)
     latencies_ms: list[int] = field(default_factory=list)
+    billed: int = 0  # replies that reported token usage (any 200 reply, a bad one too)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
 # --- URL & key helpers -------------------------------------------------------------------------
@@ -902,16 +905,43 @@ class GatewayNarrator:
                 self._state = None
                 self._state_until = 0.0
 
-    def stats_summary(self) -> dict[str, Any]:
+    def _record_usage(self, model_id: str, doc: Any) -> None:
+        """Add a reply's ``usage`` token counts to the model's stats; a reply without them adds nothing."""
+        usage = doc.get("usage") if isinstance(doc, dict) else None
+        if not isinstance(usage, dict):
+            return
+        counts = [usage.get(k) for k in ("prompt_tokens", "completion_tokens")]
+        counts = [n if type(n) is int and n >= 0 else None for n in counts]
+        if counts == [None, None]:
+            return
         with self._lock:
-            models = {
-                mid: {
+            st = self._stats.setdefault(model_id, _ModelStats())
+            st.billed += 1
+            st.prompt_tokens += counts[0] or 0
+            st.completion_tokens += counts[1] or 0
+
+    def stats_summary(self) -> dict[str, Any]:
+        """Per model: ok, failed codes, latencies, reported tokens and their cost at catalog prices.
+
+        ``usd`` is None when the model has no catalog price or no reply reported tokens.
+        """
+        with self._lock:
+            models = {}
+            for mid, st in self._stats.items():
+                meta = self._catalog_meta.get(mid)
+                price = meta.pricing if meta is not None else None
+                usd = None
+                if price is not None and st.billed:
+                    usd = (st.prompt_tokens * price.prompt_per_m + st.completion_tokens * price.completion_per_m) / 1e6
+                models[mid] = {
                     "ok": st.ok,
                     "failed": dict(st.failed),
                     "latencies_ms": list(st.latencies_ms),
+                    "billed": st.billed,
+                    "prompt_tokens": st.prompt_tokens,
+                    "completion_tokens": st.completion_tokens,
+                    "usd": usd,
                 }
-                for mid, st in self._stats.items()
-            }
             return {"models": models, "failovers": self._failovers}
 
     def _complete_once(
@@ -952,9 +982,13 @@ class GatewayNarrator:
             raise narrator.StepFailed(f"http_{r.status_code}")
         try:
             doc = r.json()
+        except ValueError:
+            raise narrator.StepFailed("bad_response") from None
+        self._record_usage(model_id, doc)  # a reply that fails below was still billed
+        try:
             choices = doc["choices"]
             content = choices[0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (KeyError, IndexError, TypeError):
             raise narrator.StepFailed("bad_response") from None
         if not isinstance(content, str) or not content.strip():
             raise narrator.StepFailed("empty")

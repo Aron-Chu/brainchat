@@ -2,8 +2,9 @@
 ``assign``, ``repeats``, ``pick-rare``, ``ls-setup``, ``ls-push``, ``ls-pull``, ``suggest``,
 ``train``, ``page``, ``ask-eval``, ``demo``, ``account`` (sign-ins, off unless
 ``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``), ``picks`` (the
-ReplayForge pick bridge; see ``chatbrain.picks.commands``) and ``after-stream`` (one ended
-stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``).
+ReplayForge pick bridge; see ``chatbrain.picks.commands``), ``after-stream`` (one ended
+stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``) and ``scale-run``
+(many ended streams: import, ask and a counts-only report of time, calls, failures and cost).
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -103,9 +104,11 @@ may run these commands (see ``AGENTS.md``).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import getpass
 import hashlib
+import io
 import json
 import os
 import random
@@ -420,6 +423,37 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-fallback", action="store_true", help="pin to --model without automatic failover")
     p.set_defaults(command=_after_stream)
 
+    p = sub.add_parser(
+        "scale-run",
+        help="many ended streams at once: import each VOD, ask about their Moments, then a report of time, calls,"
+        " failures and cost (counts only); no picks",
+    )
+    p.add_argument("vods", nargs="*", metavar="VOD", help="Twitch VOD IDs or URLs")
+    p.add_argument("--file", type=Path, metavar="PATH", help="a text file of VOD IDs or URLs, one per line")
+    p.add_argument(
+        "--channel", action="append", default=[], metavar="NAME",
+        help="add this channel's newest past broadcasts (repeat for more channels)",
+    )  # fmt: skip
+    p.add_argument(
+        "--recent", type=_positive_int, default=SCALE_RECENT, metavar="N",
+        help=f"how many of each --channel's newest VODs (default {SCALE_RECENT}, at most {vod_export.RECENT_MAX})",
+    )  # fmt: skip
+    p.add_argument(
+        "--max-calls", type=_positive_int, default=SCALE_MAX_CALLS, metavar="N",
+        help=f"stop asking once this many calls reached the hosted model (default {SCALE_MAX_CALLS})",
+    )  # fmt: skip
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="import and print the plan and a rough cost, then stop: nothing is sent to the hosted model",
+    )  # fmt: skip
+    p.add_argument(
+        "--provider", default=providers.DEFAULT, choices=hosted,
+        help=f"who reads the Moments (default: {providers.DEFAULT})",
+    )  # fmt: skip
+    p.add_argument("--model", default=None, type=_model, metavar="NAME", help="model name (default: auto)")
+    p.add_argument("--no-fallback", action="store_true", help="pin to --model without automatic failover")
+    p.set_defaults(command=_scale_run)
+
     p = sub.add_parser("demo", help="run the whole loop on made-up chat in <data>/demo")
     p.add_argument("--seed", required=True, type=_int_seed, metavar="S", help="the made-up chat and every other seed")
     p.add_argument("--with-ollama", action="store_true", help="also ask the local teacher about 3 suggested windows")
@@ -474,6 +508,16 @@ def _limit(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a whole number >= 0") from None
     if n < 0:
         raise argparse.ArgumentTypeError("must be a whole number >= 0")
+    return n
+
+
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number >= 1") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be a whole number >= 1")
     return n
 
 
@@ -1137,7 +1181,10 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
     return 0
 
 
-def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+def _export_vod(
+    store: Store, data: Path, now: datetime, args: argparse.Namespace, report: dict[str, object] | None = None
+) -> int:
+    """``export-vod``; ``report``, when given, gets the counts it printed (``scale-run``)."""
     _run_expiry(store, data, now, args.ls)
     try:
         res = vod_export.export_vod(
@@ -1172,12 +1219,21 @@ def _export_vod(store: Store, data: Path, now: datetime, args: argparse.Namespac
     print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
+    if report is not None:
+        report.update(channel=res.channel, comments=res.comments_read, truncated=res.truncated, moments=res.moments)
     if args.do_import:
-        imp = ingest.import_export(store, out_path, data / "imported", now)
+        try:
+            imp = ingest.import_export(store, out_path, data / "imported", now)
+        except ExportRejected as exc:
+            print(f"export-vod: import refused, the file is left in place: {exc}")
+            return 1
         print(
             f"import: {imp.windows_added} added, {imp.windows_duplicate} duplicate,"
             f" {imp.skipped_language} skipped (language), {imp.skipped_expired} skipped (expired)"
         )
+        if report is not None:
+            report.update(added=imp.windows_added, duplicate=imp.windows_duplicate,
+                          skipped=imp.skipped_language + imp.skipped_expired)  # fmt: skip
     return 0
 
 
@@ -1240,6 +1296,269 @@ def _after_stream(store: Store, data: Path, now: datetime, args: argparse.Namesp
         return picks_commands.run(store, data, now, step(["picks", "send"]))
     print(f"after-stream: {picks_replayforge.API_ENV} is not set, so this is a preview; nothing is sent")
     return picks_commands.run(store, data, now, step(["picks", "preview", "--vod", vod_id]))
+
+
+SCALE_MAX_VODS = 50  # one run's VODs; Twitch serves each VOD's chat page by page
+SCALE_RECENT = 5  # --recent's default
+SCALE_MAX_CALLS = 500  # --max-calls's default: above 20 VODs at export-vod's 20 Moments each
+SCALE_STOP_AFTER = 3  # streams in a row stopped by the hosted model end the run
+
+
+def _scale_vods(args: argparse.Namespace) -> list[str] | None:
+    """The run's VOD IDs in order, without repeats; None (after saying why) when one is bad."""
+    specs: list[str] = list(args.vods)
+    if args.file is not None:
+        try:
+            lines = args.file.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            print(f"scale-run: could not read --file ({type(exc).__name__})")
+            return None
+        specs += [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    ids: list[str] = []
+    try:
+        for spec in specs:
+            ids.append(vod_export.parse_vod_id(spec))
+        for channel in args.channel:
+            found = vod_export.recent_vods(channel, args.recent, transport=_twitch_transport())
+            print(f"scale-run: {channel}: {len(found)} recent VOD(s)")
+            ids += found
+    except vod_export.VodExportError as exc:
+        print(f"scale-run: {exc}")
+        return None
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        print("scale-run: no VODs; give VOD URLs, --file or --channel")
+        return None
+    if len(ids) > SCALE_MAX_VODS:
+        print(f"scale-run: {len(ids)} VODs is more than {SCALE_MAX_VODS} in one run; split them")
+        return None
+    return ids
+
+
+def _dur(seconds: float) -> str:
+    s = round(seconds)
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{seconds:.1f} s"
+
+
+def _batch_results(store: Store, stream_id: str, created_s: str) -> tuple[int, Counter[str]]:
+    """Answers, and errors by code, that one ``run_gateway`` batch wrote for ``stream_id``."""
+    with store.lock:
+        rows = store.conn.execute(
+            "SELECT s.error, COUNT(*) FROM suggestions s JOIN windows w ON w.window_id = s.window_id"
+            " WHERE w.stream_id = ? AND s.created_at = ? GROUP BY s.error",
+            (stream_id, created_s),
+        ).fetchall()
+    errors = Counter({code: n for code, n in rows if code is not None})
+    return sum(n for code, n in rows if code is None), errors
+
+
+def _codes(c: Counter[str]) -> str:
+    return ", ".join(f"{code} {n}" for code, n in sorted(c.items()) if n) or "none"
+
+
+def _scale_run(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    """Many ended streams at once, to see how BrainChat and the hosted model hold up at scale.
+
+    1. ``export-vod --import`` for each VOD, one line each;
+    2. the plan: the Moments to ask, the call cap and a rough cost. ``--dry-run`` stops here,
+       having sent nothing to the hosted model;
+    3. ``suggest --all-moments`` on each stream's Moments, until ``--max-calls`` calls;
+    4. a report: time per step, calls, failures, call times, tokens and cost.
+
+    Counts and timings only: never a chat line, a chatter's name or a title. No picks
+    (``after-stream`` or ``picks send`` do those). Safe to run again: chat is fetched again
+    (that re-checks deleted messages), a Moment with an answer isn't asked again, a failed one is.
+    """
+    vods = _scale_vods(args)
+    if vods is None:
+        return 2
+    parser = _parser()
+    entry = providers.get(args.provider)
+    n = len(vods)
+    print(f"scale-run: {n} VOD(s); importing (Twitch serves chat page by page, so a long stream takes minutes)")
+
+    streams: list[tuple[str, str]] = []  # (vod_id, stream_id) of each VOD that imported
+    channels: set[str] = set()
+    failed = capped = comments = added = 0
+    t_import = 0.0
+    for i, vod_id in enumerate(vods, 1):
+        ns = parser.parse_args(["export-vod", vod_id, "--import"])
+        ns.ls = args.ls
+        rep: dict[str, object] = {}
+        out = io.StringIO()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            rc = _export_vod(store, data, now, ns, report=rep)
+        took = time.monotonic() - t0
+        t_import += took
+        head = f"import {i}/{n}: VOD {vod_id}"
+        if rc != 0 or "added" not in rep:
+            failed += 1
+            said = [ln for ln in out.getvalue().splitlines() if ln.strip()]
+            # the last export-vod line is the reason; an earlier one may be the fetch summary
+            why = next((ln for ln in reversed(said) if ln.startswith("export-vod:")), said[-1] if said else "failed")
+            print(f"{head}: {why}")
+            continue
+        channels.add(str(rep["channel"]))
+        comments += int(rep["comments"])  # type: ignore[call-overload]
+        added += int(rep["added"])  # type: ignore[call-overload]
+        capped += bool(rep["truncated"])
+        notes = []
+        if rep["duplicate"]:
+            notes.append(f"{rep['duplicate']} already here")
+        if rep["skipped"]:
+            notes.append(f"{rep['skipped']} skipped (language or expiry)")
+        if rep["truncated"]:
+            notes.append("comment cap reached")
+        note = f"; {', '.join(notes)}" if notes else ""
+        print(f"{head} ({rep['channel']}): {int(rep['comments']):,} comments in {_dur(took)},"  # type: ignore[call-overload]
+              f" {rep['moments']} Moment(s), {rep['added']} window(s) added{note}")  # fmt: skip
+        streams.append((vod_id, f"twvod-{vod_id}"))
+
+    todo = {sid: teacher.moments_to_ask(store, now, sid) for _, sid in streams}
+    total = sum(todo.values())
+    print(f"plan: {total} Moment(s) to ask across {len(streams)} stream(s) from {len(channels)} channel(s);"
+          f" at most {args.max_calls} call(s) to {entry.label}")  # fmt: skip
+
+    gw = _hosted_narrator(entry, args)
+    try:
+        try:
+            gw.check()
+        except gateway.GatewayError as exc:
+            if args.dry_run:
+                print(f"cost estimate: none ({exc})")
+                print(f"dry run: nothing was sent to {entry.label}")
+                return 1 if failed else 0
+            print(f"{entry.label}: {exc}")
+            return 1
+        top = next((r for r in gw.ranked_models() if r.runnable), None)
+        if top is not None and top.pricing is not None and total:
+            asks = min(total, args.max_calls)
+            usd = top.pricing.est_usd_per_1k_asks(cached=False) * asks / 1000
+            print(f"cost estimate: about ${usd:.2f} for {asks} ask(s) at {top.model_id}'s catalog price"
+                  " (rough: 1,800 tokens in and 140 out per ask; the report gives the real count)")  # fmt: skip
+        if args.dry_run:
+            print(f"dry run: nothing was sent to {entry.label}; run it again without --dry-run to ask")
+            return 1 if failed else 0
+        if not total:
+            print("scale-run: nothing to ask")
+            return 1 if failed else 0
+        code, asked, answered, errors, t_ask, waited = _scale_ask(store, now, args, gw, streams, todo)
+        summary = gw.stats_summary()
+    finally:
+        gw.close()
+
+    left = sum(teacher.moments_to_ask(store, now, sid) for _, sid in streams)
+    models = list(summary["models"].values())
+    ok = sum(m["ok"] for m in models)
+    call_fails: Counter[str] = Counter()
+    for m in models:
+        call_fails.update(m["failed"])
+    calls = ok + sum(call_fails.values())
+    lat = sorted(ms / 1000 for m in models for ms in m["latencies_ms"])
+    print("report (counts and timings only):")
+    print(f"  VODs: {n} given, {len(streams)} imported, {failed} failed; {len(channels)} channel(s)")
+    print(f"  import: {comments:,} comments read in {_dur(t_import)} ({_dur(t_import / n)} per VOD);"
+          f" {added} window(s) added; {capped} VOD(s) hit the comment cap")  # fmt: skip
+    print(f"  asks: {asked} Moment(s) asked, {answered} answered; errors: {_codes(errors)};"
+          f" {left} still without an answer (run again to ask them)")  # fmt: skip
+    print(f"  calls: {calls} to {entry.label}, {ok} ok, {summary['failovers']} failover(s); failed: {_codes(call_fails)}")
+    if lat:
+        p95 = lat[max(0, -(-len(lat) * 95 // 100) - 1)]
+        print(f"  call time (ok calls): median {lat[len(lat) // 2]:.1f} s, 95th percentile {p95:.1f} s,"
+              f" slowest {lat[-1]:.1f} s")  # fmt: skip
+    per = f", {t_ask / asked:.1f} s per Moment" if asked else ""
+    wait_note = f" ({_dur(waited)} of it waiting for models to cool down)" if waited else ""
+    print(f"  asking took {_dur(t_ask)}{wait_note}{per}")
+    billed = sum(m["billed"] for m in models)
+    if billed:
+        pt = sum(m["prompt_tokens"] for m in models)
+        ct = sum(m["completion_tokens"] for m in models)
+        line = f"  tokens: {pt:,} in, {ct:,} out over {billed} replies ({pt // billed:,} in, {ct // billed:,} out each)"
+        costs = [m["usd"] for m in models if m["billed"]]
+        if all(c is not None for c in costs):
+            line += f"; about ${sum(costs):.2f} at catalog prices"
+        else:
+            line += "; a model has no catalog price, so no total cost"
+        print(line)
+    else:
+        print(f"  tokens: {entry.label} reported none, so no cost")
+    from .ask import evaluate as eval_mod
+
+    formatted = eval_mod._format_gateway_models(summary)
+    if formatted:
+        print(f"  models: {formatted}")
+    return 1 if (failed or code) else 0
+
+
+def _scale_ask(
+    store: Store,
+    now: datetime,
+    args: argparse.Namespace,
+    gw: gateway.GatewayNarrator,
+    streams: list[tuple[str, str]],
+    todo: dict[str, int],
+) -> tuple[int, int, int, Counter[str], float, float]:
+    """Ask about each stream's Moments in turn.
+
+    Returns (code, asked, answered, errors, seconds, seconds of them spent waiting). Before each
+    stream it waits while every model is cooling down after failures, since ``run_gateway``'s
+    first check refuses then.
+    """
+
+    def capped() -> bool:
+        models = gw.stats_summary()["models"].values()
+        return sum(m["ok"] + sum(m["failed"].values()) for m in models) >= args.max_calls
+
+    scheme = scheme_module.load()
+    code = asked = answered = in_a_row = 0
+    waited = 0.0
+    errors: Counter[str] = Counter()
+    started = time.monotonic()
+    n = len(streams)
+    for i, (vod_id, sid) in enumerate(streams, 1):
+        head = f"ask {i}/{n}: VOD {vod_id}"
+        if not todo[sid]:
+            print(f"{head}: nothing to ask")
+            continue
+        if capped():
+            print(f"{head}: not asked, --max-calls {args.max_calls} reached")
+            continue
+        wait = gw.cooldown_wait_s()
+        if wait > 0:
+            print(f"{head}: every model is cooling down after failures; waiting {wait:.0f} s")
+            time.sleep(wait + 0.1)
+            waited += wait + 0.1
+        t0 = time.monotonic()
+        at = now + timedelta(seconds=t0 - started)
+        stopped: str | None = None
+        try:
+            teacher.run_gateway(store, scheme, at, todo[sid], gw, all_moments=True, stream_id=sid, stop_when=capped)
+        except ingest.StaleDeletionCheck as exc:
+            print(f"deletion check: stale ({exc})")
+            return 1, asked, answered, errors, time.monotonic() - started, waited
+        except gateway.GatewayError as exc:
+            stopped = str(exc)
+        got, errs = _batch_results(store, sid, iso(at))
+        n_asked = got + sum(errs.values())
+        asked += n_asked
+        answered += got
+        errors.update(errs)
+        took = time.monotonic() - t0
+        per = f" ({took / n_asked:.1f} s per Moment)" if n_asked else ""
+        err = f", errors: {_codes(errs)}" if errs else ""
+        if stopped is None:
+            cut = f"; --max-calls {args.max_calls} reached" if n_asked < todo[sid] and capped() else ""
+            print(f"{head}: {n_asked} asked, {got} answered{err} in {_dur(took)}{per}{cut}")
+            in_a_row = 0
+            continue
+        code = 1
+        in_a_row += 1
+        print(f"{head}: {n_asked} asked, {got} answered{err}, then stopped: {stopped}")
+        if in_a_row >= SCALE_STOP_AFTER:
+            print(f"scale-run: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
+            break
+    return code, asked, answered, errors, time.monotonic() - started, waited
 
 
 def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:

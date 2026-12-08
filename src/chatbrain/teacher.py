@@ -430,10 +430,13 @@ def run_gateway(
     clock: Callable[[], float] = time.monotonic,
     all_moments: bool = False,
     stream_id: str | None = None,
+    stop_when: Callable[[], bool] | None = None,
 ) -> int:
     """Suggest for up to ``limit`` eligible windows using ModelGateway; returns recorded row count.
 
     With ``all_moments``, ``stream_id`` keeps the batch to that stream's Moments (``after-stream``).
+    ``stop_when`` is asked before each window; once it says yes no further window is asked
+    (``scale-run --max-calls``).
     """
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
         raise ValueError("limit must be a whole number >= 0")
@@ -448,6 +451,8 @@ def run_gateway(
 
     recorded = 0
     for window_id in _candidates(store, now_s, limit, all_moments=all_moments, stream_id=stream_id):
+        if stop_when is not None and stop_when():
+            break
         with store.lock:
             if not _qualifies(store.conn, window_id, moment(), all_moments=all_moments):
                 continue
@@ -459,6 +464,15 @@ def run_gateway(
         if _record(store, scheme, window_id, s, check_s=moment(), created_s=now_s, all_moments=all_moments):
             recorded += 1
     return recorded
+
+
+def moments_to_ask(store: Store, now: datetime, stream_id: str) -> int:
+    """How many of ``stream_id``'s Moments ``run_gateway(all_moments=True)`` would ask about now."""
+    with store.lock:
+        return store.conn.execute(
+            f"SELECT COUNT(*) FROM windows w WHERE {_ELIGIBLE_ALL_MOMENTS} AND w.stream_id = :stream",
+            {"now": iso(now), "stream": stream_id},
+        ).fetchone()[0]
 
 
 def _candidates(

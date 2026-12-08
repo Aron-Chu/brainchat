@@ -91,6 +91,12 @@ _CLIPS_QUERY = (
     "query($id: ID!, $after: Cursor) { video(id: $id) { clips(first: 100, after: $after) {"
     " edges { cursor node { title videoOffsetSeconds viewCount } } pageInfo { hasNextPage } } } }"
 )
+# A channel's newest past broadcasts: IDs and lengths only (``scale-run --channel``).
+_RECENT_QUERY = (
+    "query($login: String!, $first: Int!) { user(login: $login) {"
+    " videos(first: $first, type: ARCHIVE, sort: TIME) { edges { node { id lengthSeconds } } } } }"
+)
+RECENT_MAX = 50
 _TRAILING_MENTION_RE = re.compile(r"@[A-Za-z0-9_]*$")
 _COMMENTS_QUERY_OFFSET = (
     "query($videoID: ID!, $contentOffsetSeconds: Int) {"
@@ -390,6 +396,65 @@ def fetch_vod_metadata(
         owner_id=owner_id,
         game=game_name,
     )
+
+
+def fetch_recent_vods(
+    client: httpx.Client,
+    channel: str,
+    n: int,
+    *,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[str]:
+    """The IDs of ``channel``'s ``n`` newest past broadcasts (newest first), 2 minutes or longer.
+
+    IDs only: no title, no chat. Raises ``VodExportError`` for a bad name or a channel Twitch
+    doesn't know.
+    """
+    login = str(channel or "").strip().lower()
+    if not _CHANNEL_RE.fullmatch(login):
+        raise VodExportError("channel must be a Twitch channel name (letters, digits, _)")
+    if type(n) is not int or not 1 <= n <= RECENT_MAX:
+        raise VodExportError(f"the number of recent VODs must be 1 to {RECENT_MAX}")
+    r = _post_gql(
+        client,
+        {"query": _RECENT_QUERY, "variables": {"login": login, "first": n}},
+        label="recent VODs",
+        max_retries=max_retries,
+        retry_base_s=retry_base_s,
+        sleep=sleep,
+    )
+    try:
+        doc = r.json()
+    except ValueError:
+        raise VodExportError("Twitch GQL recent VODs returned invalid JSON") from None
+    if not isinstance(doc, dict) or doc.get("errors"):
+        raise VodExportError("Twitch GQL recent VODs returned an error")
+    data = doc.get("data")
+    user = data.get("user") if isinstance(data, dict) else None
+    if user is None:
+        raise VodExportError(f"Twitch has no channel {login}")
+    videos = user.get("videos") if isinstance(user, dict) else None
+    edges = videos.get("edges") if isinstance(videos, dict) else None
+    if not isinstance(edges, list):
+        raise VodExportError("Twitch GQL recent VODs returned an unexpected response shape")
+    ids: list[str] = []
+    for edge in edges:
+        node = edge.get("node") if isinstance(edge, dict) else None
+        if not isinstance(node, dict):
+            continue
+        vid = str(node.get("id") or "")
+        length = node.get("lengthSeconds")
+        if _VOD_ID_RE.match(vid) and type(length) is int and length >= 120 and vid not in ids:
+            ids.append(vid)
+    return ids[:n]
+
+
+def recent_vods(channel: str, n: int, *, transport: httpx.BaseTransport | None = None) -> list[str]:
+    """``fetch_recent_vods`` with its own short-lived Twitch GQL client."""
+    with make_gql_client(transport=transport) as client:
+        return fetch_recent_vods(client, channel, n)
 
 
 def _classify_gql_error(errors: Any) -> str:

@@ -179,7 +179,7 @@ to private design notes that are not part of this repo.
 7. Look at the Moments on the local page:
 
    ```
-   uv run chatbrain page          # serves http://127.0.0.1:14612 until Ctrl+C
+   uv run chatbrain page          # serves http://127.0.0.1:14612 (Studio) until Ctrl+C
    ```
 
    The page opens on the newest stream: a status line, the activity line with a numbered
@@ -228,7 +228,7 @@ to private design notes that are not part of this repo.
    request to one of its marketplace sellers. `--show-suggestions` lets the page and `/api/v1`
    Studio bridge display stored teacher suggestions where no owner label or local model exists.
 
-   The same server serves Studio, the design lab's page, at `http://127.0.0.1:14612/studio`:
+   `http://127.0.0.1:14612/` opens Studio, the design lab's page, at `/studio`:
    your streams and Moments from the store, and Ask through `/api/v1/ask`. Its built bundle
    is committed in `src/chatbrain/page/studio/`, so it needs no Node; the lab refreshes it with
    `npm run build:engine -- --out <this checkout>`, and `studio/BUILD.json` names the lab commit.

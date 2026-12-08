@@ -91,7 +91,7 @@ def test_agent_multi_step_tool_loop_html_and_api(world):
     nr = _make_gateway(handler)
     try:
         c = _agent_client(world, nr)
-        home = c.get("/").text
+        home = c.get("/page").text
         # agent mode states the same most-it-can-send line as classic mode
         assert "Asking sends your question and the chat lines BrainChat picks for it" in home
         assert "one of its marketplace sellers" in home
@@ -481,7 +481,7 @@ def test_tagged_emotes_wired_to_form_api_and_agent_prompt(world):
     nr = _make_gateway(handler)
     try:
         c = _agent_client(world, nr)
-        home = c.get("/").text
+        home = c.get("/page").text
         assert 'data-emotes="/api/v1/emotes' in home
         assert "data-em-pop" in home
         assert "data-em-tags" in home

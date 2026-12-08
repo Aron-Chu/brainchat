@@ -44,7 +44,7 @@ def post_ask(c, question, **extra):
 
 def test_home_shows_ask_line_banner_and_three_suggestions(world):
     # F3 (Task 6, G-8): one ask line with a "/" key; on focus "Try one" and the first three suggestions
-    page = pagekit.client(world).get("/").text
+    page = pagekit.client(world).get("/page").text
     assert 'class="ask"' in page and 'name="q"' in page and 'maxlength="300"' in page
     assert 'placeholder="Ask about this stream"' in page and "Ask a follow-up…" not in page
     assert '<kbd class="sx-k" aria-hidden="true">/</kbd>' in page
@@ -242,7 +242,7 @@ def test_app_never_logs_the_question(world, caplog):
     c = pagekit.client(world)
     with caplog.at_level(logging.DEBUG):
         post_ask(c, "what made chat laugh the most wibblefrog")
-        c.get("/")
+        c.get("/page")
     assert "wibblefrog" not in caplog.text
     assert any(r.name == "chatbrain.ask" for r in caplog.records)
 
@@ -318,7 +318,7 @@ def test_history_rail_lists_threads_by_first_question(world):
     t1, _, _ = post_ask(c, "what made chat laugh the most")
     post_ask(c, "only the guest ones", thread_id=t1)
     post_ask(c, "who started it")
-    page = c.get("/").text
+    page = c.get("/page").text
     rail = re.search(r'<nav class="hist"[^>]*>(.*?)</nav>', page, re.S)
     assert rail
     items = [pagekit.text(x) for x in re.findall(r"<li>(.*?)</li>", rail.group(1), re.S)]
@@ -454,10 +454,10 @@ def test_moment_answer_shows_answers_cause_and_lines(world):
 
 def test_open_thread_offers_a_new_question(world):
     c = pagekit.client(world)
-    assert "New question" not in pagekit.text(c.get("/").text)
+    assert "New question" not in pagekit.text(c.get("/page").text)
     thread, _, _ = post_ask(c, "what made chat laugh the most")
     page = c.get(f"/?thread={thread}").text
-    assert re.search(r'<a class="nq" href="/">New question</a>', page)
+    assert re.search(r'<a class="nq" href="/page">New question</a>', page)
 
 
 def test_a_phrase_ask_expires_with_every_window_the_phrase_reaches(world):
@@ -555,7 +555,7 @@ def test_thread_opens_lane_without_js(world):
     # the glance keeps the main column; the dock stays under it; the answer is in the lane
     assert page.index('class="gl-recap"') < page.index('<div class="dock">') < page.index(head)
     assert not re.search(r'id="a\d+"', page.split(head, 1)[0])
-    home = c.get("/").text
+    home = c.get("/page").text
     assert '<div class="pn" role="region" aria-label="Moment" hidden></div>' in home
     assert not re.search(r'id="a\d+"', home) and 'aria-label="Answer"' not in home
 
@@ -642,7 +642,7 @@ def test_dock_suggestions_continue_the_thread(world):
     sug = page[page.index('<div class="sug">'):].split('<p class="loc">')[0]
     forms = re.findall(r'<form class="sgf".*?</form>', sug, re.S)
     assert forms and all(f'<input type="hidden" name="thread_id" value="{thread}">' in f for f in forms)
-    home = c.get("/").text  # no thread: a suggestion starts one
+    home = c.get("/page").text  # no thread: a suggestion starts one
     sug0 = home[home.index('<div class="sug">'):].split('<p class="loc">')[0]
     assert 'name="thread_id"' not in sug0
 

@@ -94,7 +94,7 @@ def test_page_makes_no_outbound_requests(world):
     a = world.new_moments[0]
     predict(world.store, a, RUNG0_ID, "doing", ["laughing"], 0.9)
     c = client(world)
-    pages = [c.get("/").text, c.get(f"/m/{a}").text, c.get(f"/m/{a}?panel=1").text, c.get(f"/?stream={world.old}").text]
+    pages = [c.get("/page").text, c.get(f"/m/{a}").text, c.get(f"/m/{a}?panel=1").text, c.get(f"/?stream={world.old}").text]
     refs = [r for p in pages for r in re.findall(r'\b(?:src|href|action)\s*=\s*"([^"]*)"', p)]
     assert refs
     bad = [r for r in refs if not (r.startswith("/") or r.startswith("#")) or r.startswith("//")]  # "#" stays on the page
@@ -125,8 +125,8 @@ def test_post_from_another_site_is_refused(world):
                headers={"Sec-Fetch-Site": "cross-site"}, follow_redirects=False)  # fmt: skip
     assert r.status_code == 403
     assert label_rows(world.store) == []
-    assert TestClient(c.app, base_url="http://evil.example").get("/").status_code == 400  # DNS rebinding
-    page = c.get("/")
+    assert TestClient(c.app, base_url="http://evil.example").get("/page").status_code == 400  # DNS rebinding
+    page = c.get("/page")
     assert page.headers["x-frame-options"] == "DENY" and "default-src 'self'" in page.headers["content-security-policy"]
     ok = c.post(f"/m/{a}/fix", data=fix, headers={"Origin": f"http://{app_mod.HOST}:{app_mod.PORT}"},
                 follow_redirects=False)  # fmt: skip
@@ -190,7 +190,7 @@ def test_doing_param_checked_not_filtering(world):
         predict(world.store, w, RUNG0_ID, "doing", doing.get(w, ["tense"]), 0.9)
 
     c = client(world)
-    assert [x.window_id for x in _lane(c.get("/").text)] == m  # the newest stream by default, in time order
+    assert [x.window_id for x in _lane(c.get("/page").text)] == m  # the newest stream by default, in time order
     assert [x.window_id for x in _lane(c.get("/?doing=laughing").text)] == m
     assert [x.window_id for x in _lane(c.get(f"/?stream={world.old}").text)] == world.old_moments
     assert "Moments match." not in c.get("/?doing=sad").text
@@ -270,7 +270,7 @@ def test_needs_review_fires_on_listed_emote(world):
         assert _badge(page)[0] == "ns"
     page = c.get(f"/m/{miss[0]}").text
     assert _badge(page)[0] == "sure" and _rows(_answer(page, 0)) == [("laughing", ".90")]
-    listing = c.get("/").text  # the glance counts a needs-review Moment as not sure, and its mark is a ring
+    listing = c.get("/page").text  # the glance counts a needs-review Moment as not sure, and its mark is a ring
     assert f"Not sure about {len(hit)} of {len(m)} Moments." in text(listing.split('<p class="gl-status">')[1].split("</p>")[0])
     lane = {x.window_id: x for x in _lane(listing)}
     assert [w for w in m if not lane[w].sure] == hit
@@ -443,7 +443,7 @@ def test_lane_marks_every_moment_in_time_order(world):
     label(s, m[0], {"doing": ["laughing"]}, cause_note="A clip shows the guest arriving", cause_source="clip")
     label(s, m[1], {"aimed_at": "streamer"}, not_sure={"doing": ["conflicting"]})
     label(s, m[2], {"doing": ["cheering"]})
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     found = _lane(page)
     assert [x.window_id for x in found] == m
     assert [x.n for x in found] == [str(i) for i in range(1, len(m) + 1)]
@@ -480,7 +480,7 @@ def test_home_draws_activity_line(world):
 def test_home_without_activity_falls_back(tmp_path):
     world = build_world(tmp_path, activity=False)
     try:
-        page = client(world).get("/").text
+        page = client(world).get("/page").text
         assert 'class="gl-graph"' not in page and 'class="gl-ln"' not in page and 'class="gl-lane"' not in page
         assert _gone(page) == NO_COUNTS and EXPIRED_COUNTS not in page
         assert "Height: people chatting" not in page
@@ -975,7 +975,7 @@ def test_lane_names_say_not_sure(world):
     m = world.new_moments
     label(world.store, m[0], {"doing": ["laughing"]}, cause_note="A clip shows the guest arriving", cause_source="clip")
     label(world.store, m[2], {"doing": ["cheering"]})
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     marks = {x.window_id: x for x in _lane(page)}
     assert marks[m[0]].sure and "not sure" not in marks[m[0]].label
     assert marks[m[1]].label.endswith(", not sure") and marks[m[1]].label.count("not sure") == 1
@@ -985,7 +985,7 @@ def test_lane_names_say_not_sure(world):
 
 def test_skip_link_is_first_and_targets_the_page(world):
     c = client(world)
-    for url in ("/", f"/m/{world.new_moments[0]}", "/m/nonexistent-window"):
+    for url in ("/page", f"/m/{world.new_moments[0]}", "/m/nonexistent-window"):
         page = c.get(url).text
         body = page.split("<body", 1)[1]
         assert re.search(r'>\s*<a class="skip" href="#main">Skip to content</a>\s*<header class="tb gl-top"', body), url
@@ -1049,7 +1049,7 @@ def test_favicon_is_no_content(world):
 
 
 def test_long_suggestion_shortens_with_an_ellipsis_and_keeps_its_words(world):
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     found = re.findall(r'<button class="sg" type="submit" title="([^"]+)"><span>([^<]+)</span></button>', page)
     assert found and all(title == label for title, label in found)
     css = (STATIC / "page.css").read_text(encoding="utf-8")

@@ -76,7 +76,7 @@ def echo_keywords(world, fake, ask_id):
 
 def test_banner_only_when_model_off(world):
     def dock(c) -> str:
-        page = c.get("/").text
+        page = c.get("/page").text
         return page[page.index('<div class="dock">'):].split('<form class="ask"')[0]
 
     without = dock(client(world))  # no narrator (``page --no-model``): the 10b banner, unchanged
@@ -97,7 +97,7 @@ def test_banner_only_when_model_off(world):
 
 
 def test_banner_shows_the_fix_as_code(world):
-    page = client(world, FakeOllama(down=True)).get("/").text
+    page = client(world, FakeOllama(down=True)).get("/page").text
     assert '<div class="ban" role="status"><b>Asking is limited: the local model isn&#39;t running.</b>' in page
     assert "<code>ollama serve</code>" in page
 
@@ -625,11 +625,11 @@ def test_model_refusal_has_no_steps(world):
 
 def test_model_states_keep_copy(world):
     # Slice 1's banners, waiting lines and stop lines stay word for word around the new steps
-    page = client(world, FakeOllama(down=True)).get("/").text
+    page = client(world, FakeOllama(down=True)).get("/page").text
     dock = said(page[page.index('<div class="dock">'):].split('<form class="ask"')[0])
     assert "Asking is limited: the local model isn't running. Words were matched to filters; check the chips." in dock
     assert "Start Ollama with ollama serve." in dock
-    cpu = client(world, FakeOllama(ps=[{"name": "qwen3:8b", "size": GB, "size_vram": 0}])).get("/").text
+    cpu = client(world, FakeOllama(ps=[{"name": "qwen3:8b", "size": GB, "size_vram": 0}])).get("/page").text
     assert "Local model on the CPU · about half a minute per answer. Captions are off." in pagekit.text(cpu)
     c = client(world, FakeOllama())
     _, ask_id, location = post_ask(c, "what made chat laugh the most")

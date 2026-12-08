@@ -557,7 +557,7 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             assert world_json["model"] is True
             assert world_json["model_provider"] == "modelgateway"
             assert world_json["model_provider_label"] == "ModelGateway"
-            home_html = c.get("/").text
+            home_html = c.get("/page").text
             assert (
                 "Uses ModelGateway (modelgateway.co). Asking sends your question and the chat lines BrainChat picks"
                 " for it, with speakers as s1… and never usernames; a caption sends up to 5 lines."

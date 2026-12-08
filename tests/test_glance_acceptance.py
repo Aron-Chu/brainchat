@@ -479,7 +479,7 @@ def test_accept_empty_store(tmp_path):
     store = Store(tmp_path / "cb.db")
     try:
         c = client(SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models"))
-        home = c.get("/").text
+        home = c.get("/page").text
         # no copy-table string covers it: Slice 1's approved line stays (Task 3 ruling)
         assert '<p class="sl">No windows yet. Import an export with <code>uv run chatbrain import</code>.</p>' in home
         for gone in ("gl-eyebrow", "gl-status", "gl-card", "gl-sm", EMPTY_STREAM, 'class="dock"', "made-up labels"):

@@ -9,6 +9,9 @@ brainchat-design-lab); ``studio/BUILD.json`` names the lab branch and commit tha
 - ``GET /studio`` and any other ``GET /studio/<path>``: ``index.html``, so Studio's own router
   reads its link (``/studio/<stream>/<screen>…``) on load and on reload.
 
+The page's bare address ``/`` redirects here while a bundle is built (``app.home``); the older
+Moment page stays at ``/page``.
+
 Studio reads ``GET /api/v1/world`` and asks through ``POST /api/v1/ask`` on the same origin
 (``page.api``), so it has the page's Host check, its guard against posts from other sites and its
 security headers. Two additions to its pictures: ``blob:``, for the Moment card it draws in the

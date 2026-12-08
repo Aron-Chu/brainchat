@@ -143,7 +143,7 @@ def test_made_up_labels_notice(world):
     a = world.new_moments[0]
     predict(world.store, a, RUNG0_ID, "doing", ["laughing"], 0.9)
     assert shown_mod.plan(world.store, SCHEME, world.models).made_up is True
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     # the glance has no recap heading (Task 3): the notice is the top bar's badge alone
     assert '<span class="bd" data-state="review">made-up labels</span>' in page.split("<header", 1)[1].split("</header>")[0]
     assert page.count("made-up labels") == 1
@@ -155,7 +155,7 @@ def test_made_up_labels_notice(world):
     assert shown_mod.plan(world.store, SCHEME, world.models).made_up is False
     got = shown_mod.shown(world.store, SCHEME, world.models, [a])[a]["doing"]
     assert got.values == ("cheering",) and got.source == "model rung 0"
-    assert "made-up labels" not in client(world).get("/").text
+    assert "made-up labels" not in client(world).get("/page").text
 
 
 # --- rung-0 predictions saved at page start (C19, B31) ----------------------------------------------

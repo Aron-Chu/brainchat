@@ -363,7 +363,7 @@ def test_full_product_loop_export_suggest_all_moments_and_show_suggestions(
             assert m0["doing"] == ["cheering"]
             assert m0["source"] == "owner_label"
             # Moment page glance shows "Model suggestions." (not "No model yet.") when show_suggestions=True
-            home_html = c_on.get("/").text
+            home_html = c_on.get("/page").text
             assert "Model suggestions." in home_html
             assert "No model yet." not in home_html
         finally:

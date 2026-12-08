@@ -176,7 +176,7 @@ def test_l1_sheet_turning_on_moves_focus_into_it():
 
 
 def test_d1_banner_markup_keeps_both_strings(world):
-    page = pagekit.client(world).get("/").text  # no local model: the banner shows
+    page = pagekit.client(world).get("/page").text  # no local model: the banner shows
     dock = page[page.index('<div class="dock">'):].split('<form class="ask"')[0]
     # one element, both sentences verbatim, a real space between them (not CSS content)
     assert '<div class="ban" role="status"><b>Asking is limited: the local model isn&#39;t running.</b> <span>Words were matched to filters; check the chips.</span></div>' in dock

@@ -48,6 +48,20 @@ def test_studio_serves_its_page_for_every_link_with_the_page_headers(world, bund
         assert r.headers["content-security-policy"] == studio.csp()
 
 
+def test_the_bare_address_opens_studio_and_the_older_page_stays_at_page(world, bundle):
+    c = pagekit.client(world)
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 307 and r.headers["location"] == "/studio"
+    assert c.get("/").text == INDEX
+    older = c.get("/page")
+    assert older.status_code == 200 and "/static/page.js" in older.text
+    link = re.search(r'href="(/\?stream=[^"&]+)"', older.text)
+    assert link, "the older page links its streams as /?stream=…"
+    r = c.get(link.group(1).replace("&amp;", "&"), follow_redirects=False)
+    assert r.status_code == 200 and "/static/page.js" in r.text  # older links still open the page
+    assert c.get("/?thread=nope", follow_redirects=False).status_code == 400  # still the page's own check
+
+
 def test_studio_csp_is_the_pages_with_blob_and_cdn_images_only():
     page = pagekit.app_mod.SECURITY_HEADERS["Content-Security-Policy"]
     hosts = "https://static-cdn.jtvnw.net https://cdn.7tv.app https://cdn.betterttv.net https://cdn.frankerfacez.com"
@@ -90,7 +104,9 @@ def test_without_a_bundle_studio_says_how_to_build_it(world, tmp_path, monkeypat
     r = c.get("/studio")
     assert r.status_code == 404 and "npm run build:engine" in r.text
     assert c.get("/studio/assets/index-abc.js").status_code == 404  # not a 500 from a missing folder
-    assert c.get("/").status_code == 200  # the page itself is unchanged
+    assert c.get("/page").status_code == 200  # the page itself is unchanged
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 200 and "/static/page.js" in r.text  # no Studio to open: / stays the page
     assert not studio.built(tmp_path / "no-bundle")
 
 

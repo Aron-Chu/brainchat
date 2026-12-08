@@ -1947,11 +1947,13 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
         store, scheme_module.load(), data / "models", imported_dir=data / "imported", narrator=nr,
         cpu_captions=args.cpu_captions, show_suggestions=show_sug, ask_mode=ask_mode, pictures=pics,
     )  # fmt: skip
-    print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
     from .page import studio as page_studio
 
     if page_studio.built():
-        print(f"studio: http://{args.host}:{args.port}/studio")
+        print(f"page: http://{args.host}:{args.port}/ opens Studio (Ctrl+C stops it)")
+        print(f"page: the older Moment page is at http://{args.host}:{args.port}/page")
+    else:
+        print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
     if not show_sug:
         with store.lock:
             n_sug = store.conn.execute("SELECT COUNT(*) FROM suggestions WHERE error IS NULL").fetchone()[0]

@@ -113,7 +113,7 @@ def _no_face(page: str) -> None:
 def test_face_on_card_row_lane_and_panel(world):
     m, _ = _faced(world)
     c = client(world)
-    page = c.get("/").text
+    page = c.get("/page").text
     assert _cards(page) == [m[1], m[4], m[0]]
     assert CAPTION in page  # after the h2, before the kept line
     assert page.index('<h2 class="gl-h"') < page.index(CAPTION) < page.index('<span class="gl-kept">')
@@ -188,7 +188,7 @@ def test_below_bar_no_chip_anywhere(world, lines, of_lines, people):
             (lines, of_lines, people, world.new),
         )
     c = client(world)
-    page = c.get("/").text
+    page = c.get("/page").text
     _no_face(page)
     assert all(" lines · sent by " not in lab for _c, lab, _i in _lane(page).values())
     _no_face(c.get("/list", params={"stream": world.new, "panel": 1}).text)
@@ -205,7 +205,7 @@ def test_untrained_no_face(world):
     _peaked(world, {m[1]: 81, m[4]: 60, m[0]: 40})
     assert faces.shows(world.store.moment_faces(world.new, NOW)[m[1]])  # the count is there, the face is not
     c = client(world)
-    page = c.get("/").text
+    page = c.get("/page").text
     says = [text(x) for x in re.findall(r'<span class="gl-say">(.*?)</span>', page, re.S)]
     assert len(says) == 3 and all(s.startswith("Not sure what chat was doing") for s in says)
     assert "No model yet." in page and "model guess" not in page
@@ -222,7 +222,7 @@ def test_not_sure_moment_loses_its_face_only(world):
     m, _ = _faced(world)
     label(world.store, m[1], {"aimed_at": "streamer"}, not_sure={"doing": ["conflicting"]}, at=5)
     c = client(world)
-    page = c.get("/").text
+    page = c.get("/page").text
     gone = _card(page, m[1])
     assert text(re.search(r'<span class="gl-say">(.*?)</span>', gone, re.S).group(1)).startswith(
         "Not sure what chat was doing"
@@ -250,7 +250,7 @@ def test_text_expired_keeps_the_face(world):
     assert world.store.conn.execute(
         "SELECT COUNT(*) FROM messages WHERE window_id IN (?, ?)", (m[1], m[4])
     ).fetchone()[0] == 0  # fmt: skip
-    page = c.get("/").text
+    page = c.get("/page").text
     t, said = _sentence(world, m[1])
     card = _card(page, m[1])
     assert _chips(card) == [t.name] and _sr(card) == [f". {said}."]
@@ -271,14 +271,14 @@ def test_counts_expired_hide_faces_before_and_after_the_sweep(world):
     due = a.started_at + ACTIVITY_LIFETIME  # the boundary is expired
     clock = [NOW]
     c = client(world, clock=lambda: clock[0])  # page start at NOW: no sweep at the deadline yet
-    assert CAPTION in c.get("/").text
+    assert CAPTION in c.get("/page").text
     clock[0] = due
     rows = world.store.conn.execute("SELECT COUNT(*) FROM moment_emotes WHERE stream_id = ?", (world.new,))
     assert rows.fetchone()[0] > 0  # still stored: only the read filter hides them
-    for url in ("/", f"/m/{m[1]}?panel=1", f"/m/{m[1]}"):
+    for url in ("/page", f"/m/{m[1]}?panel=1", f"/m/{m[1]}"):
         _no_face(c.get(url).text)
     _no_face(c.get("/list", params={"stream": world.new, "panel": 1}).text)
-    assert "First three" in c.get("/").text
+    assert "First three" in c.get("/page").text
     g = _glance(world, now=due)
     assert g.faced is False and not any(x.face_shown for x in g.top)
     # after the sweep: the rows are gone, the marker stays, and still no face
@@ -287,7 +287,7 @@ def test_counts_expired_hide_faces_before_and_after_the_sweep(world):
     assert rows.fetchone()[0] == 0
     marked = world.store.conn.execute("SELECT 1 FROM stream_activity_expired WHERE stream_id = ?", (world.new,))
     assert marked.fetchone() is not None
-    _no_face(after.get("/").text)
+    _no_face(after.get("/page").text)
     _no_face(after.get(f"/m/{m[1]}?panel=1").text)
 
 
@@ -300,7 +300,7 @@ def test_missing_counts_show_faces_in_the_first_three(tmp_path):
         m = world.new_moments
         truth_labels(world)
         c = client(world)
-        page = c.get("/").text
+        page = c.get("/page").text
         assert NO_COUNTS in html.unescape(page)
         assert _cards(page) == m[:3]  # the first three by time
         assert "First three" in page and CAPTION in page
@@ -344,7 +344,7 @@ def test_faces_open_no_socket_and_draw_no_picture(world, monkeypatch):
     c = client(world)
     csp = app_mod.SECURITY_HEADERS["Content-Security-Policy"]
     assert "img-src 'self'" in csp and "default-src 'self'" in csp
-    for url in ("/", f"/list?stream={world.new}&panel=1", f"/m/{m[1]}?panel=1", f"/m/{m[1]}"):
+    for url in ("/page", f"/list?stream={world.new}&panel=1", f"/m/{m[1]}?panel=1", f"/m/{m[1]}"):
         r = c.get(url)
         assert r.status_code == 200 and r.headers["content-security-policy"] == csp
         assert "<img" not in r.text
@@ -371,7 +371,7 @@ def test_face_name_escaped(world, name):
         conn.execute("UPDATE moment_emotes SET name = ? WHERE window_id = ?", (name, m[1]))
     c = client(world)
     esc = html.escape(name, quote=True).replace("&quot;", "&#34;").replace("&#x27;", "&#39;")
-    page = c.get("/").text
+    page = c.get("/page").text
     lst = c.get("/list", params={"stream": world.new, "panel": 1}).text
     panel = c.get(f"/m/{m[1]}?panel=1").text
     full = c.get(f"/m/{m[1]}").text
@@ -403,7 +403,7 @@ def _rules(css: str, selector_part: str) -> list[str]:
 def test_face_note_markup(world):
     m, _ = _faced(world)
     c = client(world)
-    page = c.get("/").text
+    page = c.get("/page").text
     lst = c.get("/list", params={"stream": world.new, "panel": 1}).text
     for wid in (m[1], m[4]):
         _t, said = _sentence(world, wid)

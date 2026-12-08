@@ -283,7 +283,7 @@
   // all have risen before the class goes at 1400 ms). The class goes on once; a
   // redraw after a save doesn't run it again. With reduced motion nothing animates.
   function firstPaint() {
-    if (!moving() || location.pathname !== "/") return;
+    if (!moving() || (location.pathname !== "/" && location.pathname !== "/page")) return;
     document.querySelectorAll(".gl-graph").forEach(function (g) {
       g.classList.add("gl-drawn");
       window.setTimeout(function () { g.classList.remove("gl-drawn"); }, 1400);

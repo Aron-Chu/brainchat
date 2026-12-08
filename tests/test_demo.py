@@ -67,7 +67,7 @@ def _page(store: Store, demo: Path, tmp_path: Path) -> str:
         store, SCHEME, demo / "models", imported_dir=demo / "imported",
         clock=lambda: datetime.now(timezone.utc), review_emotes=review, hourly=False, narrator=None,
     )  # fmt: skip
-    return TestClient(app, base_url=f"http://{app_mod.HOST}:{app_mod.PORT}").get("/").text
+    return TestClient(app, base_url=f"http://{app_mod.HOST}:{app_mod.PORT}").get("/page").text
 
 
 def test_demo_without_ollama_or_label_studio(tmp_path, capsys):

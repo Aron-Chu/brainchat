@@ -86,7 +86,7 @@ def test_glance_kept_state(world):
     n = len(m)
     assert n >= 6
     _peaked(world, {m[2]: 81, m[0]: 60, m[5]: 40})
-    page = client(world).get("/").text  # the newest stream by default
+    page = client(world).get("/page").text  # the newest stream by default
     assert _eyebrow(page) == f"Busiest 3 of {n} Moments"
     assert _heading(page) == "Busiest three"
     assert _status(page) == f"Not sure about {n} of {n} Moments. No model yet."
@@ -123,7 +123,7 @@ def test_glance_usual_none_drops_ratio(world):
     m = world.new_moments
     # under 30 bins above zero: no usual pace, so the card shows the peak alone
     _peaked(world, {m[0]: 81}, base=0)
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     assert _cards(page)[0] == m[0]
     assert _stat(page, m[0]) == "81 people in 10 s"
     assert "usual pace" not in page and "×" not in text(page.split('class="gl-t3"')[1])
@@ -134,7 +134,7 @@ def test_glance_counts_missing_first_three(world):
     m = world.new_moments
     n = len(m)
     clear_activity(world.store)
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     assert _eyebrow(page) == f"First 3 of {n} Moments"
     assert _heading(page) == "First three"
     assert _one(r'<p class="gl-gone" id="gone">(.*?)</p>', page) == NO_COUNTS
@@ -155,7 +155,7 @@ def test_glance_counts_expired_first_three(world):
     assert due > NOW
     now = [due - timedelta(microseconds=1)]
     c = client(world, clock=lambda: now[0])
-    live = c.get("/").text
+    live = c.get("/page").text
     assert _eyebrow(live) == f"Busiest 3 of {n} Moments" and _cards(live)[0] == m[3]
 
     def expired(page: str) -> None:
@@ -168,15 +168,15 @@ def test_glance_counts_expired_first_three(world):
 
     now[0] = due  # before the sweep: the page clock has reached the deadline, the row is still stored
     assert world.store.conn.execute("SELECT COUNT(*) FROM stream_activity WHERE stream_id = ?", (world.new,)).fetchone()[0] == 1
-    expired(c.get("/").text)
+    expired(c.get("/page").text)
     after = client(world, now=due + timedelta(hours=1))  # page start sweeps the counts
     assert world.store.conn.execute("SELECT COUNT(*) FROM stream_activity WHERE stream_id = ?", (world.new,)).fetchone()[0] == 0
-    expired(after.get("/").text)
+    expired(after.get("/page").text)
 
 
 def test_glance_untrained(world):
     n = len(world.new_moments)
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     assert _status(page) == f"Not sure about {n} of {n} Moments. No model yet."
     cards = _cards(page)
     assert len(cards) == 3
@@ -194,7 +194,7 @@ def test_glance_your_label_tag(world):
     label(world.store, m[0], {"doing": ["laughing"]})
     stub_model(world.store, world.models, RUNG0_ID, 0)
     predict(world.store, m[1], RUNG0_ID, "doing", ["cheering"], 0.9)
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     assert _cards(page) == [m[0], m[1], m[2]]
     mine = _card(page, m[0])
     assert '<span class="gl-tag gl-you">your label</span>' in mine
@@ -223,7 +223,7 @@ def test_glance_long_label_wraps(world):
     m = world.new_moments
     _peaked(world, {m[0]: 81})
     label(world.store, m[0], {"doing": ["laughing", "complaining", "advising"], "aimed_at": "tech_problem"})
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     title = _g(world, world.new).cards[0]["m"].title
     assert "advising (backseating)" in title and len(title) > 40
     assert _one(r'<span class="gl-say">(.*?)</span>', _card(page, m[0])) == title  # whole, never cut
@@ -264,7 +264,7 @@ def test_rail_gone_streams_in_menu(tmp_path):
         some_moment = store.conn.execute(
             "SELECT window_id FROM windows WHERE stream_id = ? AND anchor_kind = 'moment' LIMIT 1", (other,)
         ).fetchone()[0]
-        pages = {newest[0]: c.get("/").text, other: c.get(f"/?stream={other}").text}
+        pages = {newest[0]: c.get("/page").text, other: c.get(f"/?stream={other}").text}
         pages_m = {other: c.get(f"/m/{some_moment}").text}
         for current, page in [*pages.items(), *pages_m.items()]:
             for old in ('<aside class="rail"', "rail-b", "rail-scrim", "data-theme-toggle", 'id="rail"', "☰", "◐"):
@@ -308,7 +308,7 @@ def test_rail_gone_streams_in_menu(tmp_path):
 def test_glance_classes_prefixed(world):
     m = world.new_moments
     _peaked(world, {m[0]: 81}, gaps=((20, 9),))
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     header = page.split("<header", 1)[1].split("</header>")[0]
     glance = page.split('<section class="gl-recap"', 1)[1].split('<div class="dock">')[0]  # the thread is in the lane (F3)
     shared = {"tb", "bd"}  # the bar and its made-up badge stay Slice 1's
@@ -326,7 +326,7 @@ def test_glance_classes_prefixed(world):
 def test_plot_label_names_gaps(world):
     hm = app_mod.hm
     a = _peaked(world, {world.new_moments[1]: 81}, gaps=((0, 6), (20, 9)))
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     said = _plot_label(page)
     t0 = a.started_at
     assert said.startswith("Activity line of people chatting per 10 s from ")
@@ -339,7 +339,7 @@ def test_plot_label_names_gaps(world):
     # the counts end 5 h early: the rest of the axis is unknown, never "No chat recorded" (R1)
     m = world.new_moments
     b = _peaked(world, {}, shift=timedelta(hours=5))
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     said = _plot_label(page)
     end = b.started_at + timedelta(seconds=len(b.chatters) * b.bin_s)
     last = max(world.windows[w].anchor_at for w in m)
@@ -350,7 +350,7 @@ def test_plot_label_names_gaps(world):
 
 def test_plot_label_short_gap_keeps_seconds(world):
     a = _peaked(world, {world.new_moments[1]: 81}, gaps=((20, 1),))  # one 10 s bin
-    said = _plot_label(client(world).get("/").text)
+    said = _plot_label(client(world).get("/page").text)
     t0 = a.started_at
     clock = app_mod.clock_text
     assert f"No chat recorded from {clock(t0 + timedelta(seconds=200))} to {clock(t0 + timedelta(seconds=210))}." in said
@@ -365,7 +365,7 @@ def test_gap_label_at_axis_end_hangs_inward(world):
     bins = len(src.chatters)
     # a known gap at each end of the counts and one in the middle
     _peaked(world, {world.new_moments[1]: 81}, gaps=((0, 3), (bins // 2, 3), (bins - 3, 3)))
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     g = _g(world, world.new)
     assert len(g.gaps) == 3
     for x in g.gaps:
@@ -382,12 +382,12 @@ def test_gap_label_at_axis_end_hangs_inward(world):
 
     # coverage unknown after the counts end sits at the axis end too
     _peaked(world, {}, shift=timedelta(hours=5))
-    labels = _gap_labels(client(world).get("/").text)
+    labels = _gap_labels(client(world).get("/page").text)
     assert len(labels) == 1 and labels[0][0] == "gl-gapl gl-r"
 
 
 def test_status_flows_as_one_sentence(world):
-    page = client(world).get("/").text
+    page = client(world).get("/page").text
     n = len(world.new_moments)
     assert re.search(
         rf'<p class="gl-status"><i class="gl-gns" aria-hidden="true"></i><span><b>Not sure about {n} of {n} Moments\.</b>'
@@ -686,7 +686,7 @@ def test_list_orders(world):
     assert c.get(f"/list?stream={world.new}&order=loud").status_code == 400
     assert c.get("/list").status_code in (400, 422)
     # the glance's All button opens this list, not a Moment
-    home = c.get("/").text
+    home = c.get("/page").text
     found = re.search(r'<a class="gl-all" href="([^"]+)" data-open>All (\d+) Moments</a>', home)
     assert found and found.group(1) == f"/list?stream={world.new}" and int(found.group(2)) == n
     assert 'class="gl-all" href="/m/' not in home
@@ -755,7 +755,7 @@ def test_list_and_panel_share_the_tag_rule(world):
     # it is the owner's label all the same: Details names the source
     doing = _sec(opened, "What chat did").split('<div class="aq">')[1]
     assert '<span class="src">your label</span>' in doing
-    home = c.get("/").text  # the glance card follows the same rule
+    home = c.get("/page").text  # the glance card follows the same rule
     assert _cards(home)[:2] == [m[0], m[1]]
     assert '<span class="gl-tag gl-you">your label</span>' in _card(home, m[0])
     assert "gl-you" not in _card(home, m[1]) and "your label" not in _card(home, m[1])
@@ -804,12 +804,12 @@ def test_header_uses_activity_duration_not_window_span(tmp_path):
         ingest.import_export(store, tmp_path / "e.json", tmp_path / "imported", now)
         w = SimpleNamespace(store=store, tmp=tmp_path, models=tmp_path / "models")
         c = client(w, now=now)
-        summary_live = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/").text)
+        summary_live = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/page").text)
         assert summary_live == (
             f"fakechan01 · {app_mod.day(start)} · {app_mod.hm(start)}–{app_mod.hm(end)} · 2 h 0 m"
         )
         clear_activity(store)
-        summary_missing = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/").text)
+        summary_missing = _one(r'<summary class="gl-sb"[^>]*>(.*?)</summary>', c.get("/page").text)
         assert summary_missing is not None and "1 h 44 m" in summary_missing
     finally:
         store.close()

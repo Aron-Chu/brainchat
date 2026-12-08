@@ -8,7 +8,9 @@ call Twitch, Kick and StreamPulse for the viewer's sign-ins and channel list (``
 
 Routes:
 
-- ``GET /?stream=<stream_id>&thread=<id>``: the glance of one stream (default: the newest, by
+- ``GET /``: Studio (a redirect to ``/studio``) when its bundle is built, else the glance below.
+  ``/`` with any query (``/?stream=…``, ``/?thread=…``) is still the glance, so older links work;
+- ``GET /page?stream=<stream_id>&thread=<id>``: the glance of one stream (default: the newest, by
   its last window's end): the stream button and its menu (other streams, theme, keys), the
   eyebrow and status line, the activity line (people chatting per 10 s) with the lane of
   numbered Moments, and the busiest three cards (the first three when the counts are off,
@@ -1284,8 +1286,15 @@ def create_app(
             raise Refused(400, "No such doing value.")
         return doing or None
 
+    @app.get("/page", response_class=HTMLResponse)
     @app.get("/", response_class=HTMLResponse)
-    def home(stream: str | None = None, doing: str | None = None, thread: str | None = None) -> HTMLResponse:
+    def home(
+        request: Request, stream: str | None = None, doing: str | None = None, thread: str | None = None
+    ) -> Response:
+        from . import studio as studio_mod
+
+        if request.url.path == "/" and not request.url.query and studio_mod.built():
+            return RedirectResponse(studio_mod.PREFIX, status_code=307)  # the bare address opens Studio
         now = page.now()
         try:
             doing = doing_filter(doing)

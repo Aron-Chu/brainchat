@@ -191,7 +191,7 @@ def test_the_page_and_studio_name_the_provider_from_its_entry(fake_registry, tmp
         c = pagekit.client(w, narrator=nr)
         world_json = c.get("/api/v1/world").json()
         assert world_json["model_provider"] == "fakeprov" and world_json["model_provider_label"] == "FakeProv"
-        home = c.get("/").text
+        home = c.get("/page").text
         assert "Uses FakeProv (api.fakeprov.test). Asking sends your question" in home and "ModelGateway" not in home
         assert "marketplace sellers" not in home  # a routing note belongs to its own entry
 

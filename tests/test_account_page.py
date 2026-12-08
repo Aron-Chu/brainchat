@@ -129,7 +129,8 @@ def test_streampulse_link_over_the_page(world):
     fake = ak.Fake()
     c = page(world, ak.accounts(world.store, fake))
     start = clean(post(c, "/api/v1/account/streampulse/start"))
-    assert start["approve_url"].endswith("#code=ABCDE-FGHIJ")
+    assert start["code"] == "ABCDE-F0123"
+    assert start["approve_url"].endswith("#code=ABCDEF0123")
     assert [clean(post(c, "/api/v1/account/streampulse/poll"))["state"] for _ in range(2)] == ["pending", "linked"]
     assert clean(c.get("/api/v1/account"))["streampulse"] == {"set_up": True, "linked": True}
     fake.sp_error = "twitch_sign_in_required"

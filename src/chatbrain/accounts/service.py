@@ -335,20 +335,27 @@ class Accounts:
         return out
 
     def _renew_link(self) -> str:
-        tok = self.tokens.get("streampulse")
-        if tok is None or self.streampulse is None:
-            return "not_linked"
-        if not tok.expired(self.clock()) or not tok.refresh_token:
-            return "linked"
+        """Renew an expired device token, then ask StreamPulse whether the link still stands, so a
+        link ended on its site (or by a revoked refresh family) loses its token at the next hourly
+        check, not when the 30-day token runs out. The refresh token is spent only on expiry:
+        StreamPulse ends an email account's link when a refresh reply is lost. An outage keeps it."""
         sp = self.streampulse
+        tok = self.tokens.get("streampulse")
+        if tok is None or sp is None:
+            return "not_linked"
         try:
-            self._refreshed("streampulse", tok, sp.refresh)
+            if tok.expired(self.clock()) and tok.refresh_token:
+                tok = self._refreshed("streampulse", tok, sp.refresh)
+            sp.check(tok.access_token)
             return "linked"
         except ProviderError as e:
-            if e.kind == "signed_out":
-                self.tokens.drop("streampulse")
-                return "signed_out"
-            return "failed"
+            if e.kind != "signed_out":
+                return "failed"
+            stored = self.tokens.get("streampulse")
+            if stored is not None and stored.access_token != tok.access_token:
+                return "linked"  # another process (the CLI beside the page) renewed it meanwhile
+            self.tokens.drop("streampulse")
+            return "signed_out"
 
     def _sync_quietly(self, provider: str) -> None:
         try:

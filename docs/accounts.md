@@ -35,7 +35,12 @@ public GQL reads.
   only the viewer's own channel ("mine").
 - **StreamPulse**: StreamPulse's existing device link. `chatbrain account link` asks for a code,
   opens `<site>/account/link-device#code=…`, and waits for approval; BrainChat keeps the device
-  token pair and drops the account and device IDs.
+  token pair and drops the account and device IDs. At page start and hourly, BrainChat renews an
+  expired device token, then checks the link with the device token alone
+  (`POST /v1/account/history/settings` with `{}`, a read that changes nothing). A 401 means the
+  link was ended on StreamPulse's site, so BrainChat drops the token and shows Not linked. An
+  outage keeps the link. So does a 404: that route exists only where StreamPulse has history
+  sync on, and elsewhere a revoke still shows only when the 30-day device token runs out.
 - `chatbrain account signout <twitch|kick|streampulse>` ends the token at the provider (best
   effort), forgets it, and deletes that sign-in's channels. `chatbrain account sync` re-reads now.
 
@@ -48,7 +53,8 @@ public GQL reads.
   user ID (the user ID is used for one request and dropped).
 - To Twitch: the client ID, the device code, the token. To Kick (or the broker): the client ID,
   the code, the PKCE verifier, the token (and the owner's secret only when there is no broker).
-  To StreamPulse: the label `BrainChat on this PC`, the polling secret, the device tokens.
+  To StreamPulse: the label `BrainChat on this PC`, the polling secret, the device tokens. The
+  hourly check's reply (history sync on or off, retention days) is not read.
 - Never sent anywhere: chat, the followed channels (they stay on this PC; StreamPulse never sees
   them), any Twitch token to StreamPulse.
 

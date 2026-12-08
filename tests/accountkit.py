@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
@@ -29,7 +30,8 @@ VIEWER_ID = "900000001"  # the made-up viewer's Twitch user ID: must never be st
 SECRETS = (
     "made-up-access-1", "made-up-refresh-1", "made-up-access-2", "made-up-refresh-2",
     "made-up-device", "made-up-kick-access", "made-up-kick-refresh", "made-up-kick-code",
-    "made-up-owner-secret", "made-up-polling", "made-up-sp-token", "made-up-sp-refresh", VIEWER_ID,
+    "made-up-owner-secret", "made-up-polling", "made-up-sp-token", "made-up-sp-refresh",
+    "made-up-sp-token-2", "made-up-sp-refresh-2", VIEWER_ID,
 )  # fmt: skip
 
 
@@ -67,6 +69,9 @@ class Fake:
         self.sp_polls = ["pending", "approved"]
         self.sp_start_status = 201
         self.sp_error: str | None = None
+        self.sp_live = {"made-up-sp-token"}  # device tokens StreamPulse still takes
+        self.sp_check: int | str | None = None  # an outage on the check: a status, or "down"
+        self.on_sp_check = lambda: None  # another process acting just before StreamPulse answers
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -89,6 +94,7 @@ class Fake:
             ("POST", f"{SP_API}/v1/account/device-links/poll"): self._sp_poll,
             ("POST", f"{SP_API}/v1/account/devices/refresh"): self._sp_refresh,
             ("POST", f"{SP_API}/v1/account/devices/disconnect"): lambda r: httpx.Response(204),
+            ("POST", f"{SP_API}{sp_mod.CHECK_PATH}"): self._sp_check,
         }.get((request.method, where))
         if route is None:
             return httpx.Response(404, json={"error": "no such made-up route"})
@@ -182,7 +188,7 @@ class Fake:
         if self.sp_start_status != 201:
             return httpx.Response(self.sp_start_status, json={"error": self.sp_error or "nope"})
         return httpx.Response(201, json={
-            "pollingSecret": "made-up-polling", "code": "ABCDE-FGHIJ",
+            "pollingSecret": "made-up-polling", "code": "ABCDE-F0123",
             "expiresAt": "2026-12-06T12:15:00Z", "intervalSeconds": 5,
         })  # fmt: skip
 
@@ -199,10 +205,23 @@ class Fake:
         })  # fmt: skip
 
     def _sp_refresh(self, request: httpx.Request) -> httpx.Response:
+        self.sp_live = {"made-up-sp-token-2"}  # a refresh replaces the device token, as StreamPulse does
         return httpx.Response(200, json={
-            "state": "approved", "token": "made-up-sp-token", "refreshToken": "made-up-sp-refresh",
-            "expiresAt": "2026-12-06T15:00:00Z", "refreshExpiresAt": "2027-01-05T12:00:00Z",
+            "state": "approved", "token": "made-up-sp-token-2", "refreshToken": "made-up-sp-refresh-2",
+            "expiresAt": "2027-01-05T12:00:00Z", "refreshExpiresAt": "2027-01-05T12:00:00Z",
         })  # fmt: skip
+
+    def _sp_check(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers["content-type"] == "application/json" and json.loads(request.content) == {}
+        assert "cookie" not in request.headers
+        self.on_sp_check()
+        if self.sp_check == "down":
+            raise httpx.ConnectError("made-up outage", request=request)
+        if self.sp_check is not None:
+            return httpx.Response(int(self.sp_check), json={"error": "request_unavailable"})
+        if request.headers.get("authorization", "").removeprefix("Bearer ") not in self.sp_live:
+            return httpx.Response(401, json={"error": "unauthorized"})
+        return httpx.Response(200, json={"syncEnabled": False, "retentionDays": 30})
 
 
 def accounts(store, fake: Fake, clock: Clock | None = None, *, kick: str | None = "broker", sp: bool = True) -> Accounts:

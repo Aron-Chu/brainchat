@@ -8,7 +8,9 @@ off.
 
 What crosses: to StreamPulse, the device label ``BrainChat on this PC``, the polling secret, and
 later the refresh or device token. Back: the device token pair and its expiry times. BrainChat
-drops the account and device IDs in the reply. No chat, no Twitch token and no followed channel
+drops the account and device IDs in the reply. At page start and hourly, ``check`` sends the
+device token alone, so a link ended on StreamPulse's site shows as Not linked within the hour
+instead of when the 30-day device token runs out. No chat, no Twitch token and no followed channel
 ever goes to StreamPulse: the Twitch sign-in stays on this PC.
 
 Today StreamPulse refuses a link approved from an account that signs in with Twitch only
@@ -29,6 +31,10 @@ from . import ProviderError, Tokens, _token_text, http_client, json_body
 API_ENV = "CHATBRAIN_STREAMPULSE_API"
 SITE_ENV = "CHATBRAIN_STREAMPULSE_SITE"
 LABEL = "BrainChat on this PC"
+# The cheapest StreamPulse read that takes the device token: an empty body reads the account's
+# synced-history settings and changes nothing. It exists only where StreamPulse switches history
+# sync on (PULSE_ACCOUNT_HISTORY_SYNC_ENABLED), and answers 404 elsewhere.
+CHECK_PATH = "/v1/account/history/settings"
 
 
 def origin_ok(url: str) -> bool:
@@ -74,9 +80,10 @@ class StreamPulse:
     def close(self) -> None:
         self._http.close()
 
-    def _post(self, path: str, body: dict[str, str]) -> httpx.Response:
+    def _post(self, path: str, body: dict[str, str], *, bearer: str | None = None) -> httpx.Response:
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else None
         try:
-            return self._http.post(f"{self.api}{path}", json=body)
+            return self._http.post(f"{self.api}{path}", json=body, headers=headers)
         except httpx.HTTPError as e:
             raise ProviderError("failed", f"StreamPulse couldn't be reached ({type(e).__name__}).") from None
 
@@ -100,11 +107,13 @@ class StreamPulse:
         secret, code = _token_text(body.get("pollingSecret")), body.get("code")
         if secret is None or not isinstance(code, str) or not code.replace("-", "").isalnum() or len(code) > 16:
             raise ProviderError("failed", "StreamPulse's link reply was missing a field.")
+        # The portal fragment uses the compact code. Keep the displayed code as issued.
+        portal_code = code.replace("-", "").upper()
         interval = body.get("intervalSeconds")
         return LinkStart(
             polling_secret=secret,
             code=code,
-            approve_url=f"{self.site}/account/link-device#code={code}",  # the code rides in the fragment
+            approve_url=f"{self.site}/account/link-device#code={portal_code}",
             interval=max(1, int(interval)) if isinstance(interval, int) else 5,
         )
 
@@ -142,6 +151,18 @@ class StreamPulse:
         if body.get("state") != "approved":
             raise ProviderError("signed_out", "StreamPulse ended the link. Link again.")
         return self._tokens(body)
+
+    def check(self, token: str) -> None:
+        """Ask whether StreamPulse still takes this device token, changing nothing there.
+
+        A 401 means StreamPulse ended the link: revoked on its site, or its whole refresh family
+        revoked. A 404 means it can't say here (that route is off), so the link is left alone. Any
+        other answer, or none, is an outage and says nothing about the link. The reply is not read."""
+        r = self._post(CHECK_PATH, {}, bearer=token)
+        if r.status_code == 401:
+            raise ProviderError("signed_out", "StreamPulse ended the link. Link again.")
+        if r.status_code not in (200, 404):
+            raise ProviderError("failed", f"StreamPulse couldn't check the link (HTTP {r.status_code}).")
 
     def disconnect(self, token: str) -> None:
         r = self._post("/v1/account/devices/disconnect", {"token": token})

@@ -242,7 +242,7 @@ def test_kick_needs_exactly_one_way_to_the_secret_and_a_safe_broker():
 def test_streampulse_link_keeps_only_the_device_tokens(store, fake):
     acc = ak.accounts(store, fake)
     start = acc.link_start()
-    assert start == {"code": "ABCDE-FGHIJ", "approve_url": f"{ak.SP_SITE}/account/link-device#code=ABCDE-FGHIJ", "interval": 5}
+    assert start == {"code": "ABCDE-F0123", "approve_url": f"{ak.SP_SITE}/account/link-device#code=ABCDEF0123", "interval": 5}
     assert acc.link_poll() == "pending"
     assert acc.link_poll() == "linked"
     tok = acc.tokens.get("streampulse")
@@ -274,6 +274,66 @@ def test_streampulse_link_renews_when_expired(store, fake):
     acc.tokens.put("streampulse", Tokens("made-up-sp-token", "made-up-sp-refresh", ak.NOW + timedelta(minutes=1)))
     assert acc.sync() == {"streampulse": "linked"}
     assert len(fake.requests_to(f"{ak.SP_API}/v1/account/devices/refresh")) == 1
+    [check] = fake.requests_to(f"{ak.SP_API}{sp_mod.CHECK_PATH}")
+    assert check.headers["authorization"] == "Bearer made-up-sp-token-2"  # checked with the new token
+    assert acc.tokens.get("streampulse").access_token == "made-up-sp-token-2"
+
+
+def linked_for_days(acc: Accounts, days: int = 29) -> None:
+    acc.tokens.put("streampulse", Tokens("made-up-sp-token", "made-up-sp-refresh", ak.NOW + timedelta(days=days)))
+
+
+def test_a_live_streampulse_link_is_checked_with_the_device_token_alone(store, fake):
+    acc = ak.accounts(store, fake, kick=None)
+    linked_for_days(acc)
+    assert acc.sync() == {"streampulse": "linked"}
+    [check] = fake.requests_to(ak.SP_API)  # no refresh: the refresh token is spent only on expiry
+    assert str(check.url) == f"{ak.SP_API}/v1/account/history/settings"
+    assert check.headers["authorization"] == "Bearer made-up-sp-token" and check.content == b"{}"
+    assert acc.status()["streampulse"] == {"set_up": True, "linked": True}
+
+
+def test_a_streampulse_link_ended_on_the_site_loses_its_token_at_the_next_check(store, fake):
+    acc = ak.accounts(store, fake, kick=None)
+    linked_for_days(acc)
+    fake.sp_live = set()  # revoked on StreamPulse's site, or its refresh family revoked
+    assert acc.sync() == {"streampulse": "signed_out"}
+    assert acc.tokens.get("streampulse") is None
+    assert acc.status()["streampulse"] == {"set_up": True, "linked": False}
+    assert fake.requests_to(f"{ak.SP_API}/v1/account/devices/refresh") == []
+    assert acc.sync() == {"streampulse": "not_linked"}  # nothing more is sent once it's gone
+    assert len(fake.requests_to(ak.SP_API)) == 1
+
+
+@pytest.mark.parametrize("outage", [500, 503, 429, "down"])
+def test_a_streampulse_outage_keeps_the_link(store, fake, outage):
+    acc = ak.accounts(store, fake, kick=None)
+    linked_for_days(acc)
+    fake.sp_check = outage
+    assert acc.sync() == {"streampulse": "failed"}
+    assert acc.tokens.get("streampulse").access_token == "made-up-sp-token"
+    assert acc.status()["streampulse"]["linked"] is True
+
+
+def test_a_streampulse_without_the_check_route_keeps_the_link(store, fake):
+    acc = ak.accounts(store, fake, kick=None)
+    linked_for_days(acc)
+    fake.sp_check = 404  # history sync is off there, so StreamPulse can't say
+    assert acc.sync() == {"streampulse": "linked"}
+    assert acc.status()["streampulse"]["linked"] is True
+
+
+def test_a_link_the_cli_just_renewed_is_not_dropped_by_the_page(store, fake):
+    acc = ak.accounts(store, fake, kick=None)
+    linked_for_days(acc)
+
+    def cli_renews():  # the CLI beside the page swaps the pair just before StreamPulse answers
+        fake.sp_live = {"made-up-sp-token-2"}
+        acc.tokens.put("streampulse", Tokens("made-up-sp-token-2", "made-up-sp-refresh-2", ak.NOW + timedelta(days=30)))
+
+    fake.on_sp_check = cli_renews
+    assert acc.sync() == {"streampulse": "linked"}
+    assert acc.tokens.get("streampulse").access_token == "made-up-sp-token-2"
 
 
 @pytest.mark.parametrize(
@@ -450,7 +510,7 @@ def test_account_link_sync_and_signout(store, fake, monkeypatch):
     acc = ak.accounts(store, fake)
     opened: list[str] = []
     code, out = run(store, "link", acc=acc, opened=opened)
-    assert code == 0 and "streampulse: linked" in out and opened == [f"{ak.SP_SITE}/account/link-device#code=ABCDE-FGHIJ"]
+    assert code == 0 and "streampulse: linked" in out and opened == [f"{ak.SP_SITE}/account/link-device#code=ABCDEF0123"]
     acc.tokens.put("twitch", Tokens("made-up-access-1", "made-up-refresh-1"))
     code, out = run(store, "sync", acc=acc)
     assert code == 0 and "twitch: 4 channel(s)" in out and "streampulse: linked" in out

@@ -3,8 +3,10 @@
 ``train``, ``page``, ``ask-eval``, ``demo``, ``account`` (sign-ins, off unless
 ``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``), ``picks`` (the
 ReplayForge pick bridge; see ``chatbrain.picks.commands``), ``after-stream`` (one ended
-stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``) and ``scale-run``
-(many ended streams: import, ask and a counts-only report of time, calls, failures and cost).
+stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``), ``scale-run``
+(many ended streams: import, ask and a counts-only report of time, calls, failures and cost) and
+``watch`` (channels BrainChat follows on its own: ``watch run`` does after-stream for each of
+their newly ended streams, hourly from ``scripts/schedule-watch.ps1``).
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -122,9 +124,11 @@ from pathlib import Path
 
 import httpx
 
-from . import assign, expiry, fake, gateway, ingest, keystore, narrator, ollama, paths, providers, teacher, vod_export
+from . import (
+    assign, expiry, fake, gateway, ingest, keystore, narrator, ollama, paths, providers, teacher, vod_export, watch,
+)  # fmt: skip
 from . import scheme as scheme_module
-from .export_format import ExportRejected, iso, parse_dt, parse_export
+from .export_format import MAX_TEXT_LIFETIME, MIN_MESSAGE_AGE, ExportRejected, iso, parse_dt, parse_export
 from .lstudio import client as lsclient
 from .lstudio import config as lsconfig
 from .lstudio import sync
@@ -453,6 +457,43 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=None, type=_model, metavar="NAME", help="model name (default: auto)")
     p.add_argument("--no-fallback", action="store_true", help="pin to --model without automatic failover")
     p.set_defaults(command=_scale_run)
+
+    p = sub.add_parser(
+        "watch",
+        help="channels BrainChat follows on its own: watch run imports each newly ended stream, asks about its"
+        " Moments and sends picks (hourly from scripts/schedule-watch.ps1)",
+    )
+    wsub = p.add_subparsers(dest="action", required=True, metavar="ACTION")
+    w = wsub.add_parser("add", help="follow these channels (their streams from the last 14 days load on the next run)")
+    w.add_argument("channels", nargs="+", metavar="CHANNEL")
+    w = wsub.add_parser("remove", help="stop following these channels (their imported chat stays until it expires)")
+    w.add_argument("channels", nargs="+", metavar="CHANNEL")
+    w = wsub.add_parser("list", help="the channels, what the last runs did, and the calls used in the last 24 hours")
+    w.add_argument("--now", type=_aware_datetime, help=argparse.SUPPRESS)
+    w = wsub.add_parser(
+        "run",
+        help="one pass: check old streams again, import newly ended ones, ask about their Moments, send picks",
+    )
+    w.add_argument(
+        "--max-calls", type=_positive_int, default=WATCH_MAX_CALLS, metavar="N",
+        help=f"calls to the hosted model in this run, at most (default {WATCH_MAX_CALLS})",
+    )  # fmt: skip
+    w.add_argument(
+        "--daily-calls", type=_positive_int, default=WATCH_DAILY_CALLS, metavar="N",
+        help=f"calls to the hosted model in any 24 hours, over every run (default {WATCH_DAILY_CALLS})",
+    )  # fmt: skip
+    w.add_argument(
+        "--max-vods", type=_positive_int, default=WATCH_MAX_VODS, metavar="N",
+        help=f"VODs to import in this run, newest first; the rest wait for the next run (default {WATCH_MAX_VODS})",
+    )  # fmt: skip
+    w.add_argument(
+        "--provider", default=providers.DEFAULT, choices=hosted,
+        help=f"who reads the Moments (default: {providers.DEFAULT})",
+    )  # fmt: skip
+    w.add_argument("--model", default=None, type=_model, metavar="NAME", help="model name (default: auto)")
+    w.add_argument("--no-fallback", action="store_true", help="pin to --model without automatic failover")
+    w.add_argument("--now", type=_aware_datetime, help=argparse.SUPPRESS)
+    p.set_defaults(command=_watch)
 
     p = sub.add_parser("demo", help="run the whole loop on made-up chat in <data>/demo")
     p.add_argument("--seed", required=True, type=_int_seed, metavar="S", help="the made-up chat and every other seed")
@@ -1203,6 +1244,8 @@ def _export_vod(
         )
     except (vod_export.VodExportError, ExportRejected) as exc:
         print(f"export-vod: {exc}")
+        if report is not None:
+            report["gone"] = isinstance(exc, vod_export.VodGone)
         return 1
     out_path = args.out if args.out is not None else (data / "inbox" / f"vod-{res.vod_id}.json")
     try:
@@ -1222,6 +1265,7 @@ def _export_vod(
     if report is not None:
         report.update(channel=res.channel, comments=res.comments_read, truncated=res.truncated, moments=res.moments)
     if args.do_import:
+        before = ingest.stream_windows_with_text(store, f"twvod-{res.vod_id}")
         try:
             imp = ingest.import_export(store, out_path, data / "imported", now)
         except ExportRejected as exc:
@@ -1231,9 +1275,17 @@ def _export_vod(
             f"import: {imp.windows_added} added, {imp.windows_duplicate} duplicate,"
             f" {imp.skipped_language} skipped (language), {imp.skipped_expired} skipped (expired)"
         )
+        rechecked = dropped = 0
+        if before:  # fetched before: what Twitch no longer has goes, and the windows count as checked
+            fresh = parse_export(res.payload)
+            rechecked, applied = ingest.recheck_windows(store, before, fresh.windows, min(fresh.exported_at, now))
+            dropped = applied.messages_dropped
+            print(f"deletion check: {rechecked} window(s) already here checked against this fetch;"
+                  f" {dropped} message(s) deleted on Twitch since were dropped")  # fmt: skip
         if report is not None:
             report.update(added=imp.windows_added, duplicate=imp.windows_duplicate,
-                          skipped=imp.skipped_language + imp.skipped_expired)  # fmt: skip
+                          skipped=imp.skipped_language + imp.skipped_expired,
+                          rechecked=rechecked, dropped=dropped)  # fmt: skip
     return 0
 
 
@@ -1372,7 +1424,6 @@ def _scale_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     vods = _scale_vods(args)
     if vods is None:
         return 2
-    parser = _parser()
     entry = providers.get(args.provider)
     n = len(vods)
     print(f"scale-run: {n} VOD(s); importing (Twitch serves chat page by page, so a long stream takes minutes)")
@@ -1382,21 +1433,11 @@ def _scale_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     failed = capped = comments = added = 0
     t_import = 0.0
     for i, vod_id in enumerate(vods, 1):
-        ns = parser.parse_args(["export-vod", vod_id, "--import"])
-        ns.ls = args.ls
-        rep: dict[str, object] = {}
-        out = io.StringIO()
-        t0 = time.monotonic()
-        with contextlib.redirect_stdout(out):
-            rc = _export_vod(store, data, now, ns, report=rep)
-        took = time.monotonic() - t0
+        rc, rep, took, why = _quiet_import(store, data, now, args, vod_id)
         t_import += took
         head = f"import {i}/{n}: VOD {vod_id}"
         if rc != 0 or "added" not in rep:
             failed += 1
-            said = [ln for ln in out.getvalue().splitlines() if ln.strip()]
-            # the last export-vod line is the reason; an earlier one may be the fetch summary
-            why = next((ln for ln in reversed(said) if ln.startswith("export-vod:")), said[-1] if said else "failed")
             print(f"{head}: {why}")
             continue
         channels.add(str(rep["channel"]))
@@ -1406,6 +1447,8 @@ def _scale_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         notes = []
         if rep["duplicate"]:
             notes.append(f"{rep['duplicate']} already here")
+        if rep.get("dropped"):
+            notes.append(f"{rep['dropped']} message(s) deleted on Twitch since were dropped")
         if rep["skipped"]:
             notes.append(f"{rep['skipped']} skipped (language or expiry)")
         if rep["truncated"]:
@@ -1498,17 +1541,22 @@ def _scale_ask(
     gw: gateway.GatewayNarrator,
     streams: list[tuple[str, str]],
     todo: dict[str, int],
+    *,
+    max_calls: int | None = None,
+    cap_name: str | None = None,
+    failed: set[str] | None = None,
 ) -> tuple[int, int, int, Counter[str], float, float]:
-    """Ask about each stream's Moments in turn.
+    """Ask about each stream's Moments in turn, until ``max_calls`` calls (``--max-calls``).
 
-    Returns (code, asked, answered, errors, seconds, seconds of them spent waiting). Before each
+    ``failed``, when given, gets each stream whose asking stopped or had errors. Returns (code, asked, answered, errors, seconds, seconds of them spent waiting). Before each
     stream it waits while every model is cooling down after failures, since ``run_gateway``'s
     first check refuses then.
     """
+    limit = args.max_calls if max_calls is None else max_calls
+    cap = cap_name or f"--max-calls {limit}"
 
     def capped() -> bool:
-        models = gw.stats_summary()["models"].values()
-        return sum(m["ok"] + sum(m["failed"].values()) for m in models) >= args.max_calls
+        return _calls(gw) >= limit
 
     scheme = scheme_module.load()
     code = asked = answered = in_a_row = 0
@@ -1522,7 +1570,7 @@ def _scale_ask(
             print(f"{head}: nothing to ask")
             continue
         if capped():
-            print(f"{head}: not asked, --max-calls {args.max_calls} reached")
+            print(f"{head}: not asked, {cap} reached")
             continue
         wait = gw.cooldown_wait_s()
         if wait > 0:
@@ -1547,8 +1595,10 @@ def _scale_ask(
         took = time.monotonic() - t0
         per = f" ({took / n_asked:.1f} s per Moment)" if n_asked else ""
         err = f", errors: {_codes(errs)}" if errs else ""
+        if failed is not None and (stopped is not None or errs):
+            failed.add(sid)
         if stopped is None:
-            cut = f"; --max-calls {args.max_calls} reached" if n_asked < todo[sid] and capped() else ""
+            cut = f"; {cap} reached" if n_asked < todo[sid] and capped() else ""
             print(f"{head}: {n_asked} asked, {got} answered{err} in {_dur(took)}{per}{cut}")
             in_a_row = 0
             continue
@@ -1556,9 +1606,282 @@ def _scale_ask(
         in_a_row += 1
         print(f"{head}: {n_asked} asked, {got} answered{err}, then stopped: {stopped}")
         if in_a_row >= SCALE_STOP_AFTER:
-            print(f"scale-run: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
+            print(f"ask: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
             break
     return code, asked, answered, errors, time.monotonic() - started, waited
+
+
+def _calls(gw: gateway.GatewayNarrator) -> int:
+    """Calls this narrator made to the hosted model, ok or failed."""
+    return sum(m["ok"] + sum(m["failed"].values()) for m in gw.stats_summary()["models"].values())
+
+
+def _quiet_import(
+    store: Store, data: Path, now: datetime, args: argparse.Namespace, vod_id: str
+) -> tuple[int, dict[str, object], float, str]:
+    """``export-vod VOD --import`` with its lines held back.
+
+    Returns (code, the counts it reported, seconds, its last ``export-vod:`` line: the reason
+    when it failed, since an earlier one may be the fetch summary).
+    """
+    ns = _parser().parse_args(["export-vod", vod_id, "--import"])
+    ns.ls = args.ls
+    rep: dict[str, object] = {}
+    out = io.StringIO()
+    t0 = time.monotonic()
+    with contextlib.redirect_stdout(out):
+        rc = _export_vod(store, data, now, ns, report=rep)
+    said = [ln for ln in out.getvalue().splitlines() if ln.strip()]
+    why = next((ln for ln in reversed(said) if ln.startswith("export-vod:")), said[-1] if said else "failed")
+    return rc, rep, time.monotonic() - t0, why
+
+
+WATCH_RECENT = 20  # past broadcasts looked up per channel and run: more than 14 days of daily streams
+WATCH_MAX_VODS = 10  # --max-vods's default
+WATCH_MAX_CALLS = 300  # --max-calls's default for one run
+WATCH_DAILY_CALLS = 1000  # --daily-calls's default, over every run in 24 hours
+WATCH_RECHECK_AFTER = timedelta(days=5)  # fetch a stream again before the freshness gate's 7 days end
+
+
+def _watch(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    """``watch add|remove|list|run``: the channels BrainChat follows on its own, and one run."""
+    _run_expiry(store, data, now, args.ls)
+    watch.ensure(store)
+    picks_outbox.ensure(store)
+    if args.action in ("add", "remove"):
+        names = [str(c).strip().lower() for c in args.channels]
+        bad = [c for c in names if not re.fullmatch(r"[a-z0-9_]{1,25}", c)]
+        if bad:
+            print(f"watch: not a Twitch channel name (letters, digits, _): {', '.join(bad)}")
+            return 2
+        return _watch_add(store, now, names) if args.action == "add" else _watch_remove(store, names)
+    if args.action == "list":
+        return _watch_list(store, now, args)
+    chans = watch.channels(store)
+    if not chans:
+        print("watch: no channels; add one: uv run chatbrain watch add <channel>")
+        return 2
+    with watch.run_lock(data / "watch.lock") as mine:
+        if not mine:
+            print("watch: another watch run is going; this one stops")
+            return 0
+        return _watch_run(store, data, now, args, chans)
+
+
+def _watch_add(store: Store, now: datetime, names: list[str]) -> int:
+    on = {ch.name for ch in picks_outbox.channels(store) if ch.on}
+    code = 0
+    for name in dict.fromkeys(names):
+        try:
+            listed = vod_export.channel_vods(name, WATCH_RECENT, transport=_twitch_transport())
+        except vod_export.ChannelUnknown as exc:
+            print(f"watch: {exc}; not added")
+            code = 1
+            continue
+        except vod_export.VodExportError as exc:
+            listed = None
+            print(f"watch: could not look {name} up on Twitch ({exc}); adding it anyway")
+        new = watch.add_channel(store, name, now)
+        line = f"watch: {name} {'added' if new else 'was already followed'}"
+        if listed is not None:
+            n = sum(
+                1 for v in listed
+                if v.ended_at is not None and now - MAX_TEXT_LIFETIME < v.ended_at <= now - MIN_MESSAGE_AGE
+            )  # fmt: skip
+            line += f"; {n} past broadcast(s) from the last 14 days load on the next run"
+        print(line)
+        if name not in on:
+            print(f"watch: picks are off for {name}. Switch them on only if your ReplayForge workspace may clip it:"
+                  f" uv run chatbrain picks channel {name} on")  # fmt: skip
+    return code
+
+
+def _watch_remove(store: Store, names: list[str]) -> int:
+    for name in dict.fromkeys(names):
+        if watch.remove_channel(store, name):
+            print(f"watch: {name} removed; its imported chat stays until it expires")
+        else:
+            print(f"watch: {name} was not followed")
+    return 0
+
+
+def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
+    chans = watch.channels(store)
+    if not chans:
+        print("watch: no channels; add one: uv run chatbrain watch add <channel>")
+        return 0
+    on = {ch.name for ch in picks_outbox.channels(store) if ch.on}
+    by: dict[str, Counter[str]] = {c: Counter() for c in chans}
+    for row in watch.vods(store).values():
+        by.setdefault(row.channel, Counter())[row.state] += 1
+    print(f"watch: {len(chans)} channel(s)")
+    for c in chans:
+        k = by[c]
+        print(f"  {c}: {k['done']} VOD(s) done, {k['imported']} still asking, {k['failed']} failed,"
+              f" {k['gave_up']} given up; picks {'on' if c in on else 'off'}")  # fmt: skip
+    print(f"calls in the last 24 hours: {watch.calls_since(store, now - timedelta(hours=24))}"
+          f" (watch run --daily-calls, {WATCH_DAILY_CALLS} by default)")  # fmt: skip
+    runs = watch.recent_runs(store)
+    if not runs:
+        print("runs: none yet (uv run chatbrain watch run, or hourly: scripts/schedule-watch.ps1)")
+    for started, finished, imported, done, failed, calls, code in runs:
+        if finished is None:
+            print(f"  {started}: did not finish (still going, or stopped)")
+            continue
+        took = _dur((parse_dt(finished) - parse_dt(started)).total_seconds())
+        print(f"  {started}: {imported} imported, {done} done, {failed} failed, {calls} call(s), in {took};"
+              f" {'ok' if code == 0 else f'exit {code}'}")  # fmt: skip
+    return 0
+
+
+def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace, chans: list[str]) -> int:
+    """One pass over the watched channels; counts and status only. See ``chatbrain.watch``.
+
+    1. Fetch again each stream last checked over 5 days ago, so the freshness gate (7 days)
+       never stops the asking: what Twitch no longer has is dropped, and a VOD that is gone
+       has its text dropped.
+    2. Look up each channel's newest past broadcasts; import those that ended over an hour ago
+       and under 14 days ago and aren't done (``--max-vods``, newest first).
+    3. Ask about every imported stream's Moments, within ``--max-calls`` and ``--daily-calls``.
+    4. ``picks send`` when ReplayForge is set up and a watched channel's picks are on.
+    """
+    started = time.monotonic()
+    watch.prune(store, now)
+    entry = providers.get(args.provider)
+    used = watch.calls_since(store, now - timedelta(hours=24))
+    budget = max(0, min(args.max_calls, args.daily_calls - used))
+    run_id = watch.start_run(store, now)
+    print(f"watch: {len(chans)} channel(s); {used} of {args.daily_calls} call(s) for today used, {budget} for this run")
+    code = 0
+
+    stale = watch.streams_to_recheck(store, now, WATCH_RECHECK_AFTER)
+    if stale:
+        fetched = gone = failed_rc = dropped = 0
+        for sid in stale:
+            vod_id = sid.removeprefix("twvod-")
+            rc, rep, _, why = _quiet_import(store, data, now, args, vod_id)
+            if rc == 0:
+                fetched += 1
+                dropped += int(rep.get("dropped", 0))  # type: ignore[call-overload]
+            elif rep.get("gone"):
+                gone += 1
+                _, applied = ingest.recheck_windows(store, ingest.stream_windows_with_text(store, sid), (), now)
+                dropped += applied.messages_dropped
+            else:
+                failed_rc += 1
+                code = 1
+                print(f"re-check: VOD {vod_id}: {why}")
+        print(f"re-check: {len(stale)} stream(s) last checked over {WATCH_RECHECK_AFTER.days} days ago: {fetched}"
+              f" fetched again, {gone} gone from Twitch (text dropped), {failed_rc} failed;"
+              f" {dropped} message(s) deleted on Twitch were dropped")  # fmt: skip
+
+    known = watch.vods(store)
+    todo: list[tuple[str, str, datetime]] = []
+    for ch in chans:
+        try:
+            listed = vod_export.channel_vods(ch, WATCH_RECENT, transport=_twitch_transport())
+        except vod_export.VodExportError as exc:
+            print(f"{ch}: {exc}")
+            code = 1
+            continue
+        new = waiting = finished = 0
+        for v in listed:
+            end = v.ended_at
+            if end is None or end + MAX_TEXT_LIFETIME <= now:
+                continue
+            if end > now - MIN_MESSAGE_AGE:
+                waiting += 1
+                continue
+            row = known.get(v.vod_id)
+            if row is not None and row.state != "failed":
+                finished += row.state in ("done", "gave_up")
+                continue
+            todo.append((v.vod_id, ch, end))
+            new += 1
+        print(f"{ch}: {new} ended stream(s) to import, {waiting} live or ended under an hour ago, {finished} done before")
+    todo.sort(key=lambda t: t[2], reverse=True)
+    if len(todo) > args.max_vods:
+        print(f"watch: importing the newest {args.max_vods}; {len(todo) - args.max_vods} wait for the next run")
+        todo = todo[: args.max_vods]
+
+    imported = failed = 0
+    for i, (vod_id, ch, end) in enumerate(todo, 1):
+        rc, rep, took, why = _quiet_import(store, data, now, args, vod_id)
+        head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
+        if rc != 0 or "added" not in rep:
+            failed += 1
+            code = 1
+            state = watch.put_vod(store, vod_id, ch, end, "failed", now, tried=True,
+                                  note=why.removeprefix("export-vod: ")[:200])  # fmt: skip
+            print(f"{head}: {why}" + (f"; given up after {watch.MAX_TRIES} tries" if state == "gave_up" else ""))
+            continue
+        imported += 1
+        watch.put_vod(store, vod_id, ch, end, "imported", now)
+        print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
+              f" {rep['added']} window(s) added")  # fmt: skip
+
+    asking = sorted((r for r in watch.vods(store).values() if r.state == "imported"), key=lambda r: r.ended_at,
+                    reverse=True)  # fmt: skip
+    streams = [(r.vod_id, f"twvod-{r.vod_id}") for r in asking]
+    todo_m = {sid: teacher.moments_to_ask(store, now, sid) for _, sid in streams}
+    failed_asks: set[str] = set()  # streams whose asking stopped or had errors in this run
+    calls = 0
+    if sum(todo_m.values()):
+        if budget <= 0:
+            print(f"ask: {sum(todo_m.values())} Moment(s) wait: the {args.daily_calls} calls for today are used up")
+        else:
+            gw = _hosted_narrator(entry, args)
+            try:
+                try:
+                    gw.check()
+                except gateway.GatewayError as exc:
+                    print(f"ask: {entry.label}: {exc}")
+                    code = 1
+                else:
+                    cap = f"this run's {budget} call(s)"
+                    c, *_ = _scale_ask(store, now, args, gw, streams, todo_m, max_calls=budget, cap_name=cap,
+                                       failed=failed_asks)  # fmt: skip
+                    code = code or c
+            finally:
+                calls = _calls(gw)
+                gw.close()
+
+    done = 0
+    for r in asking:
+        sid = f"twvod-{r.vod_id}"
+        left = teacher.moments_to_ask(store, now, sid)
+        if left == 0:
+            watch.put_vod(store, r.vod_id, r.channel, parse_dt(r.ended_at), "done", now)
+            done += 1
+            continue
+        state = watch.put_vod(store, r.vod_id, r.channel, parse_dt(r.ended_at), "imported", now,
+                              tried=sid in failed_asks, note=f"{left} Moment(s) left")  # fmt: skip
+        if state == "gave_up":
+            code = 1
+            print(f"ask: VOD {r.vod_id}: given up after {watch.MAX_TRIES} runs with failures; {left} Moment(s) unasked")
+
+    on = [c for c in chans if c in {ch.name for ch in picks_outbox.channels(store) if ch.on}]
+    if not on:
+        print("picks: off for every watched channel; switch one on: uv run chatbrain picks channel <channel> on")
+    elif not os.environ.get(picks_replayforge.API_ENV, "").strip():
+        print(f"picks: {picks_replayforge.API_ENV} is not set, so nothing was sent; uv run chatbrain picks preview"
+              " shows them")  # fmt: skip
+    else:
+        ns = _parser().parse_args(["picks", "send"])
+        ns.ls = args.ls
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = picks_commands.run(store, data, now, ns)
+        for ln in out.getvalue().splitlines():
+            if ln.strip():
+                print(ln if ln.startswith("picks") else f"picks: {ln.strip()}")
+        code = code or rc
+
+    took = time.monotonic() - started
+    watch.finish_run(store, run_id, now + timedelta(seconds=took), imported=imported, done=done, failed=failed,
+                     calls=calls, code=code)  # fmt: skip
+    print(f"watch: {imported} imported, {done} done, {failed} failed; {calls} call(s) to {entry.label} in {_dur(took)}")
+    return code
 
 
 def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:

@@ -69,8 +69,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -86,6 +89,7 @@ from .export_format import (
     DeletionCheck,
     Export,
     ExportRejected,
+    Window,
     iso,
     parse_deletion_check,
     parse_dt,
@@ -365,6 +369,73 @@ def apply_deletion_check(store: Store, check: DeletionCheck) -> DeletionApplied:
             (checked_at, held, dropped),
         )
     return DeletionApplied(dropped, frozenset(affected))
+
+
+_MENTION_N = re.compile(r"@s\d+\b", re.ASCII)
+
+
+def _no_mention_n(text: str) -> str:
+    return _MENTION_N.sub("@s", text)
+
+
+def recheck_windows(
+    store: Store, window_ids: Iterable[str], fresh: Iterable[Window], checked_at: datetime
+) -> tuple[int, DeletionApplied]:
+    """Check stored windows against a fresh fetch of the same chat, as a deletion check.
+
+    For ``export-vod`` streams, which nothing else re-checks. export-vod numbers message IDs
+    per window by position, so once a message is deleted on Twitch the rest renumber and an
+    import can't vouch for the window (B7): it would stay unchecked and, 7 days on, the
+    freshness gate would refuse every ask. Here each stored window keeps only the messages
+    whose time in the window and text are still in the fresh window of the same ID; a window
+    the fresh fetch doesn't have (its VOD gone, or its Moment no longer found) keeps none.
+    Applied as a deletion check dated ``checked_at``, so the windows count as checked.
+
+    The fresh text goes through the same scrub an import applies, so like is matched with
+    like. Mentions are stored as ``@s<N>``, numbered per window, so one deletion can renumber
+    the rest; the match ignores those numbers. (A mention of someone whose every line was
+    deleted reads ``@user`` in the fresh fetch, so that line is dropped too: more is dropped,
+    never less.) Returns (windows checked, what the check dropped). Windows whose text
+    already expired are skipped.
+    """
+    counts = scrub.Counts()  # the import counted these lines already
+    have: dict[str, Counter[tuple[int, str]]] = {}
+    for w in fresh:
+        speakers = {m.speaker for m in w.messages}
+        have[w.window_id] = Counter(
+            (m.rel_ms, _no_mention_n(scrub.scrub_imported(m.text, speakers, counts))) for m in w.messages
+        )
+    present: dict[str, frozenset[str]] = {}
+    with store.lock:
+        for window_id in sorted(set(window_ids)):
+            row = store.conn.execute("SELECT text_state FROM windows WHERE window_id = ?", (window_id,)).fetchone()
+            if row is None or row[0] != "present":
+                continue
+            left = Counter(have.get(window_id, Counter()))
+            keep: list[str] = []
+            for message_id, rel_ms, text in store.conn.execute(
+                "SELECT message_id, rel_ms, text FROM messages WHERE window_id = ? ORDER BY message_id", (window_id,)
+            ):
+                key = (rel_ms, _no_mention_n(text))
+                if left[key] > 0:
+                    left[key] -= 1
+                    keep.append(message_id)
+            present[window_id] = frozenset(keep)
+    if not present:
+        return 0, DeletionApplied(0, frozenset())
+    return len(present), apply_deletion_check(store, DeletionCheck(checked_at=checked_at, present=present))
+
+
+def stream_windows_with_text(store: Store, stream_id: str) -> list[str]:
+    """The IDs of a stream's windows that still hold text."""
+    with store.lock:
+        return [
+            r[0]
+            for r in store.conn.execute(
+                "SELECT window_id FROM windows WHERE stream_id = ? AND text_state = 'present' ORDER BY window_id",
+                (stream_id,),
+            )
+        ]
 
 
 def apply_inbox_checks(store: Store, inbox: Path, *, now: datetime) -> InboxChecks:

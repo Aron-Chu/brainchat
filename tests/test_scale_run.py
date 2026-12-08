@@ -51,6 +51,10 @@ def _edges(seed: int) -> list[dict[str, Any]]:
     ]
 
 
+def _z(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class FakeTwitch:
     """Twitch GQL for the made-up channels: recent VODs, metadata, clips and comments."""
 
@@ -64,6 +68,7 @@ class FakeTwitch:
                 started = now - timedelta(days=1 + k, hours=c)
                 self.vods[vod_id] = {"channel": channel, "started": started, "edges": _edges(c * 10 + k)}
                 self.recent[channel].append(vod_id)
+        self.now = now
         self.comment_pages = 0
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -74,7 +79,11 @@ class FakeTwitch:
             ids = self.recent.get(v["login"])
             if ids is None:
                 return httpx.Response(200, json={"data": {"user": None}})
-            nodes = [{"node": {"id": i, "lengthSeconds": VOD_S}} for i in ids[: v["first"]]]
+            nodes = [
+                {"node": {"id": i, "lengthSeconds": VOD_S, "createdAt": _z(self.vods[i]["started"] if i in self.vods
+                                                                            else self.now - timedelta(days=1))}}
+                for i in ids[: v["first"]]
+            ]  # fmt: skip
             nodes.append({"node": {"id": "11110000", "lengthSeconds": 30}})  # too short: left out
             return httpx.Response(200, json={"data": {"user": {"videos": {"edges": nodes}}}})
         if "clips(" in q:

@@ -1,0 +1,232 @@
+"""The channels BrainChat follows on its own (``chatbrain watch``), and what each run did.
+
+``watch run`` (hourly, from ``scripts/schedule-watch.ps1``) looks up each watched channel's
+newest past broadcasts, imports the ones that ended at least an hour ago and less than 14 days
+ago, asks the hosted model about their Moments, and sends picks where the owner switched a
+channel on. These tables hold what that needs to skip finished work, to cap calls per day, and
+to show the owner what ran. Channel names, VOD IDs, times, counts and short status notes only:
+never a chat line, a chatter or a title.
+
+- ``watch_channels``: the channels to follow.
+- ``watch_vods``: one row per VOD a run took up: ``imported`` (Moments still to ask),
+  ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
+  ``MAX_TRIES`` runs). Rows go 30 days after the stream ended.
+- ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import IO
+
+from .export_format import iso
+from .store import Store
+
+MAX_TRIES = 6  # runs that end with a VOD still failing or unanswered before it is given up
+KEEP = timedelta(days=30)  # watch_vods and watch_runs rows, after the stream ended / the run started
+STATES = ("imported", "done", "failed", "gave_up")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_channels (
+    channel  TEXT PRIMARY KEY,
+    added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_vods (
+    vod_id     TEXT PRIMARY KEY,
+    channel    TEXT NOT NULL,
+    ended_at   TEXT NOT NULL,
+    state      TEXT NOT NULL CHECK (state IN ('imported', 'done', 'failed', 'gave_up')),
+    tries      INTEGER NOT NULL DEFAULT 0,
+    note       TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_runs (
+    id          INTEGER PRIMARY KEY,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    imported    INTEGER NOT NULL DEFAULT 0,
+    done        INTEGER NOT NULL DEFAULT 0,
+    failed      INTEGER NOT NULL DEFAULT 0,
+    calls       INTEGER NOT NULL DEFAULT 0,
+    code        INTEGER
+);
+"""
+
+
+def ensure(store: Store) -> None:
+    with store.lock:
+        if store.conn.in_transaction:
+            raise RuntimeError("watch.ensure runs outside a transaction")
+        store.conn.executescript(SCHEMA)
+
+
+# --- channels ---------------------------------------------------------------------------------
+
+
+def add_channel(store: Store, channel: str, now: datetime) -> bool:
+    """True when the channel is new to the list."""
+    with store.transaction() as c:
+        cur = c.execute("INSERT OR IGNORE INTO watch_channels (channel, added_at) VALUES (?, ?)", (channel, iso(now)))
+        return cur.rowcount == 1
+
+
+def remove_channel(store: Store, channel: str) -> bool:
+    """True when the channel was on the list. Its imported chat stays until it expires."""
+    with store.transaction() as c:
+        return c.execute("DELETE FROM watch_channels WHERE channel = ?", (channel,)).rowcount == 1
+
+
+def channels(store: Store) -> list[str]:
+    with store.lock:
+        return [r[0] for r in store.conn.execute("SELECT channel FROM watch_channels ORDER BY channel")]
+
+
+# --- VODs -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VodRow:
+    vod_id: str
+    channel: str
+    ended_at: str
+    state: str
+    tries: int
+    note: str | None
+
+
+def vods(store: Store) -> dict[str, VodRow]:
+    with store.lock:
+        rows = store.conn.execute("SELECT vod_id, channel, ended_at, state, tries, note FROM watch_vods").fetchall()
+    return {r[0]: VodRow(*r) for r in rows}
+
+
+def put_vod(
+    store: Store, vod_id: str, channel: str, ended_at: datetime, state: str, now: datetime, *,
+    tried: bool = False, note: str | None = None,
+) -> str:  # fmt: skip
+    """Record a VOD's state; ``tried`` counts a run that left it failing or unanswered. A VOD
+    tried ``MAX_TRIES`` times without finishing is ``gave_up``. Returns the state stored."""
+    if state not in STATES:
+        raise ValueError(f"unknown watch state {state!r}")
+    with store.transaction() as c:
+        row = c.execute("SELECT tries FROM watch_vods WHERE vod_id = ?", (vod_id,)).fetchone()
+        tries = (row[0] if row else 0) + (1 if tried else 0)
+        if state != "done" and tries >= MAX_TRIES:
+            state = "gave_up"
+        c.execute(
+            "INSERT INTO watch_vods (vod_id, channel, ended_at, state, tries, note, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (vod_id) DO UPDATE SET state = excluded.state,"
+            " tries = excluded.tries, note = excluded.note, updated_at = excluded.updated_at",
+            (vod_id, channel, iso(ended_at), state, tries, note, iso(now)),
+        )
+    return state
+
+
+def prune(store: Store, now: datetime) -> None:
+    cutoff = iso(now - KEEP)
+    with store.transaction() as c:
+        c.execute("DELETE FROM watch_vods WHERE ended_at < ?", (cutoff,))
+        c.execute("DELETE FROM watch_runs WHERE started_at < ?", (cutoff,))
+
+
+# --- runs -------------------------------------------------------------------------------------
+
+
+def calls_since(store: Store, since: datetime) -> int:
+    with store.lock:
+        return store.conn.execute(
+            "SELECT COALESCE(SUM(calls), 0) FROM watch_runs WHERE started_at > ?", (iso(since),)
+        ).fetchone()[0]
+
+
+def start_run(store: Store, now: datetime) -> int:
+    with store.transaction() as c:
+        return int(c.execute("INSERT INTO watch_runs (started_at) VALUES (?)", (iso(now),)).lastrowid or 0)
+
+
+def finish_run(
+    store: Store, run_id: int, finished: datetime, *, imported: int, done: int, failed: int, calls: int, code: int
+) -> None:
+    with store.transaction() as c:
+        c.execute(
+            "UPDATE watch_runs SET finished_at = ?, imported = ?, done = ?, failed = ?, calls = ?, code = ?"
+            " WHERE id = ?",
+            (iso(finished), imported, done, failed, calls, code, run_id),
+        )
+
+
+def recent_runs(store: Store, n: int = 5) -> list[tuple[str, str | None, int, int, int, int, int | None]]:
+    with store.lock:
+        return store.conn.execute(
+            "SELECT started_at, finished_at, imported, done, failed, calls, code FROM watch_runs"
+            " ORDER BY started_at DESC, id DESC LIMIT ?",
+            (n,),
+        ).fetchall()
+
+
+# --- one run at a time ------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def run_lock(path: Path) -> Iterator[bool]:
+    """Hold ``path``'s lock for the run; yields False (and holds nothing) when another run has it.
+
+    An OS file lock, so it goes when the process ends, even when it crashes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f: IO[bytes] = open(path, "a+b")  # noqa: SIM115 (held for the whole run)
+    try:
+        try:
+            _lock(f)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            _unlock(f)
+    finally:
+        f.close()
+
+
+def _lock(f: IO[bytes]) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(f: IO[bytes]) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def streams_to_recheck(store: Store, now: datetime, older_than: timedelta) -> list[str]:
+    """``export-vod`` streams with a window whose text was last checked before ``now - older_than``
+    (or never): fetched again, before the freshness gate's 7 days run out."""
+    with store.lock:
+        return [
+            r[0]
+            for r in store.conn.execute(
+                "SELECT DISTINCT w.stream_id FROM windows w LEFT JOIN checked_windows c ON c.window_id = w.window_id"
+                " WHERE w.stream_id LIKE 'twvod-%' AND w.text_state = 'present' AND w.text_expires_at > ?"
+                " AND (c.checked_at IS NULL OR c.checked_at < ?) ORDER BY w.stream_id",
+                (iso(now), iso(now - older_than)),
+            )
+        ]

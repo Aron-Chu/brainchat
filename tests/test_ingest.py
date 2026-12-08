@@ -1130,3 +1130,24 @@ def test_import_leaves_export_vod_output_as_it_was(tmp_path, monkeypatch):
     assert r.windows_added == len(exported) == 1
     assert r.scrubbed.total() == 0
     assert {wid: [m.text for m in store.messages(wid)] for wid in exported} == exported
+
+
+def test_recheck_drops_only_what_twitch_deleted(tmp_path):
+    """A fetch after one deletion renumbers the rest by position (IDs, speakers, mentions);
+    only the deleted line goes, a window the fetch lacks loses all, and both count as checked."""
+    store = Store(tmp_path / "cb.db")
+    texts = ("KEKW", "LUL that was so bad", "hi @s2", "@s3 nice", "see twitch.tv/fakechan02")
+    _import(store, tmp_path, _win("fw-01", texts), _win("fw-02"))
+    assert [m.text for m in store.messages("fw-01")][4] != texts[4]  # the import's scrub changed the link
+    w = _win("fw-01", texts)
+    later = tuple(
+        dataclasses.replace(m, message_id=f"fw-01-m{i}", speaker=f"s{i}",
+                            text=m.text.replace("@s2", "@s1").replace("@s3", "@s2"))
+        for i, m in enumerate(w.messages[1:], 1)
+    )  # fmt: skip
+    checked, applied = ingest.recheck_windows(
+        store, ["fw-01", "fw-02"], [dataclasses.replace(w, messages=later)], NOW + timedelta(days=1)
+    )
+    assert checked == 2 and applied.messages_dropped == 1 + 2
+    assert _ids(store, "fw-01") == ["fw-01-m2", "fw-01-m3", "fw-01-m4", "fw-01-m5"] and _ids(store, "fw-02") == []
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=2))

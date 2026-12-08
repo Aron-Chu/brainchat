@@ -57,6 +57,7 @@ from .export_format import (
     Clip,
     Emote,
     Export,
+    ExportRejected,
     Message,
     StreamActivity,
     Window,
@@ -91,10 +92,10 @@ _CLIPS_QUERY = (
     "query($id: ID!, $after: Cursor) { video(id: $id) { clips(first: 100, after: $after) {"
     " edges { cursor node { title videoOffsetSeconds viewCount } } pageInfo { hasNextPage } } } }"
 )
-# A channel's newest past broadcasts: IDs and lengths only (``scale-run --channel``).
+# A channel's newest past broadcasts: IDs, start times and lengths only (``scale-run``, ``watch``).
 _RECENT_QUERY = (
     "query($login: String!, $first: Int!) { user(login: $login) {"
-    " videos(first: $first, type: ARCHIVE, sort: TIME) { edges { node { id lengthSeconds } } } } }"
+    " videos(first: $first, type: ARCHIVE, sort: TIME) { edges { node { id createdAt lengthSeconds } } } } }"
 )
 RECENT_MAX = 50
 _TRAILING_MENTION_RE = re.compile(r"@[A-Za-z0-9_]*$")
@@ -116,6 +117,27 @@ _COMMENTS_QUERY_CURSOR = (
 
 class VodExportError(RuntimeError):
     """A Twitch VOD could not be fetched, parsed, or exported into BrainChat's contract."""
+
+
+class VodGone(VodExportError):
+    """Twitch answered that the VOD doesn't exist or isn't public (deleted, or made private)."""
+
+
+class ChannelUnknown(VodExportError):
+    """Twitch answered that no channel has this name."""
+
+
+@dataclass(frozen=True)
+class ChannelVod:
+    """One past broadcast in a channel's list: no title, no chat."""
+
+    vod_id: str
+    started_at: datetime | None  # None when Twitch gave no usable createdAt
+    length_s: int
+
+    @property
+    def ended_at(self) -> datetime | None:
+        return None if self.started_at is None else self.started_at + timedelta(seconds=self.length_s)
 
 
 @dataclass(frozen=True)
@@ -372,7 +394,7 @@ def fetch_vod_metadata(
         raise VodExportError("Twitch GQL metadata returned an unexpected response shape")
     video = data.get("video")
     if not isinstance(video, dict):
-        raise VodExportError(f"Twitch VOD {vod_id} was not found or is not public")
+        raise VodGone(f"Twitch VOD {vod_id} was not found or is not public")
     owner = video.get("owner") if isinstance(video.get("owner"), dict) else {}
     channel = _clean_channel(owner.get("login"))
     owner_id_raw = owner.get("id")
@@ -398,7 +420,7 @@ def fetch_vod_metadata(
     )
 
 
-def fetch_recent_vods(
+def fetch_channel_vods(
     client: httpx.Client,
     channel: str,
     n: int,
@@ -406,11 +428,11 @@ def fetch_recent_vods(
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
-) -> list[str]:
-    """The IDs of ``channel``'s ``n`` newest past broadcasts (newest first), 2 minutes or longer.
+) -> list[ChannelVod]:
+    """``channel``'s ``n`` newest past broadcasts (newest first), 2 minutes or longer.
 
-    IDs only: no title, no chat. Raises ``VodExportError`` for a bad name or a channel Twitch
-    doesn't know.
+    IDs, start times and lengths only: no title, no chat. Raises ``VodExportError`` for a bad
+    name or a channel Twitch doesn't know.
     """
     login = str(channel or "").strip().lower()
     if not _CHANNEL_RE.fullmatch(login):
@@ -434,21 +456,39 @@ def fetch_recent_vods(
     data = doc.get("data")
     user = data.get("user") if isinstance(data, dict) else None
     if user is None:
-        raise VodExportError(f"Twitch has no channel {login}")
+        raise ChannelUnknown(f"Twitch has no channel {login}")
     videos = user.get("videos") if isinstance(user, dict) else None
     edges = videos.get("edges") if isinstance(videos, dict) else None
     if not isinstance(edges, list):
         raise VodExportError("Twitch GQL recent VODs returned an unexpected response shape")
-    ids: list[str] = []
+    out: list[ChannelVod] = []
     for edge in edges:
         node = edge.get("node") if isinstance(edge, dict) else None
         if not isinstance(node, dict):
             continue
         vid = str(node.get("id") or "")
         length = node.get("lengthSeconds")
-        if _VOD_ID_RE.match(vid) and type(length) is int and length >= 120 and vid not in ids:
-            ids.append(vid)
-    return ids[:n]
+        if not (_VOD_ID_RE.match(vid) and type(length) is int and length >= 120) or any(v.vod_id == vid for v in out):
+            continue
+        started: datetime | None = None
+        if isinstance(node.get("createdAt"), str):
+            try:
+                started = parse_dt(node["createdAt"], "video.createdAt")
+            except ExportRejected:
+                started = None
+        out.append(ChannelVod(vid, started, length))
+    return out[:n]
+
+
+def fetch_recent_vods(client: httpx.Client, channel: str, n: int, **kw: Any) -> list[str]:
+    """The IDs of ``channel``'s ``n`` newest past broadcasts (newest first), 2 minutes or longer."""
+    return [v.vod_id for v in fetch_channel_vods(client, channel, n, **kw)]
+
+
+def channel_vods(channel: str, n: int, *, transport: httpx.BaseTransport | None = None) -> list[ChannelVod]:
+    """``fetch_channel_vods`` with its own short-lived Twitch GQL client."""
+    with make_gql_client(transport=transport) as client:
+        return fetch_channel_vods(client, channel, n)
 
 
 def recent_vods(channel: str, n: int, *, transport: httpx.BaseTransport | None = None) -> list[str]:

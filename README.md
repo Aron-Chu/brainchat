@@ -88,6 +88,22 @@ to private design notes that are not part of this repo.
    every day and shows only what that prints; its Last Run Result `0x0` means expiry finished
    clean.
 
+   To have BrainChat load each ended stream itself, name the channels once, then run
+   `watch run` by hand or hourly:
+
+   ```
+   uv run chatbrain watch add <channel>...
+   uv run chatbrain watch run [--max-vods 10] [--max-calls 300] [--daily-calls 1000]
+   uv run chatbrain watch list
+   powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 [-DataDir PATH] [-DailyCalls N] [-Remove]
+   ```
+
+   Each run fetches again every stream last checked over 5 days ago (dropping what Twitch
+   deleted since), imports each stream that ended over 1 hour and under 14 days ago, asks
+   ModelGateway about its Moments, and sends picks for channels whose picks are on. It prints
+   counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
+   `watch list` shows each run's result.
+
 4. Label Studio runs in Docker on `127.0.0.1:14610` only, with its files in
    `<data>/labelstudio`. Start Docker Desktop, then from this folder (with
    `CHATBRAIN_DATA` set):
@@ -274,6 +290,8 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
 - `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
 - `scripts/schedule-expiry.ps1`: registers the daily `chatbrain expire` task (C27).
+- `src/chatbrain/watch.py`: the channels `chatbrain watch` follows, each VOD's state, each run's counts, and the run lock.
+- `scripts/schedule-watch.ps1`: registers the hourly `chatbrain watch run` task.
 - `compose.yaml`: Label Studio 1.23.2 (pinned by digest) on `127.0.0.1:14610`, telemetry off, every Linux capability dropped and `no-new-privileges`.
 - `docs/LABELING_GUIDE.md`: the labeling guide (`cb_guide_2026_11_06_v1`); its definitions equal `labels_v1.json` `help`.
 - `docs/decisions.md`: the builder's calls, one line per choice the spec leaves open.

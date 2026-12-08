@@ -8,6 +8,7 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -35,6 +36,19 @@ def page(world, accounts=None) -> TestClient:
         clock=lambda: pagekit.NOW, hourly=False, accounts=accounts,
     )  # fmt: skip
     return TestClient(app, base_url=f"http://{app_mod.HOST}:{app_mod.PORT}")
+
+
+def through(c: TestClient) -> httpx.MockTransport:
+    """The running page as the CLI's ``httpx`` transport. Starlette's TestClient is built on
+    ``httpx2`` when that is installed, and its own transport then can't serve an ``httpx.Client``."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent = [(k, v) for k, v in request.headers.multi_items() if k.lower() not in ("host", "content-length")]
+        r = c.request(request.method, str(request.url), content=request.content, headers=sent, follow_redirects=False)
+        back = [(k, v) for k, v in r.headers.multi_items() if k.lower() not in ("content-length", "content-encoding")]
+        return httpx.Response(r.status_code, headers=back, content=r.content)
+
+    return httpx.MockTransport(handle)
 
 
 def keys(obj) -> set[str]:
@@ -260,7 +274,7 @@ def test_the_cli_links_with_twitch_through_the_running_page(world, monkeypatch, 
     out: list[str] = []
     got = commands.run(
         world.store, "link", None, twitch=True, sleep=wait, open_url=opened.append,
-        page_transport=c._transport, out=out.append,
+        page_transport=through(c), out=out.append,
     )  # fmt: skip
     assert got == code and out[-1] == says, out
     assert opened[0].startswith("https://id.twitch.tv/oauth2/authorize?")
@@ -269,7 +283,7 @@ def test_the_cli_links_with_twitch_through_the_running_page(world, monkeypatch, 
     if code == 0:  # linked: a second run says so and starts nothing
         assert commands.run(
             world.store, "link", None, twitch=True, sleep=wait, open_url=opened.append,
-            page_transport=c._transport, out=out.append,
+            page_transport=through(c), out=out.append,
         ) == 0  # fmt: skip
         assert "already linked" in out[-1]
 

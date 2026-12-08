@@ -21,10 +21,12 @@ LAPTOP = Path(__file__).resolve().parents[1] / "laptop"
 if str(LAPTOP) not in sys.path:
     sys.path.insert(0, str(LAPTOP))
 
-from newsroom import cli, config, match, net, outputs, store, youtube  # noqa: E402
+from newsroom import cli, config, match, net, outputs, store, streampulse, youtube  # noqa: E402
 
 MIN, HOUR, DAY = 60_000, 3_600_000, 86_400_000
 T0 = int(datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)  # 02:00 in Los Angeles
+SEEN = T0 + 18 * MIN  # T0's 6-minute hub bucket ends at +6 min and is read 12 min later
+REAL_MAX_BUCKETS = streampulse.MAX_BUCKETS
 API = "https://sp.example"
 VOD = "100200300"
 CHAN = "UC" + "a" * 22
@@ -43,10 +45,21 @@ def _no_network(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", refuse)
 
 
-def moment(mid="m1", login="fakechan01", stream="s1", offset=3600, minute=T0, label="Hype"):
-    return {"id": mid, "login": login, "streamId": stream, "offsetSeconds": offset, "minuteStart": minute,
-            "streamLive": False, "reaction": {"key": "hype", "label": label}, "category": None,
-            "viewers": 1200, "score": 3.2, "tier": "big"}
+@pytest.fixture(autouse=True)
+def _read_every_bucket(monkeypatch):
+    monkeypatch.setattr(streampulse, "MAX_BUCKETS", 1000)  # the per-run cap has its own test
+
+
+def moment(stream="s1", login="fakechan01", offset=3600, minute=T0, label="Hype", score=50):
+    """A hub Moment: no id, a minute in ``at``, display fields the poller must drop."""
+    return {"login": login, "displayName": login.title(), "profileImageUrl": "https://example.invalid/p.png",
+            "streamId": stream, "offsetSeconds": offset, "at": minute, "score": score, "label": label,
+            "kind": "hype", "source": "corpus_historical", "chatPerMin": 900, "viewers": 1200,
+            "topEmoteCode": "KEKW", "confidence": 3, "category": "Just Chatting"}
+
+
+def mid(stream="s1", minute=T0):
+    return f"{stream}:{minute}"
 
 
 def detail(vod=VOD, align=120.0, state="verified", duration=40_000):
@@ -81,7 +94,7 @@ class World:
         self.db = store.open_store(self.cfg.store)
         self.out = Path(self.cfg.out_dir)
         self.calls, self.headers, self.sleeps, self.fail = [], [], [], {}
-        self.moments, self.details, self.clips, self.endless_feed = [], {}, {}, False
+        self.moments, self.details, self.clips = [], {}, {}
         self.yt_channels, self.playlists, self.videos = {}, {}, {}
 
     def channel(self, entry, channel_id=CHAN, uploads=UPLOADS):
@@ -105,10 +118,15 @@ class World:
         q = dict(urllib.parse.parse_qsl(parts.query))
         path = parts.path
         if parts.netloc == "sp.example":
-            if path == "/v1/public/moments":
-                body = {"schemaVersion": 1, "generatedAt": store.iso(T0), "stale": False, "status": "ok",
-                        "total": len(self.moments), "items": self.moments,
-                        "nextCursor": "more" if self.endless_feed else None}
+            if path == "/v1/public/hub/moments":
+                assert q["activityWindow"] == "24h" and q["limit"] == "10"
+                start = int(q["bucketT"]) // (6 * MIN) * (6 * MIN)
+                found = [m for m in self.moments if start <= m["at"] < start + 6 * MIN][:10]
+                body = {"bucketT": int(q["bucketT"]), "bucketStart": store.iso(start),
+                        "bucketEnd": store.iso(start + 6 * MIN), "source": "corpus_historical",
+                        "status": "ready" if found else "empty",
+                        "reason": "" if found else "no_corpus_peaks_in_bucket",
+                        "activityWindowMinutes": 1440, "moments": found}
             elif path.startswith("/v1/portal/analytics/streams/"):
                 body = self.details.get(urllib.parse.unquote(path.rsplit("/", 1)[1]))
                 if body is None:
@@ -214,34 +232,84 @@ def test_parse_twitch_links():
 
 # --- StreamPulse side ------------------------------------------------------------------------
 
-def test_feed_query_paging_and_streamer_filter(tmp_path):
+def bucket_of(url):
+    return int(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))["bucketT"])
+
+
+def test_hub_buckets_newest_first_once_each_and_streamer_filter(tmp_path, monkeypatch):
+    monkeypatch.setattr(streampulse, "MAX_BUCKETS", REAL_MAX_BUCKETS)
     w = World(tmp_path)
-    w.moments = [moment("m1"), moment("m2", login="fakechan02"), moment("m3", login="FakeChan01")]
-    w.endless_feed = True
-    w.run(T0 + MIN)
-    feed = w.hits("/v1/public/moments")
-    assert len(feed) == 5  # at most 5 pages a run
-    first = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(feed[0]).query))
-    assert first == {"sort": "new", "from": str(T0 - 12 * HOUR), "limit": "50"}  # floored to 10 min
-    assert "cursor=more" in feed[1]
-    ids = {r["id"] for r in w.db.execute("SELECT id FROM moments")}
-    assert ids == {"m1", "m3"}  # fakechan02 is not configured
+    w.moments = [moment(), moment(stream="s2", login="fakechan02"),
+                 moment(stream="s3", login="FakeChan01", minute=T0 + MIN)]
+    w.run(T0 + 13 * MIN)  # T0's bucket ended 7 min ago: not settled yet
+    hub = w.hits("/v1/public/hub/moments")
+    first = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hub[0]).query))
+    assert first == {"bucketT": str(T0 - 6 * MIN), "activityWindow": "24h", "limit": "10"}
+    newest = [T0 - k * 6 * MIN for k in range(1, REAL_MAX_BUCKETS - streampulse.OLD_SLOTS + 1)]
+    lo = T0 + 18 * MIN - 12 * HOUR  # the oldest start still inside the 12 h lookback
+    assert [bucket_of(u) for u in hub] == newest + [lo + 6 * MIN, lo]
+    assert w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 0
     assert all(h["User-Agent"] == "streampulse-newsroom/0.1" for h in w.headers)
     assert w.sleeps == [net.PAUSE_S] * (len(w.calls) - 1)
+
+    w.run(SEEN)
+    hub = [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
+    assert hub[0] == T0  # the newest settled bucket first
+    assert hub[1] == newest[-1] - 6 * MIN  # then the newest one not read yet
+    ids = {r["id"] for r in w.db.execute("SELECT id FROM moments")}
+    assert ids == {mid(), mid("s3", T0 + MIN)}  # fakechan02 is not configured
+    stored = "\n".join(w.db.iterdump())
+    assert "Fakechan01" not in stored and "KEKW" not in stored and "example.invalid" not in stored
+
+
+def test_hub_outage_answer_is_read_again_next_run(tmp_path):
+    w = World(tmp_path)
+    w.moments = [moment()]
+    outage = {"status": "empty", "reason": "store_unavailable", "moments": []}
+    w.fail["/v1/public/hub/moments"] = (200, {}, json.dumps(outage).encode())
+    result = w.run(SEEN)
+    assert len(w.hits("/v1/public/hub/moments")) == 1  # stops at the first such answer
+    assert "answered empty; store_unavailable; read again next run" in result["streampulse"]
+    w.fail.clear()
+    w.run(SEEN + 5 * MIN)
+    assert T0 in [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
+    assert w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 1
+
+
+def test_a_long_catch_up_reads_every_bucket_in_the_lookback(tmp_path, monkeypatch):
+    monkeypatch.setattr(streampulse, "MAX_BUCKETS", REAL_MAX_BUCKETS)
+    w = World(tmp_path)
+    start = T0 + 13 * MIN  # a fresh store: 12 h of buckets unread, as after a long stop
+    lo = -(-(start - 12 * HOUR) // (6 * MIN)) * (6 * MIN)
+    read = []
+    for k in range(40):  # one run every 5 minutes
+        w.run(start + k * 5 * MIN)
+        read += [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
+    last = (start + 39 * 5 * MIN - 18 * MIN) // (6 * MIN) * (6 * MIN)
+    assert len(read) == len(set(read))
+    assert sorted(read) == list(range(lo, last + 1, 6 * MIN))
+
+
+def test_old_read_buckets_are_forgotten(tmp_path):
+    w = World(tmp_path)
+    w.run(SEEN)
+    assert w.db.execute("SELECT MIN(start) FROM hub_buckets").fetchone()[0] >= SEEN - 12 * HOUR
+    w.run(SEEN + 13 * HOUR)
+    assert w.db.execute("SELECT MIN(start) FROM hub_buckets").fetchone()[0] >= SEEN + HOUR
 
 
 def test_s1_schedule_pending_then_no_clock(tmp_path):
     w = World(tmp_path)
     w.moments = [moment()]
     w.details["s1"] = detail(state="pending")
-    clock = lambda: w.db.execute("SELECT clock FROM moments WHERE id = 'm1'").fetchone()[0]  # noqa: E731
+    clock = lambda: w.db.execute("SELECT clock FROM moments WHERE id = ?", (mid(),)).fetchone()[0]  # noqa: E731
 
-    w.run(T0 + MIN)
-    assert w.hits("/streams/") == [] and clock() == "pending"
+    w.run(T0 + 13 * MIN)
+    assert w.hits("/streams/") == [] and w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 0
+
+    w.run(SEEN)  # found after +15 min, so that check runs at once
     due = [r[0] - T0 for r in w.db.execute("SELECT due_at FROM checks ORDER BY due_at")]
     assert due == [15 * MIN, 2 * HOUR, 8 * HOUR, 24 * HOUR]
-
-    w.run(T0 + 16 * MIN)
     assert len(w.hits("/streams/s1")) == 1 and len(w.hits("/clips")) == 1 and clock() == "pending"
     w.run(T0 + 3 * HOUR)
     assert len(w.hits("/streams/s1")) == 1 and clock() == "pending"
@@ -256,7 +324,7 @@ def test_s1_schedule_pending_then_no_clock(tmp_path):
 def test_live_moment_pending_then_verified_links_vod_and_exact_clip(tmp_path):
     w = story_world(tmp_path)
     w.details["s1"] = detail(state="pending", vod=None)
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     assert w.matches() == []
     w.details["s1"] = detail()
     result = w.run(T0 + 2 * HOUR + MIN)
@@ -268,11 +336,24 @@ def test_live_moment_pending_then_verified_links_vod_and_exact_clip(tmp_path):
     assert [(m["source_id"], m["label"]) for m in w.matches("twitch_clip")] == [("ClipExactAbc", "exact")]
 
 
+def test_checks_read_a_stream_once_and_a_run_is_capped(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    w.moments = [moment(), moment(offset=3660, minute=T0 + MIN), moment(offset=3720, minute=T0 + 2 * MIN)]
+    w.details["s1"] = detail()
+    w.run(SEEN)
+    assert len(w.hits("/streams/s1")) == 1 and len(w.hits("/clips")) == 3
+    monkeypatch.setattr(streampulse, "MAX_CHECKS", 2)
+    w.run(T0 + 2 * HOUR + 2 * MIN)  # the +2 h check is due for all three
+    assert len(w.hits("/clips")) == 2
+    w.run(T0 + 2 * HOUR + 7 * MIN)
+    assert len(w.hits("/clips")) == 1
+
+
 def test_clock_beyond_vod_gives_no_vod_link(tmp_path):
     w = World(tmp_path)
     w.moments = [moment(offset=50)]
     w.details["s1"] = detail(align=-120)  # the Moment is before the VOD starts
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     assert w.matches("twitch_vod") == []
 
 
@@ -280,11 +361,11 @@ def test_clock_beyond_vod_gives_no_vod_link(tmp_path):
 
 def test_clip_link_decides_first(tmp_path):
     w = story_world(tmp_path)
-    w.moments.append(moment("m2", offset=7200, minute=T0 + HOUR))  # the video fits this one too
+    w.moments.append(moment(offset=7200, minute=T0 + HOUR))  # the video fits this one too
     w.run(T0 + 3 * HOUR, key=KEY)
     yt = w.matches("youtube")
     assert [(m["moment_id"], m["label"], m["reason"], m["role"]) for m in yt] == [
-        ("m1", "exact", "clip_link", "creator")]
+        (mid(), "exact", "clip_link", "creator")]
 
 
 @pytest.mark.parametrize("t, label", [(3690, "exact"), (3689, "needs_look"), (3809, "exact"), (3810, "needs_look")])
@@ -304,11 +385,21 @@ def test_vod_link_to_another_vod_does_not_prove(tmp_path):
 
 def test_name_in_title_never_links_and_two_moments_go_to_review(tmp_path):
     w = story_world(tmp_path, desc="no links here", title="fakechan01 loses it")
-    w.moments.append(moment("m2", offset=7200, minute=T0 + HOUR))
+    w.moments.append(moment(offset=7200, minute=T0 + HOUR))
     w.run(T0 + 3 * HOUR, key=KEY)
     yt = w.matches("youtube")
     assert {(m["moment_id"], m["label"], m["reason"]) for m in yt} == {
-        ("m1", "needs_look", "two_moments"), ("m2", "needs_look", "two_moments")}
+        (mid(), "needs_look", "two_moments"), (mid(minute=T0 + HOUR), "needs_look", "two_moments")}
+
+
+def test_review_queue_gets_only_the_three_strongest_moments(tmp_path):
+    w = story_world(tmp_path, desc="no links here")
+    for k, score in ((1, 10), (2, 90), (3, 70), (4, 30)):
+        w.moments.append(moment(offset=3600 + k * 600, minute=T0 + k * 10 * MIN, score=score))
+    w.run(T0 + 3 * HOUR, key=KEY)
+    yt = w.matches("youtube")
+    assert {m["moment_id"] for m in yt} == {mid(minute=T0 + 20 * MIN), mid(minute=T0 + 30 * MIN), mid()}
+    assert {m["reason"] for m in yt} == {"two_moments"}
 
 
 def test_video_outside_window_is_not_matched(tmp_path):
@@ -366,22 +457,22 @@ def test_quota_cap_stops_calls_until_the_la_day_rolls(tmp_path):
 def test_429_retry_after_is_respected_next_run(tmp_path):
     w = World(tmp_path)
     w.moments = [moment()]
-    w.fail["/v1/public/moments"] = (429, {"Retry-After": "600"}, b"")
-    result = w.run(T0)
+    w.fail["/v1/public/hub/moments"] = (429, {"Retry-After": "600"}, b"")
+    result = w.run(SEEN)
     assert result["streampulse"].startswith("stopped for this run: HTTP 429, not before")
-    assert store.not_before(w.db, "streampulse") == T0 + 600_000
+    assert store.not_before(w.db, "streampulse") == SEEN + 600_000
     w.fail.clear()
-    result = w.run(T0 + 5 * MIN)
+    result = w.run(SEEN + 5 * MIN)
     assert w.hits("sp.example") == [] and "waiting until" in result["streampulse"]
-    w.run(T0 + 10 * MIN)
-    assert len(w.hits("/v1/public/moments")) == 1
+    w.run(SEEN + 10 * MIN)
+    assert bucket_of(w.hits("/v1/public/hub/moments")[0]) == T0 + 6 * MIN
     assert w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 1
 
 
 def test_5xx_stops_only_that_source(tmp_path):
     w = story_world(tmp_path)
     w.fail["/v1/portal/analytics/streams/"] = (503, {}, b"down")
-    result = w.run(T0 + 16 * MIN, key=KEY)
+    result = w.run(SEEN, key=KEY)
     assert "HTTP 503" in result["streampulse"] and result["youtube"].startswith("ok")
     assert len(w.hits("/streams/")) == 1  # no retry
 
@@ -402,7 +493,7 @@ def test_403_quota_exceeded_marks_the_day(tmp_path):
 
 def test_no_key_skips_youtube_and_the_rest_runs(tmp_path):
     w = story_world(tmp_path)
-    result = w.run(T0 + 16 * MIN)
+    result = w.run(SEEN)
     assert "YOUTUBE_API_KEY is not set" in result["youtube"]
     assert w.hits("googleapis") == [] and w.matches("twitch_clip")
 
@@ -415,7 +506,7 @@ def test_api_key_never_reaches_logs_or_errors(tmp_path, caplog):
         raise OSError(f"connection reset while reading {url}")
 
     w.fail["/youtube/v3/playlistItems"] = reset
-    results = [w.run(T0 + 16 * MIN, key=KEY)]
+    results = [w.run(SEEN, key=KEY)]
     assert any(KEY in url for url in w.calls)  # the key was sent, so the checks below mean something
     w.fail = {"/youtube/v3/videos": (403, {}, json.dumps({"error": f"bad key {KEY}"}).encode())}
     w.db.execute("DELETE FROM meta WHERE key = 'youtube_polled_at'")
@@ -480,9 +571,48 @@ def test_retention_refresh_at_25_days_and_delete_at_30(tmp_path):
     assert w.matches() == []
 
 
+def test_a_version_1_store_gains_the_score_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript("CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version VALUES (1);"
+                      "CREATE TABLE moments (id TEXT PRIMARY KEY, login TEXT NOT NULL, stream_id TEXT NOT NULL, "
+                      "offset_seconds REAL NOT NULL, minute_start INTEGER NOT NULL, stream_live INTEGER NOT NULL "
+                      "DEFAULT 0, reaction_key TEXT, reaction_label TEXT, clock TEXT NOT NULL DEFAULT 'pending', "
+                      "first_seen INTEGER NOT NULL);")
+    old.close()
+    db = store.open_store(path)
+    assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 2
+    assert "score" in [c["name"] for c in db.execute("PRAGMA table_info(moments)")]
+    db.close()
+    assert store.open_store(path).execute("SELECT version FROM schema_version").fetchone()[0] == 2
+
+
+def test_a_failed_upgrade_leaves_version_1_whole(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript("CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version VALUES (1);"
+                      "CREATE TABLE moments (id TEXT PRIMARY KEY, login TEXT NOT NULL, stream_id TEXT NOT NULL, "
+                      "offset_seconds REAL NOT NULL, minute_start INTEGER NOT NULL, stream_live INTEGER NOT NULL "
+                      "DEFAULT 0, reaction_key TEXT, reaction_label TEXT, clock TEXT NOT NULL DEFAULT 'pending', "
+                      "first_seen INTEGER NOT NULL);"
+                      "CREATE TRIGGER stop BEFORE UPDATE ON schema_version BEGIN SELECT RAISE(ABORT, 'stop'); END;")
+    old.close()
+    with pytest.raises(sqlite3.DatabaseError):
+        store.open_store(path)  # the version update fails after the column was added
+    check = sqlite3.connect(path)
+    assert "score" not in [c[1] for c in check.execute("PRAGMA table_info(moments)")]
+    assert check.execute("SELECT version FROM schema_version").fetchone()[0] == 1
+    check.execute("DROP TRIGGER stop")
+    check.commit()
+    check.close()
+    assert store.open_store(path).execute("SELECT version FROM schema_version").fetchone()[0] == 2
+
+
 def test_purge_deletes_old_clips_and_moments_with_matches(tmp_path):
     w = story_world(tmp_path)
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     assert w.matches()
     purged = store.purge(w.db, T0 + 31 * DAY)
     assert purged["moments"] == 1 and purged["clips"] == 4
@@ -532,14 +662,14 @@ def test_preview_is_escaped_and_loads_nothing_remote(tmp_path):
 
 def test_outputs_are_written_atomically(tmp_path):
     w = story_world(tmp_path)
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     assert sorted(p.name for p in w.out.iterdir()) == ["brainchat-import.jsonl", "newsroom-preview.html"]
 
 
 def test_purge_command_without_a_key_is_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
     w = story_world(tmp_path)
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     (w.out / "newsroom-preview.html").unlink()
     assert cli.main(["--config", str(w.config_path), "purge"]) == 0  # the fixture refuses any real request
     assert (w.out / "newsroom-preview.html").exists()
@@ -551,7 +681,7 @@ def test_purge_command_without_a_key_is_offline(tmp_path, monkeypatch, capsys):
 
 def test_status_runs(tmp_path, capsys):
     w = story_world(tmp_path)
-    w.run(T0 + 16 * MIN)
+    w.run(SEEN)
     assert cli.main(["--config", str(w.config_path), "status"]) == 0
     out = capsys.readouterr().out
     assert "moments: 1 (pending 0, verified 1, no_clock 0)" in out and "source streampulse" in out

@@ -10,6 +10,7 @@ MAX_ALIGN_S = 21600               # a VOD clock more than 6 h off is not trusted
 YT_WINDOW_MS = 36 * 3_600_000     # a YouTube video counts if published 0-36 h after the Moment
 VOD_LINK_BEFORE_S, VOD_LINK_AFTER_S = 30, 90
 LINKED = ("exact", "checked")
+REVIEW_TOP = 3  # with no proof, a video waits for the owner against its 3 strongest Moments
 
 _HOST = r"(?<![\w.-])(?:www\.|m\.)?twitch\.tv/"
 _CLIP_RES = (
@@ -160,9 +161,10 @@ def rematch(db, roles: dict, now_ms: int) -> dict:
             reason = _proof(links, mid, exact_clips, archive)
             if reason:
                 desired[mid] = ("exact", reason)
-        if not desired:  # no link decides: the owner looks
+        if not desired:  # no link decides: the owner looks at the strongest few
             reason = "two_moments" if len(candidates) >= 2 else "time_window"
-            desired = {mid: ("needs_look", reason) for mid in candidates}
+            strongest = sorted(candidates.values(), key=lambda m: (-(m["score"] or 0), m["minute_start"]))
+            desired = {m["id"]: ("needs_look", reason) for m in strongest[:REVIEW_TOP]}
         for row in db.execute("SELECT id, moment_id FROM matches WHERE kind = 'youtube' AND source_id = ? "
                               "AND reviewed_at IS NULL", (v["id"],)).fetchall():
             if row["moment_id"] not in desired:

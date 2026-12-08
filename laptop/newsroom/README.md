@@ -7,14 +7,20 @@ No pip, no uv.
 
 ## What it does
 
-1. Reads new Moments from the last 12 hours for the streamers in your config.
+1. Reads the top Moments the StreamPulse hub shows for each 6-minute bucket of its 24 h
+   chart (at most 10 a bucket, across all channels) and keeps the streamers in your config.
+   It reads each bucket once, 12 minutes after it ends, at most 8 a run: the newest first,
+   with 2 kept for the oldest, so it fills in up to 12 hours the laptop missed. A hub Moment has no id, so its key is
+   `streamId:minute`.
 2. About 15 min, 2 h, 8 h and 24 h after each Moment, it reads the stream's VOD clock and
    the Twitch clips near it. A clip links only when it sits on the same VOD and overlaps the
    Moment's minute. The VOD itself links at that second. With no verified clock after 24 h,
-   the Moment is closed as `no_clock`.
+   the Moment is closed as `no_clock`. A run checks at most 30 Moments, oldest first, and
+   reads each stream's clock once.
 3. Every hour, it reads the newest uploads of the YouTube channels in your config. A video
    published 0–36 h after a Moment links on its own only when its description has a Twitch
-   clip or VOD link that proves the minute. Everything else goes to your review queue.
+   clip or VOD link that proves the minute. Everything else goes to your review queue,
+   against the 3 strongest Moments (by hub score) in its window.
    Names never link on their own.
 4. Writes two files to `out_dir`:
    - `brainchat-import.jsonl`: one line per Moment with linked items, for BrainChat.
@@ -25,7 +31,7 @@ No pip, no uv.
 All plain GET requests, one at a time, 0.5 s apart, 10 s timeout, User-Agent
 `streampulse-newsroom/0.1`:
 
-- `https://api.streampulse.stream/v1/public/moments?sort=new&from=…` (at most 5 pages a run)
+- `https://api.streampulse.stream/v1/public/hub/moments?bucketT=…&activityWindow=24h&limit=10`
 - `https://api.streampulse.stream/v1/portal/analytics/streams/{streamId}` (the VOD clock)
 - `https://api.streampulse.stream/v1/channels/{login}/clips?startedAt=…&endedAt=…`
 - `https://www.googleapis.com/youtube/v3/channels`, `/playlistItems` and `/videos`, with
@@ -99,3 +105,5 @@ xdg-open ~/.local/share/streampulse-newsroom/out/newsroom-preview.html
 ```
 
 Only `exact` and `checked` items count as linked. `review set` rewrites the preview at once.
+A run can move an item out of the queue (a stronger Moment or a proving link); `review set`
+then says "No match", and `review list` shows what replaced it.

@@ -391,7 +391,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "export-vod",
-        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/3 (or /2 offline) file",
+        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/4 (or /2 offline) file",
     )
     p.add_argument("vod", nargs="?", default=None, metavar="VOD", help="Twitch VOD ID or URL")
     p.add_argument("--from-json", type=Path, default=None, metavar="PATH", help="convert a local VOD JSON file offline")

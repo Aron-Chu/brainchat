@@ -7,6 +7,9 @@ Three JSON formats cross the line, all described field by field in
   ``chatbrain-export/2`` adds ``streams``: per-stream activity counts (numbers only);
   ``chatbrain-export/3`` adds ``clips`` to each stream: viewer clip titles with their
   offset and view count, no clip ID and nothing about who clipped;
+  ``chatbrain-export/4`` adds emote counts to each stream: per 10 s bin, how many of the
+  people chatting used an emote (``emote_people``) and the public emote ID the most of them
+  used (``top_emotes``), with each such emote's name (``emote_names``);
 - ``chatbrain-window-list/1`` (PC -> server): the windows the PC holds, no text;
 - ``chatbrain-deletion-check/1`` (server -> PC): which of those messages still exist.
 
@@ -38,8 +41,10 @@ R = TypeVar("R")
 EXPORT_FORMAT = "chatbrain-export/1"
 EXPORT_FORMAT_V2 = "chatbrain-export/2"
 EXPORT_FORMAT_V3 = "chatbrain-export/3"
-EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2, EXPORT_FORMAT_V3)
-_STREAM_FORMATS = (EXPORT_FORMAT_V2, EXPORT_FORMAT_V3)
+EXPORT_FORMAT_V4 = "chatbrain-export/4"
+EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
+_STREAM_FORMATS = (EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
+_CLIP_FORMATS = (EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
 DELETION_CHECK_FORMAT = "chatbrain-deletion-check/1"
 WINDOW_LIST_FORMAT = "chatbrain-window-list/1"
 
@@ -79,6 +84,7 @@ _EXPORT_KEYS = {"format", "exported_at", "source", "windows"}
 _EXPORT_KEYS_V2 = _EXPORT_KEYS | {"streams"}
 _STREAM_KEYS = {"stream_id", "channel", "started_at", "ended_at", "title", "bin_s", "chatters"}
 _STREAM_KEYS_V3 = _STREAM_KEYS | {"clips"}
+_STREAM_KEYS_V4 = _STREAM_KEYS_V3 | {"emote_people", "top_emotes", "emote_names"}
 _CLIP_KEYS = {"offset_s", "title", "views"}
 _WINDOW_KEYS = {
     "window_id",
@@ -144,7 +150,12 @@ class Clip:
 class StreamActivity:
     """People chatting per 10 s bin across one stream: counts only, no chat text or IDs.
 
-    A ``/3`` export also carries the stream's viewer clip titles in ``clips``.
+    A ``/3`` export also carries the stream's viewer clip titles in ``clips``. A ``/4`` export
+    also carries its emote counts, one per bin like ``chatters`` and ``None`` exactly where it is:
+    ``emote_people``, how many of those people used at least one emote (never more than
+    ``chatters``), and ``top_emotes``, the public emote ID the most of them used (``None`` when
+    nobody used one), with each such emote's name once in ``emote_names``. Both are ``None`` for a
+    stream with no emote counts.
     """
 
     stream_id: str
@@ -155,6 +166,9 @@ class StreamActivity:
     bin_s: int
     chatters: tuple[int | None, ...]  # None = that bin was not recorded
     clips: tuple[Clip, ...] = ()
+    emote_people: tuple[int | None, ...] | None = None
+    top_emotes: tuple[str | None, ...] | None = None
+    emote_names: tuple[Emote, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -219,9 +233,9 @@ def _fail_closed(fn: Callable[P, R]) -> Callable[P, R]:
 
 @_fail_closed
 def parse_export(raw: bytes) -> Export:
-    """Parse and check a ``chatbrain-export/1``, ``/2`` or ``/3`` file. Raises ``ExportRejected``."""
+    """Parse and check a ``chatbrain-export/1``, ``/2``, ``/3`` or ``/4`` file. Raises ``ExportRejected``."""
     doc = _load(raw)
-    # The format string picks the key set; anything but /2 or /3 is held to /1's keys and messages.
+    # The format string picks the key set; anything but /2 to /4 is held to /1's keys and messages.
     fmt = doc.get("format") if isinstance(doc, dict) else None
     fmt = fmt if fmt in _STREAM_FORMATS else EXPORT_FORMAT
     v2 = fmt in _STREAM_FORMATS
@@ -243,7 +257,7 @@ def parse_export(raw: bytes) -> Export:
             raise ExportRejected(f"export.windows[{i}].window_id: repeats an earlier window")
         seen.add(w.window_id)
         parsed.append(w)
-    streams = _streams(obj["streams"], exported_at, fmt == EXPORT_FORMAT_V3) if v2 else ()
+    streams = _streams(obj["streams"], exported_at, fmt) if v2 else ()
     return Export(
         format=fmt,
         exported_at=exported_at,
@@ -254,11 +268,18 @@ def parse_export(raw: bytes) -> Export:
 
 
 def dump_export(export: Export) -> bytes:
-    """Write an ``Export`` as ``chatbrain-export/1``, ``/2`` or ``/3`` bytes, checked by ``parse_export`` first."""
+    """Write an ``Export`` as ``chatbrain-export/1`` to ``/4`` bytes, checked by ``parse_export`` first."""
     if export.format not in _STREAM_FORMATS and export.streams:
         raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V2!r} and later carry streams")
-    if export.format != EXPORT_FORMAT_V3 and any(s.clips for s in export.streams):
-        raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V3!r} carries clips")
+    if export.format not in _CLIP_FORMATS and any(s.clips for s in export.streams):
+        raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V3!r} and later carry clips")
+    v4 = export.format == EXPORT_FORMAT_V4
+    for s in export.streams:
+        counted = s.emote_people is not None or s.top_emotes is not None or bool(s.emote_names)
+        if counted and not v4:
+            raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V4!r} carries emote counts")
+        if v4 and (s.emote_people is None or s.top_emotes is None):
+            raise ExportRejected(f"export.streams: every {EXPORT_FORMAT_V4!r} stream carries emote counts")
     doc: dict[str, Any] = {
         "format": export.format,
         "exported_at": iso(export.exported_at),
@@ -300,19 +321,23 @@ def dump_export(export: Export) -> bytes:
                 "bin_s": s.bin_s,
                 "chatters": list(s.chatters),
             }
-            if export.format == EXPORT_FORMAT_V3:
+            if export.format in _CLIP_FORMATS:
                 stream["clips"] = [{"offset_s": c.offset_s, "title": c.title, "views": c.views} for c in s.clips]
+            if v4:
+                stream["emote_people"] = list(s.emote_people or ())
+                stream["top_emotes"] = list(s.top_emotes or ())
+                stream["emote_names"] = [{"id": e.id, "name": e.name} for e in s.emote_names]
             doc["streams"].append(stream)
     raw = _dump(doc)
     parse_export(raw)  # never write a file this PC would refuse to read
     return raw
 
 
-def _streams(raw: Any, exported_at: datetime, v3: bool = False) -> tuple[StreamActivity, ...]:
+def _streams(raw: Any, exported_at: datetime, fmt: str = EXPORT_FORMAT_V2) -> tuple[StreamActivity, ...]:
     out: list[StreamActivity] = []
     seen: set[str] = set()
     for i, raw_stream in enumerate(_list(raw, "export.streams")):
-        s = _stream(raw_stream, exported_at, f"export.streams[{i}]", v3)
+        s = _stream(raw_stream, exported_at, f"export.streams[{i}]", fmt)
         if s.stream_id in seen:
             raise ExportRejected(f"export.streams[{i}].stream_id: repeats an earlier stream")
         seen.add(s.stream_id)
@@ -320,8 +345,9 @@ def _streams(raw: Any, exported_at: datetime, v3: bool = False) -> tuple[StreamA
     return tuple(out)
 
 
-def _stream(raw: Any, exported_at: datetime, where: str, v3: bool = False) -> StreamActivity:
-    obj = _object(raw, _STREAM_KEYS_V3 if v3 else _STREAM_KEYS, where)
+def _stream(raw: Any, exported_at: datetime, where: str, fmt: str = EXPORT_FORMAT_V2) -> StreamActivity:
+    v3, v4 = fmt in _CLIP_FORMATS, fmt == EXPORT_FORMAT_V4
+    obj = _object(raw, _STREAM_KEYS_V4 if v4 else _STREAM_KEYS_V3 if v3 else _STREAM_KEYS, where)
     stream_id = _match(obj["stream_id"], _ID, f"{where}.stream_id", "an ID of letters, digits and . _ : -")
     channel = _match(obj["channel"], _CHANNEL, f"{where}.channel", "a lowercase channel name")
     started_at = parse_dt(obj["started_at"], f"{where}.started_at")
@@ -348,6 +374,10 @@ def _stream(raw: Any, exported_at: datetime, where: str, v3: bool = False) -> St
         if v is not None and (type(v) is not int or not 0 <= v <= MAX_CHATTERS):
             raise ExportRejected(f"{where}.chatters[{j}]: must be null or a whole number 0 to {MAX_CHATTERS}")
     clips = _clips(obj["clips"], (ended_at - started_at).total_seconds(), f"{where}.clips") if v3 else ()
+    emote_people = top_emotes = None
+    emote_names: tuple[Emote, ...] = ()
+    if v4:
+        emote_people, top_emotes, emote_names = _emote_counts(obj, values, where)
     return StreamActivity(
         stream_id=stream_id,
         channel=channel,
@@ -357,7 +387,52 @@ def _stream(raw: Any, exported_at: datetime, where: str, v3: bool = False) -> St
         bin_s=bin_s,
         chatters=tuple(values),
         clips=clips,
+        emote_people=emote_people,
+        top_emotes=top_emotes,
+        emote_names=emote_names,
     )
+
+
+def _emote_counts(
+    obj: dict[str, Any], chatters: list[Any], where: str
+) -> tuple[tuple[int | None, ...], tuple[str | None, ...], tuple[Emote, ...]]:
+    """A ``/4`` stream's emote counts, checked bin by bin against its ``chatters``.
+
+    Missed chat stays missed: both are ``null`` exactly where ``chatters`` is. A counted bin has
+    ``0 <= emote_people <= chatters``, and a ``top_emotes`` ID exactly when ``emote_people`` > 0.
+    ``emote_names`` names each ID ``top_emotes`` uses, once, and nothing else.
+    """
+    people = _list(obj["emote_people"], f"{where}.emote_people")
+    tops = _list(obj["top_emotes"], f"{where}.top_emotes")
+    for key, values in (("emote_people", people), ("top_emotes", tops)):
+        if len(values) != len(chatters):
+            raise ExportRejected(f"{where}.{key}: must hold one value per value of chatters")
+    for j, (c, n, top) in enumerate(zip(chatters, people, tops)):
+        if c is None:
+            if n is not None or top is not None:
+                raise ExportRejected(f"{where}: emote_people[{j}] and top_emotes[{j}] must be null where chatters is")
+            continue
+        if type(n) is not int or not 0 <= n <= c:
+            raise ExportRejected(f"{where}.emote_people[{j}]: must be a whole number 0 to chatters[{j}]")
+        if n == 0 and top is not None:
+            raise ExportRejected(f"{where}.top_emotes[{j}]: must be null where emote_people is 0")
+        if n > 0:
+            _match(top, _ID, f"{where}.top_emotes[{j}]", "an emote ID where emote_people is above 0")
+    names: list[Emote] = []
+    for k, raw_name in enumerate(_list(obj["emote_names"], f"{where}.emote_names")):
+        e = _object(raw_name, _EMOTE_KEYS, f"{where}.emote_names[{k}]")
+        names.append(
+            Emote(
+                id=_match(e["id"], _ID, f"{where}.emote_names[{k}].id", "an ID of letters, digits and . _ : -"),
+                name=_match(e["name"], _EMOTE_NAME, f"{where}.emote_names[{k}].name", "1-100 characters, no spaces"),
+            )
+        )
+    named = [e.id for e in names]
+    if len(set(named)) != len(named):
+        raise ExportRejected(f"{where}.emote_names: names an emote ID twice")
+    if set(named) != {t for t in tops if t is not None}:
+        raise ExportRejected(f"{where}.emote_names: must name each emote ID in top_emotes, and no other")
+    return tuple(people), tuple(tops), tuple(names)
 
 
 def _is_title(text: Any) -> bool:
@@ -607,8 +682,8 @@ def _unicode(text: str, where: str) -> None:
 
 
 _SCHEMA_KEYS = frozenset(_EXPORT_KEYS | _WINDOW_KEYS | _MESSAGE_KEYS | _EMOTE_KEYS | _CHECK_KEYS | _CHECK_WINDOW_KEYS)
-# A /2 or /3 file also knows the stream (and clip) keys; a /1 file keeps exactly its /1 key names.
-_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS_V3 | _CLIP_KEYS)
+# A /2 to /4 file also knows the stream (clip, emote count) keys; a /1 file keeps exactly its /1 key names.
+_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS_V4 | _CLIP_KEYS)
 
 
 def _safe_key(key: str, v2: bool = False) -> str:

@@ -732,7 +732,7 @@ def test_v3_needs_clips_key_and_v2_refuses_it():
 def test_v2_dump_refuses_clips():
     e = parse_export(_raw(_v3_dict()))
     v2 = Export(format="chatbrain-export/2", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=e.streams)
-    with pytest.raises(ExportRejected, match="carries clips"):
+    with pytest.raises(ExportRejected, match="and later carry clips"):
         dump_export(v2)
 
 
@@ -784,3 +784,125 @@ def test_500_clips_ok():
     d = _v3_dict()
     d["streams"][0]["clips"] = [{"offset_s": 1, "title": "x", "views": 0}] * 500
     assert len(parse_export(_raw(d)).streams[0].clips) == 500
+
+
+# --- format /4: emote counts per 10 s (combined graph, ENGINE.md section 1) ---------------------
+
+
+def _v4_dict() -> dict:
+    d = _v3_dict()
+    d["format"] = "chatbrain-export/4"
+    s1, s2 = d["streams"]  # chatters [3, 5, None, None, 0] and [1, 2, 100_000]
+    s1["emote_people"] = [2, 0, None, None, 0]
+    s1["top_emotes"] = ["fake-kekw", None, None, None, None]
+    s1["emote_names"] = [{"id": "fake-kekw", "name": "KEKW"}]
+    s2["emote_people"] = [1, 2, 100_000]
+    s2["top_emotes"] = ["fake-lul", "fake-kekw", "fake-kekw"]
+    s2["emote_names"] = [{"id": "fake-kekw", "name": "KEKW"}, {"id": "fake-lul", "name": "LUL"}]
+    return d
+
+
+def test_v4_parses_emote_counts_and_round_trips():
+    e = parse_export(_raw(_v4_dict()))
+    assert e.format == "chatbrain-export/4"
+    s1, s2 = e.streams
+    assert s1.emote_people == (2, 0, None, None, 0)
+    assert s1.top_emotes == ("fake-kekw", None, None, None, None)
+    assert s1.emote_names == (Emote(id="fake-kekw", name="KEKW"),)
+    assert s2.emote_people == (1, 2, 100_000) and s2.top_emotes == ("fake-lul", "fake-kekw", "fake-kekw")
+    assert s1.clips != ()  # /4 is /3 plus the counts: clips come along
+    assert parse_export(dump_export(e)) == e
+
+
+def test_v1_v2_v3_still_parse_with_no_emote_counts():
+    for d in (_export_dict(), _v2_dict(), _v3_dict()):
+        e = parse_export(_raw(d))
+        for s in e.streams:
+            assert s.emote_people is None and s.top_emotes is None and s.emote_names == ()
+        assert parse_export(dump_export(e)) == e
+    assert len(parse_export(_raw(_v3_dict())).streams) == 2
+
+
+def test_v4_needs_emote_keys_and_v3_refuses_them():
+    for key in ("emote_people", "top_emotes", "emote_names"):
+        d = _v4_dict()
+        del d["streams"][1][key]
+        with pytest.raises(ExportRejected, match=rf"export\.streams\[1\]: missing keys \['{key}'\]"):
+            parse_export(_raw(d))
+    d = _v4_dict()
+    d["format"] = "chatbrain-export/3"
+    with pytest.raises(ExportRejected, match=r"export\.streams\[0\]: missing keys \[\], 3 unknown key"):
+        parse_export(_raw(d))
+
+
+def test_dump_refuses_emote_counts_outside_v4_and_v4_without_them():
+    e = parse_export(_raw(_v4_dict()))
+    v3 = Export(format="chatbrain-export/3", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=e.streams)
+    with pytest.raises(ExportRejected, match="only 'chatbrain-export/4' carries emote counts"):
+        dump_export(v3)
+    bare = parse_export(_raw(_v3_dict())).streams
+    v4 = Export(format="chatbrain-export/4", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=bare)
+    with pytest.raises(ExportRejected, match="every 'chatbrain-export/4' stream carries emote counts"):
+        dump_export(v4)
+
+
+def _emotes(update):
+    def apply(d):
+        update(d["streams"][0])
+        return d
+
+    return apply
+
+
+def _put_at(key, j, value):
+    return _emotes(lambda s: s[key].__setitem__(j, value))
+
+
+EMOTE_CASES = [
+    # more people with an emote than people chatting
+    ("over_chatters", _put_at("emote_people", 0, 4), "emote_people[0]: must be a whole number 0 to chatters[0]"),
+    ("over_cap", _emotes(lambda s: s.update(emote_people=[2, 0, None, None, 100_001])), "emote_people[4]"),
+    ("negative", _put_at("emote_people", 1, -1), "emote_people[1]"),
+    ("float", _put_at("emote_people", 0, 1.0), "emote_people[0]"),
+    ("bool", _put_at("emote_people", 0, True), "emote_people[0]"),
+    ("null_where_counted", _put_at("emote_people", 4, None), "emote_people[4]"),
+    # missed chat stays missed: null exactly where chatters is
+    ("count_where_missed", _put_at("emote_people", 2, 0), "must be null where chatters is"),
+    ("top_where_missed", _put_at("top_emotes", 3, "fake-kekw"), "must be null where chatters is"),
+    # a top emote with nobody using one, and none where somebody did
+    ("top_with_zero", _put_at("top_emotes", 1, "fake-kekw"), "top_emotes[1]: must be null where emote_people is 0"),
+    ("no_top_with_people", _put_at("top_emotes", 0, None), "top_emotes[0]: must be an emote ID"),
+    ("top_bad_id", _put_at("top_emotes", 0, "-bad id"), "top_emotes[0]: must be an emote ID"),
+    ("top_not_a_string", _put_at("top_emotes", 0, 7), "top_emotes[0]: must be an emote ID"),
+    # wrong lengths
+    ("people_short", _emotes(lambda s: s["emote_people"].pop()), "emote_people: must hold one value per value of chatters"),
+    ("people_long", _emotes(lambda s: s["emote_people"].append(0)), "emote_people: must hold one value per value"),
+    ("tops_short", _emotes(lambda s: s["top_emotes"].pop()), "top_emotes: must hold one value per value of chatters"),
+    ("people_not_a_list", _emotes(lambda s: s.update(emote_people={})), "emote_people: must be a JSON array"),
+    # names: exactly the top emotes, once each
+    ("name_missing", _emotes(lambda s: s.update(emote_names=[])), "emote_names: must name each emote ID in top_emotes"),
+    (
+        "name_extra",
+        _emotes(lambda s: s["emote_names"].append({"id": "fake-lul", "name": "LUL"})),
+        "emote_names: must name each emote ID in top_emotes, and no other",
+    ),
+    ("name_twice", _emotes(lambda s: s["emote_names"].append({"id": "fake-kekw", "name": "KEKW"})), "names an emote ID twice"),
+    ("name_space", _emotes(lambda s: s["emote_names"][0].update(name="KE KW")), "emote_names[0].name"),
+    ("name_extra_key", _emotes(lambda s: s["emote_names"][0].update(url="x")), "emote_names[0]: missing keys"),
+]
+
+
+@pytest.mark.parametrize("mutate,message", [(c[1], c[2]) for c in EMOTE_CASES], ids=[c[0] for c in EMOTE_CASES])
+def test_emote_counts_reject(mutate, message):
+    with pytest.raises(ExportRejected) as err:
+        parse_export(_raw(mutate(_v4_dict())))
+    assert str(err.value).startswith("export.streams[0]")
+    assert message in str(err.value)
+    assert "KE KW" not in str(err.value) and "-bad id" not in str(err.value)  # values are never echoed
+
+
+def test_emote_names_identity_refused_still():
+    d = _v4_dict()
+    d["streams"][0]["emote_names"][0]["login"] = "x"
+    with pytest.raises(ExportRejected, match="identity field login"):
+        parse_export(_raw(d))

@@ -10,7 +10,7 @@ These formats cross the line:
 | Format | Direction | What it carries |
 |---|---|---|
 | `chatbrain-export/1` | server → PC | windows of chat around Moments and ordinary minutes |
-| `chatbrain-export/2`, `/3` | server or `export-vod` → PC | `/1` plus each stream's activity counts (`/2`), plus its viewer clip titles (`/3`) |
+| `chatbrain-export/2`, `/3`, `/4` | server or `export-vod` → PC | `/1` plus each stream's activity counts (`/2`), plus its viewer clip titles (`/3`), plus its emote counts per 10 s (`/4`) |
 | `chatbrain-window-list/1` | PC → server | the windows the PC holds: IDs and bounds, no text |
 | `chatbrain-deletion-check/1` | server → PC | which of those windows' messages still exist |
 
@@ -216,7 +216,7 @@ stream with a `clips` key is refused, and a `/3` stream without one is refused.
 At most 500 clips per stream. Nothing else about a clip is exported: never who made
 it, its slug, URL or thumbnail.
 
-`chatbrain export-vod` writes `/3` when it fetched the VOD live: it asks Twitch's GQL
+When `chatbrain export-vod` fetches the VOD live (it writes `/4` now, below), it asks Twitch's GQL
 for each clip's title, offset and view count, rewrites every `@name` in a title, in
 any script, to `@user`, rewrites chatters' names, twitch links and personal data as
 in Message above (a name becomes `someone`), drops a clip whose title is then empty,
@@ -225,11 +225,48 @@ viewed. A clip fetch that fails leaves the export without clips (an empty list),
 never failing it. `--no-clips` skips the lookup and writes `/2`. An offline export
 (`--from-json`) writes `/2`.
 
-On import, only a `/3` that is the newest export of its stream (the same rule as its
+On import, only a `/3` or `/4` that is the newest export of its stream (the same rule as its
 activity counts) replaces the stream's stored clip titles; a `/2` leaves them alone,
 so an offline re-export never wipes them. Titles are viewer text, so they keep chat
 text's limit: they expire 14 days after `ended_at`, or with the stream's counts if
 those go first, and a stream whose counts expired keeps none.
+
+## Emote counts per 10 s (format /4)
+
+`chatbrain-export/4` is `/3` with three more required keys in every stream. Everything
+else is exactly as in `/3`. A `/3` stream with any of them is refused, and a `/4` stream
+without all three is refused. `/1`, `/2` and `/3` files still parse; their streams have no
+emote counts.
+
+```json
+"chatters":     [3, 5, null, null, 0],
+"emote_people": [2, 0, null, null, 0],
+"top_emotes":   ["fake-kekw", null, null, null, null],
+"emote_names":  [{"id": "fake-kekw", "name": "KEKW"}]
+```
+
+| Field | Type | Rule |
+|---|---|---|
+| `emote_people` | array | As long as `chatters`. `null` exactly where `chatters` is `null`; elsewhere a whole number from 0 to that bin's `chatters`. |
+| `top_emotes` | array | As long as `chatters`. `null` where `chatters` is `null` and where `emote_people` is 0; elsewhere an emote ID (the ID rule above). |
+| `emote_names` | array | `{"id", "name"}` objects, as in a message's `emotes`: the name of each emote ID `top_emotes` uses, each once, and no other. |
+
+What a count means: `emote_people` is how many of the people chatting in that 10 s bin
+used at least one emote there, counted as `chatters` is (distinct posters, so one person
+posting the same emote 30 times counts once). `top_emotes` is the public emote ID the most
+of them used, ties to the lowest ID, so the same chat always exports the same file. Twitch
+emotes and the channel's 7TV, BTTV and FFZ emotes all count: `export-vod` tags those before
+counting. No text, speaker or per-user ID is exported, only counts and public emote IDs
+with their names. Missed chat stays missed: a `null` bin is never a 0.
+
+`chatbrain export-vod` writes `/4` when it fetched the VOD live (it then has the clip
+lookup too). `--no-clips` and an offline export (`--from-json`) still write `/2`, with
+neither clips nor emote counts: a `/4` with no clips would wipe the stream's stored clips.
+
+On import, a `/4` that is the newest export of its stream stores its emote counts with the
+activity counts, and they expire with them (30 days after the stream's start). A newer
+`/2` or `/3` keeps the stored emote counts only while its `chatters` are the same, since
+they were checked against those; otherwise they go.
 
 ## `chatbrain-window-list/1` (PC → server)
 

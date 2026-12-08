@@ -221,6 +221,11 @@ to private design notes that are not part of this repo.
    request to one of its marketplace sellers. `--show-suggestions` lets the page and `/api/v1`
    Studio bridge display stored teacher suggestions where no owner label or local model exists.
 
+   The same server serves Studio, the design lab's page, at `http://127.0.0.1:14612/studio`:
+   your streams and Moments from the store, and Ask through `/api/v1/ask`. Its built bundle
+   is committed in `src/chatbrain/page/studio/`, so it needs no Node; the lab refreshes it with
+   `npm run build:engine -- --out <this checkout>`, and `studio/BUILD.json` names the lab commit.
+
 8. Run the whole loop on made-up chat:
 
    ```
@@ -285,6 +290,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/manifest.py`: model files and manifests, retiring, which model answers each question, and stored predictions.
 - `src/chatbrain/page/shown.py`: what the page shows per question: the owner's latest label, else the answering model's prediction at or over its threshold, else "not sure" with a reason; the rung-0 backfill.
 - `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (stream-offset times; the world route is numbers and labels only, and the ask route's written answer can quote chat with speakers as `s1`…).
+- `src/chatbrain/page/studio.py`, `src/chatbrain/page/studio/`: Studio at `/studio`, from the design lab's built bundle committed here (`BUILD.json` names its lab commit), behind the page's Host check and headers.
 - `src/chatbrain/accounts/`, `src/chatbrain/page/account_api.py`: Twitch and Kick sign-in and the StreamPulse link, off unless `CHATBRAIN_ACCOUNTS=1`; see `docs/accounts.md`.
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.

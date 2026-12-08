@@ -60,7 +60,8 @@ now answers each question. scikit-learn loads only for this command.
 ``page [--host 127.0.0.1|localhost] [--port 14612] [--model NAME] [--cpu-captions]
 [--no-model]`` serves the local Moment page (``page.app``) on this PC only, until Ctrl+C.
 The page itself shows chat text while it lives, so it is for your own browser; the command
-prints only its address. Asking uses the local model (``--model``, default qwen3:8b, through
+prints only its address, and Studio's (``/studio``, the design lab's page, ``page.studio``).
+Asking uses the local model (``--model``, default qwen3:8b, through
 Ollama on 127.0.0.1:11434) to read questions and caption answers, and falls back to the keyword
 path when it can't run; ``--no-model`` keeps the keyword path alone, and ``--cpu-captions``
 keeps captions on while the model runs on the CPU. Building the page asks Ollama nothing; the
@@ -1939,6 +1940,10 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
         cpu_captions=args.cpu_captions, show_suggestions=show_sug, ask_mode=ask_mode,
     )  # fmt: skip
     print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
+    from .page import studio as page_studio
+
+    if page_studio.built():
+        print(f"studio: http://{args.host}:{args.port}/studio")
     if not show_sug:
         with store.lock:
             n_sug = store.conn.execute("SELECT COUNT(*) FROM suggestions WHERE error IS NULL").fetchone()[0]

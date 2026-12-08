@@ -1,0 +1,6 @@
+# Studio's built bundle (page/studio/, written by the design lab's `npm run build:engine`):
+# minified assets stay byte for byte and out of diffs; its small text files keep LF.
+src/chatbrain/page/studio/assets/** -text -diff
+src/chatbrain/page/studio/*.html text eol=lf
+src/chatbrain/page/studio/*.json text eol=lf
+src/chatbrain/page/studio/*.svg text eol=lf

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from datetime import timedelta
@@ -581,3 +582,51 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             nr.close()
     finally:
         store.close()
+
+
+# --- Emote counts per 10 s (format /4; combined graph ENGINE.md section 1) ----------------------
+
+
+def _with_emote_counts(a, tops=("fake-kekw", "fake-heron31laugh")):
+    """``a`` with made-up emote counts: a third of its people (null where its bins are), top emotes taking turns."""
+    from chatbrain.export_format import Emote
+
+    people = tuple(None if c is None else c // 3 for c in a.chatters)
+    top = tuple(None if n is None or n == 0 else tops[i % len(tops)] for i, n in enumerate(people))
+    names = tuple(Emote(t, {"fake-kekw": "KEKW"}.get(t, "Heron31Laugh")) for t in sorted(set(tops)))
+    return dataclasses.replace(a, emote_people=people, top_emotes=top, emote_names=names)
+
+
+def test_world_carries_emote_counts_next_to_bins(world):
+    c = pagekit.client(world)
+    before = c.get("/api/v1/world").json()
+    for s in before["streams"]:  # made-up /2 streams: counts, but no emote counts
+        assert s["people"]["emote_bins"] is None and s["people"]["top_emotes"] is None
+
+    a = _with_emote_counts(pagekit.activity_line(world, world.new, gaps=((4, 3),)))
+    assert pagekit.store_activity(world.store, a) == "written"
+    w = c.get("/api/v1/world").json()
+    assert w["rev"] != before["rev"]  # same number of lines, newer counts: Studio reads again
+    s = next(s for s in w["streams"] if s["stream_id"] == world.new)
+    p = s["people"]
+    assert p["bins"] == list(a.chatters)
+    assert p["emote_bins"] == list(a.emote_people) and p["top_emotes"] == list(a.top_emotes)
+    assert len(p["emote_bins"]) == len(p["top_emotes"]) == len(p["bins"])
+    # missed chat stays missed, in both
+    assert [i for i, b in enumerate(p["bins"]) if b is None] == [4, 5, 6]
+    assert p["emote_bins"][4:7] == [None] * 3 and p["top_emotes"][4:7] == [None] * 3
+    assert all(e <= b for e, b in zip(p["emote_bins"], p["bins"]) if b is not None)
+    # each top emote comes with its name and picture, a name only the export knew included
+    assert w["emotes"]["fake-kekw"]["name"] == "KEKW"
+    assert w["emotes"]["fake-heron31laugh"] == {"name": "Heron31Laugh", "url": None}  # made-up: no picture
+    assert not keys(w) & set(NEVER)
+    other = next(s for s in w["streams"] if s["stream_id"] != world.new)
+    assert other["people"]["emote_bins"] is None and other["people"]["top_emotes"] is None
+
+
+def test_world_emote_counts_go_with_the_counts(world):
+    a = _with_emote_counts(pagekit.activity_line(world, world.new))
+    pagekit.store_activity(world.store, a)
+    pagekit.clear_activity(world.store)
+    s = next(s for s in pagekit.client(world).get("/api/v1/world").json()["streams"] if s["stream_id"] == world.new)
+    assert s["people"] is None  # no counts: no emote counts either

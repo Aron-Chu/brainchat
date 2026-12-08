@@ -522,11 +522,12 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "picks",
-        help="ReplayForge picks: preview, send, results, status, channel NAME on|off, channels, link, unlink"
+        help="ReplayForge picks: preview, send, results, status, channel NAME on|off, channels,"
+        " flagged NAME on|off (raided and bot-heavy Moments in), link, unlink"
         f" (send, results and link need {picks_replayforge.API_ENV})",
     )
     p.add_argument("action", choices=picks_commands.ACTIONS)
-    p.add_argument("target", nargs="*", metavar="ARG", help="for channel: a channel login, then on or off")
+    p.add_argument("target", nargs="*", metavar="ARG", help="for channel and flagged: a channel login, then on or off")
     p.add_argument("--vod", metavar="ID", help="preview: only this VOD")
     p.add_argument("--now", type=_aware_datetime, metavar="ISO", help="clock for this run, with an explicit offset")
     p.set_defaults(command=_picks)

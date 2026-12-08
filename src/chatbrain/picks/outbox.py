@@ -8,6 +8,8 @@ Tables (created here, on first use, so a store without picks holds none of them)
 - ``pick_channels``: the owner's per-channel switch (D3). Off unless marked; nothing is
   planned or sent for a channel that isn't marked. ``rf_check`` is ReplayForge's word on the
   channel (below), reset whenever the channel is marked or BrainChat links again.
+- ``pick_flagged``: channels whose raided and bot-heavy Moments may be picks (decision 5:
+  they're left out unless the owner lets them in); a row is the switch on.
 - ``pick_outbox``: one row per pick, its body frozen when the VOD is planned (ranked once).
   The body is stored without ``source.started_at`` (see ``body.without_start``).
 - ``pick_feedback``: what the person did with each pick, from ReplayForge's results feed,
@@ -83,6 +85,10 @@ CREATE TABLE IF NOT EXISTS pick_channels (
     changed_at TEXT NOT NULL,
     rf_check   TEXT NOT NULL DEFAULT 'unconfirmed' CHECK (rf_check IN ('unconfirmed', 'confirmed', 'refused'))
 );
+CREATE TABLE IF NOT EXISTS pick_flagged (
+    channel    TEXT PRIMARY KEY,
+    changed_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pick_outbox (
     pick_id         TEXT PRIMARY KEY,
     vod_id          TEXT NOT NULL REFERENCES pick_vods (vod_id),
@@ -154,6 +160,22 @@ def set_channel(store: Store, channel: str, on: bool, now: datetime) -> None:
             " rf_check = 'unconfirmed'",
             (channel, int(on), iso(now)),
         )
+
+
+def set_flagged(store: Store, channel: str, on: bool, now: datetime) -> None:
+    """Let a channel's raided and bot-heavy Moments be picks, or leave them out again (the
+    default). Applies to VODs planned from now on: a planned VOD is ranked once."""
+    with store.transaction() as c:
+        if on:
+            c.execute("INSERT OR REPLACE INTO pick_flagged (channel, changed_at) VALUES (?, ?)", (channel, iso(now)))
+        else:
+            c.execute("DELETE FROM pick_flagged WHERE channel = ?", (channel,))
+
+
+def flagged_in(store: Store) -> frozenset[str]:
+    """The channels whose raided and bot-heavy Moments may be picks."""
+    with store.lock:
+        return frozenset(r[0] for r in store.conn.execute("SELECT channel FROM pick_flagged"))
 
 
 @dataclass(frozen=True)
@@ -312,6 +334,7 @@ def plan_due(
 ) -> PlanReport:
     """Plan every due VOD once: wait 1 h after it appeared, give up 14 days after."""
     rep = PlanReport()
+    keep_flagged = flagged_in(store)
     for row in vod_rows(store):
         if only_vod is not None and row.vod_id != only_vod:
             continue
@@ -356,7 +379,8 @@ def plan_due(
         if now < row.appeared_at + DUE_AFTER:
             rep.waiting["under_1_hour"] += 1
             continue
-        p = planner.plan(store, scheme, models_dir, row.vod, now, brainchat_version=version)
+        p = planner.plan(store, scheme, models_dir, row.vod, now, brainchat_version=version,
+                         keep_flagged=row.channel in keep_flagged)  # fmt: skip
         if not p.scored:
             rep.waiting["not_scored"] += 1
             continue

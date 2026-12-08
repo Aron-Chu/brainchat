@@ -9,6 +9,8 @@
   ReplayForge knows whether a channel belongs to the linked workspace, so a switched-on
   channel's first pick goes alone, and the rest go once ReplayForge accepts it; a gate refusal
   holds the channel until it is switched on again (``outbox``'s channel check).
+- ``flagged NAME on|off``: lets the channel's raided and bot-heavy Moments be picks (off by
+  default: ``crowd`` flags them and they're left out, counted as ``raid`` and ``bot_heavy``).
 - ``link`` trades a one-time code from ReplayForge's Settings for a token; ``unlink`` forgets it.
 - ``status``: counts, the link's state, and a warning a week before the link ends.
 
@@ -37,7 +39,7 @@ from ..store import Store
 from . import outbox
 from .replayforge import API_ENV, SCOPES, CredentialLink, Link, LinkError, LinkStore, ReplayForge
 
-ACTIONS = ("preview", "send", "results", "status", "channel", "channels", "link", "unlink")
+ACTIONS = ("preview", "send", "results", "status", "channel", "channels", "flagged", "link", "unlink")
 _CHECK = {
     "unconfirmed": "not confirmed yet (its first pick goes alone)",
     "confirmed": "confirmed (it accepted a pick)",
@@ -46,6 +48,10 @@ _CHECK = {
 _REFUSED_HINT = (
     "picks: ReplayForge refused {n} channel(s): add the channel to your ReplayForge workspace (or clear"
     " its hold), then run `chatbrain picks channel NAME on` again"
+)
+_FLAGGED_HINT = (
+    "picks: raided and bot-heavy Moments are left out by default; `chatbrain picks flagged NAME on` lets"
+    " a channel's in"
 )
 _CHANNEL = re.compile(r"[a-z0-9_]{1,25}")
 _CODE = re.compile(r"[A-Za-z0-9-]{4,64}")
@@ -77,22 +83,32 @@ def _counts(c: Counter[str]) -> str:
     return ", ".join(f"{n} {k}" for k, n in sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"
 
 
+def _left_out(skipped: Counter[str]) -> None:
+    if skipped:
+        print(f"picks: Moments left out: {_counts(skipped)}")
+    if skipped["raid"] or skipped["bot_heavy"]:
+        print(_FLAGGED_HINT)
+
+
 def run(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
     outbox.ensure(store)
     action = args.action
     extra = list(getattr(args, "target", None) or [])
     links: LinkStore = getattr(args, "link_store", None) or CredentialLink()
-    if action != "channel" and extra:
+    if action not in ("channel", "flagged") and extra:
         print(f"picks {action}: takes no NAME")
         return 2
-    if action == "channel":
-        return _channel(store, now, extra)
+    if action in ("channel", "flagged"):
+        return _channel(store, now, extra, action)
     if action == "channels":
         chs = outbox.channels(store)
+        flagged = outbox.flagged_in(store)
         for ch in chs:
             word = f"; ReplayForge: {_CHECK[ch.rf_check]}" if ch.on else ""
+            word += "; raided and bot-heavy Moments in" if ch.name in flagged else ""
             print(f"  {ch.name}: {'on' if ch.on else 'off'} since {ch.changed_at:%Y-%m-%d %H:%M} UTC{word}")
         print(f"picks: {sum(ch.on for ch in chs)} channel(s) on; every other channel is off")
+        print(f"picks: {len(flagged)} channel(s) let raided and bot-heavy Moments in; every other leaves them out")
         return 0
     if action == "status":
         return _status(store, now, links)
@@ -126,10 +142,16 @@ def run(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> in
         return _send(store, data, now, rf) if action == "send" else _results(store, now, rf)
 
 
-def _channel(store: Store, now: datetime, extra: list[str]) -> int:
+def _channel(store: Store, now: datetime, extra: list[str], action: str) -> int:
     if len(extra) != 2 or extra[1] not in ("on", "off") or not _CHANNEL.fullmatch(extra[0]):
-        print("picks channel: give a lowercase channel login and on or off")
+        print(f"picks {action}: give a lowercase channel login and on or off")
         return 2
+    if action == "flagged":
+        on = extra[1] == "on"
+        outbox.set_flagged(store, extra[0], on, now)
+        word = "may be picks" if on else "are left out (the default)"
+        print(f"picks: the channel's raided and bot-heavy Moments {word}; VODs already planned keep their picks")
+        return 0
     outbox.set_channel(store, extra[0], extra[1] == "on", now)
     if extra[1] == "off":
         print("picks: channel off")
@@ -175,8 +197,7 @@ def _preview(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         print(f"picks: {found} new VOD(s) found")
     if rep.waiting:
         print(f"picks: VODs not ready: {_counts(rep.waiting)}")
-    if rep.skipped:
-        print(f"picks: Moments left out: {_counts(rep.skipped)}")
+    _left_out(rep.skipped)
     return 0
 
 
@@ -191,8 +212,7 @@ def _send(store: Store, data: Path, now: datetime, rf: ReplayForge) -> int:
     print(f"picks: planned {planned.planned_picks} pick(s) from {planned.planned_vods} VOD(s)")
     if planned.waiting:
         print(f"picks: VODs not ready: {_counts(planned.waiting)}")
-    if planned.skipped:
-        print(f"picks: Moments left out: {_counts(planned.skipped)}")
+    _left_out(planned.skipped)
     print(
         f"picks: {rep.requests} request(s); accepted {_counts(rep.accepted)}"
         f" ({rep.duplicates} already there); refused {_counts(rep.refused)}; {rep.retrying} to retry later"

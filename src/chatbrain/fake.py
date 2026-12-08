@@ -45,6 +45,14 @@ repeated-emotes Moment, a back-and-forth, two critical turns, a shocked Moment a
 unclear one, plus two ordinary windows. Its lines come from the same templates, in
 fixed amounts per window (``SHOWCASE``), and its answers are fixed per window, so
 ``truth`` reads them back from the window IDs (``fake<seed>-show<NN>``) too.
+
+Families (brainstorm item 8): ``make_families`` gives one stream on ``fakechan14`` of hard
+Moments, seeded per window: a raid burst (10-30 new speakers arriving within 20 s with one
+raid line or the ``TwitchRaid`` emote), bot timers and command replies (``!commands``, a bot
+answering within 2 s, one timer line 2-3 times), and a hype burst as the control (a raid's
+shape with no raid in it, plus ``!clip``). Answers are fixed per family (``FAMILIES``), so
+``truth`` reads them from the window IDs (``fake<seed>-<tag><NN>``), and ``crowd_truth``
+gives what ``crowd.count`` should flag.
 """
 
 from __future__ import annotations
@@ -297,6 +305,42 @@ SHOWCASE: tuple[_Show, ...] = (
 )  # fmt: skip
 _SHOW_ID = re.compile(r"fake[0-9]+-show([0-9]{2})")
 
+FAMILY_CHANNEL = "fakechan14"  # fakechan13 is the showcase's
+FAMILY_END_BEFORE_NOW = timedelta(hours=3)
+FAMILY_GAP_MINUTES = 10  # between two family Moments, so their spans never overlap
+RAID_EMOTE = Emote("fake-twitchraid", "TwitchRaid")
+RAID_LINES = ("TwitchRaid RAID HYPE TwitchRaid", "TwitchRaid TwitchRaid TwitchRaid", "RAID RAID RAID", "TwitchRaid")
+RAID_GREETINGS = ("welcome raiders", "hi raiders", "welcome in")
+COMMAND_REPLIES = {
+    "!discord": "{m} the discord is in the panels below",
+    "!uptime": "{m} the stream has been live for 3 hours",
+    "!socials": "{m} every social is linked in the panels",
+    "!join": "{m} you joined the giveaway",
+    "!points": "{m} you have 1200 points",
+    "!followage": "{m} you have followed for a while",
+}
+TIMER_LINES = (
+    "remember to follow so you never miss a stream",
+    "join the made-up community discord between streams",
+    "thank you all for the support this stream",
+)
+HYPE_LINES = ("LETS GO", "LETS GO PogChamp", "PogChamp", "GG")
+
+
+@dataclass(frozen=True)
+class _Family:
+    tag: str  # window IDs are fake<seed>-<tag><NN>
+    plan: _Plan
+    flag: str | None  # what crowd.count says: "raid", "bot_heavy" or None
+
+
+FAMILIES: dict[str, _Family] = {
+    "raid_burst": _Family("raid", _show(("other",), "chat_itself", "supportive", "playful"), "raid"),
+    "bot_timers": _Family("bots", _show(("chatting_as_usual",), "unclear", "neutral", "no_clear_tone"), "bot_heavy"),
+    "hype_burst": _Family("hype", _show(("cheering",), "streamer", "supportive", "playful"), None),
+}  # fmt: skip
+_FAMILY_ID = re.compile(r"fake[0-9]+-(raid|bots|hype)[0-9]{2}")
+
 
 def make_export(
     seed: int, n_moment: int, n_ordinary: int, now: datetime, channels: int = 12, *, activity: bool = True
@@ -490,6 +534,65 @@ def make_showcase(seed: int, now: datetime) -> bytes:
     return dump_export(Export(format=EXPORT_FORMAT, exported_at=now, source="vod", windows=tuple(windows)))
 
 
+def make_families(seed: int, now: datetime, per_family: int = 2) -> bytes:
+    """A made-up ``chatbrain-export/1`` file with one stream of hard families (``FAMILIES``).
+
+    The stream is on ``fakechan14`` and ends ``FAMILY_END_BEFORE_NOW`` before ``now`` (on a
+    whole minute); each family has ``per_family`` Moments, ``FAMILY_GAP_MINUTES`` apart, and
+    the stream starts and ends that far from the first and last. Window IDs are
+    ``fake<seed>-<tag><NN>``, so ``truth`` reads their answers back and ``crowd_truth`` their
+    flags. Every window gets its marker line. The same arguments give the same bytes.
+    """
+    iso(now)  # refuses a naive datetime
+    if not 1 <= per_family <= 99:
+        raise ValueError("per_family must be 1..99")
+    n = per_family * len(FAMILIES)
+    stream_end = now.replace(second=0, microsecond=0) - FAMILY_END_BEFORE_NOW
+    stream_start = stream_end - timedelta(minutes=FAMILY_GAP_MINUTES * (n + 1))
+    windows = []
+    slots = [(fam, k) for fam in FAMILIES.values() for k in range(1, per_family + 1)]
+    for i, (fam, k) in enumerate(slots, start=1):
+        window_id = f"fake{seed}-{fam.tag}{k:02d}"
+        anchor = stream_start + timedelta(minutes=FAMILY_GAP_MINUTES * i)
+        windows.append(
+            Window(
+                window_id=window_id,
+                channel=FAMILY_CHANNEL,
+                stream_id=f"fake{seed}-c14-fam",
+                anchor_kind="moment",
+                anchor_at=anchor,
+                start_at=anchor - timedelta(seconds=30),
+                end_at=anchor + timedelta(seconds=90),
+                language="en",
+                text_expires_at=stream_end + TEXT_LIFETIME,
+                messages=_family_messages(window_id, fam),
+            )
+        )
+    return dump_export(Export(format=EXPORT_FORMAT, exported_at=now, source="vod", windows=tuple(windows)))
+
+
+def crowd_truth(export_raw: bytes) -> dict[str, str | None]:
+    """What ``crowd.count`` says per made-up window: ``raid``, ``bot_heavy`` or None.
+
+    A family window carries its family's flag; every other made-up window is None (its
+    templates hold no command and no raid). Refuses a real-looking export, like ``truth``.
+    """
+    export = parse_export(export_raw)
+    out: dict[str, str | None] = {}
+    for w in export.windows:
+        if not _FAKE_CHANNEL.fullmatch(w.channel):
+            raise ValueError("crowd_truth() only reads made-up exports (fakechanNN channels)")
+        fam = _family_entry(w.window_id, w.anchor_kind)
+        out[w.window_id] = None if fam is None else fam.flag
+    return out
+
+
+def family_of(window_id: str) -> str | None:
+    """The family name (a ``FAMILIES`` key) of a family window ID, else None."""
+    found = _FAMILY_ID.fullmatch(window_id)
+    return None if found is None else next(k for k, f in FAMILIES.items() if f.tag == found.group(1))
+
+
 # --- internals ---------------------------------------------------------------------------
 
 
@@ -507,6 +610,9 @@ def _plan(window_id: str, anchor_kind: str) -> _Plan:
     show = _showcase_entry(window_id, anchor_kind)
     if show is not None:
         return show.plan
+    fam = _family_entry(window_id, anchor_kind)
+    if fam is not None:
+        return fam.plan
     r = _rng("truth", window_id, anchor_kind)
     if anchor_kind == "ordinary" and r.random() < QUIET_SHARE:
         return _Plan(("chatting_as_usual",), "unclear", "neutral", "no_clear_tone", quiet_size=r.randint(0, 1))
@@ -601,6 +707,111 @@ def _show_messages(window_id: str, show: _Show) -> tuple[Message, ...]:
             text = template.replace("{m}", "@" + (r.choice(others) if others else "user"))
         emotes = tuple(_EMOTES[t] for t in text.split(" ") if t in _EMOTES)
         messages.append(Message(f"{window_id}-m{len(messages) + 1:03d}", rel_ms, speaker, text, emotes))
+    return tuple(messages)
+
+
+def _family_entry(window_id: str, anchor_kind: str) -> _Family | None:
+    name = family_of(window_id)
+    return None if name is None or anchor_kind != "moment" else FAMILIES[name]
+
+
+# A family draft: (rel_ms, poster, template, the poster "{m}" names or None). Poster 0 is a
+# regular who posts before any burst, and posts the marker line.
+_Draft = tuple[int, int, str, int | None]
+
+
+def _plain(lines: Iterable[str]) -> tuple[str, ...]:
+    return tuple(t for t in lines if "{m}" not in t)
+
+
+def _raid_drafts(r: random.Random) -> list[_Draft]:
+    """3-5 regulars chat before the raid and greet it after; 10-30 raiders arrive within 20 s
+    with one raid line (or emote), some say it again or say hi."""
+    regulars = r.randint(3, 5)
+    d: list[_Draft] = []
+    for p in range(regulars):
+        d.append((r.randrange(0, 25_000), p, r.choice(_plain(DOING_LINES["chatting_as_usual"])), None))
+        if r.random() < 0.6:
+            d.append((r.randrange(55_000, 120_000), p, r.choice(RAID_GREETINGS), None))
+    burst, line = 30_000 + r.randrange(0, 3_000), r.choice(RAID_LINES)
+    for p in range(regulars, regulars + r.randint(10, 30)):
+        t = burst + r.randrange(0, 20_000)
+        d.append((t, p, line, None))
+        if r.random() < 0.3:
+            d.append((t + r.randrange(5_000, 30_000), p, line, None))
+        if r.random() < 0.2:
+            d.append((t + r.randrange(5_000, 30_000), p, r.choice(("HeyGuys", "hi chat")), None))
+    return d
+
+
+def _bot_drafts(r: random.Random) -> list[_Draft]:
+    """2-3 people chat; 10-20 viewers type 1-2 ``!commands`` each, a bot answers within 2 s
+    (the first two always, then 85%), and a timer line goes 2-3 times (the same bot's, or a
+    second bot's)."""
+    people = r.randint(2, 3)
+    d: list[_Draft] = []
+    for p in range(people):
+        for _ in range(r.randint(1, 2)):
+            d.append((r.randrange(0, 115_000), p, r.choice(_plain(DOING_LINES["chatting_as_usual"])), None))
+    bot = people
+    timer_bot = people + 1 if r.random() < 0.5 else bot
+    replies = 0
+    for p in range(people + 2, people + 2 + r.randint(10, 20)):
+        for _ in range(r.randint(1, 2)):
+            t, cmd = r.randrange(0, 115_000), r.choice(sorted(COMMAND_REPLIES))
+            d.append((t, p, cmd, None))
+            if replies < 2 or r.random() < 0.85:
+                d.append((t + r.randrange(300, 2_000), bot, COMMAND_REPLIES[cmd], p))
+                replies += 1
+    timer = r.choice(TIMER_LINES)
+    for j in range(r.randint(2, 3)):
+        d.append((40_000 * j + r.randrange(0, 35_000), timer_bot, timer, None))
+    return d
+
+
+def _hype_drafts(r: random.Random) -> list[_Draft]:
+    """The control: 4-6 regulars cheer; 10-25 lurkers each post one hype line within 20 s
+    (a raid's shape, with no raid in it); a regular or two type ``!clip``, maybe one
+    ``!uptime`` gets a bot's answer."""
+    regulars = r.randint(4, 6)
+    cheers = _plain(DOING_LINES["cheering"] + AIMED_LINES["streamer"])
+    d: list[_Draft] = []
+    for p in range(regulars):
+        d.append((r.randrange(0, 25_000), p, r.choice(cheers), None))
+        for _ in range(r.randint(1, 2)):
+            d.append((r.randrange(0, 120_000), p, r.choice(cheers), None))
+    burst, line = 30_000 + r.randrange(0, 3_000), r.choice(HYPE_LINES)
+    for p in range(regulars, regulars + r.randint(10, 25)):
+        d.append((burst + r.randrange(0, 20_000), p, line, None))
+    for p in range(1, r.randint(2, 3)):
+        d.append((burst + r.randrange(0, 10_000), p, "!clip", None))
+    if r.random() < 0.5:
+        t, bot = r.randrange(40_000, 100_000), regulars + 25
+        d.append((t, 0, "!uptime", None))
+        d.append((t + r.randrange(300, 2_000), bot, COMMAND_REPLIES["!uptime"], 0))
+    return d
+
+
+_FAMILY_DRAFTS = {"raid": _raid_drafts, "bots": _bot_drafts, "hype": _hype_drafts}
+_FAMILY_EMOTES = {**_EMOTES, RAID_EMOTE.name: RAID_EMOTE}
+
+
+def _family_messages(window_id: str, fam: _Family) -> tuple[Message, ...]:
+    """A family window's lines: its drafts in time order plus the marker line from poster 0;
+    speakers numbered by first post, ``{m}`` as ``@s<N>`` of the poster it names."""
+    made = _FAMILY_DRAFTS[fam.tag](_rng("family", window_id))
+    drafts = [(t, j, p, text, m) for j, (t, p, text, m) in enumerate(made)]
+    rm = _rng("marker", window_id)
+    drafts.append((rm.randrange(0, 120_000), len(drafts), 0, marker(window_id), None))
+    drafts.sort(key=lambda x: (x[0], x[1]))
+    numbers: dict[int, str] = {}  # poster -> "s<N>" by first post
+    for _t, _j, p, _text, _m in drafts:
+        numbers.setdefault(p, f"s{len(numbers) + 1}")
+    messages = []
+    for t, _j, p, template, m in drafts:
+        text = template if m is None else template.replace("{m}", "@" + numbers[m])
+        emotes = tuple(_FAMILY_EMOTES[x] for x in text.split(" ") if x in _FAMILY_EMOTES)
+        messages.append(Message(f"{window_id}-m{len(messages) + 1:03d}", t, numbers[p], text, emotes))
     return tuple(messages)
 
 

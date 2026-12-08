@@ -152,6 +152,39 @@ def test_truth_refuses_a_real_looking_export():
     raw = fake.make_export(7, 4, 1, NOW).replace(b"fakechan", b"realchan")
     with pytest.raises(ValueError):
         fake.truth(raw)
+    with pytest.raises(ValueError):
+        fake.crowd_truth(raw)
+
+
+def test_families_are_made_up_deterministic_and_have_fixed_truth():
+    raw = fake.make_families(4, NOW, per_family=2)
+    assert raw == fake.make_families(4, NOW, per_family=2) and raw != fake.make_families(5, NOW, per_family=2)
+    e = parse_export(raw)
+    assert e.format == EXPORT_FORMAT and len(e.windows) == 2 * len(fake.FAMILIES)
+    assert {(w.channel, w.stream_id) for w in e.windows} == {(fake.FAMILY_CHANNEL, "fake4-c14-fam")}
+    assert max(w.end_at for w in e.windows) < NOW - fake.FAMILY_END_BEFORE_NOW
+    others = {w.window_id for raw2 in (fake.make_export(4, 40, 10, NOW), fake.make_showcase(4, NOW))
+              for w in parse_export(raw2).windows}  # fmt: skip
+    assert not {w.window_id for w in e.windows} & others  # one store can hold all three
+    t, flags = fake.truth(raw), fake.crowd_truth(raw)
+    q = {x.key: x for x in scheme.load().questions}
+    for w in e.windows:
+        name = fake.family_of(w.window_id)
+        assert w.anchor_kind == "moment" and t[w.window_id] == fake.FAMILIES[name].plan.answers()
+        assert flags[w.window_id] == fake.FAMILIES[name].flag
+        answers = t[w.window_id]
+        assert set(answers["doing"]) <= set(q["doing"].values) and answers["aimed_at"] in q["aimed_at"].values
+        assert fake.marker(w.window_id) in {m.text for m in w.messages}
+        order = list(dict.fromkeys(m.speaker for m in w.messages))
+        assert order == [f"s{i}" for i in range(1, len(order) + 1)]
+        for m in w.messages:
+            for em in m.emotes:
+                assert em.id == "fake-" + em.name.lower() and em.name in m.text.split()
+            for mention in re.findall(r"@(\w+)", m.text):
+                assert re.fullmatch(r"s[1-9]\d*", mention)
+    assert fake.family_of("fake4-w0001") is None and fake.family_of("fake4-show01") is None
+    with pytest.raises(ValueError):
+        fake.make_families(4, NOW, per_family=0)
 
 
 def test_make_deletion_check():

@@ -3,10 +3,12 @@
 Ranked once, after the whole stream is scored: chat reacting (any doing besides chatting
 as usual) first, then chat's pace against its usual, then posters, then messages, then the
 earlier Moment. A Moment whose span overlaps a better one's is dropped, and so are
-Moments in a muted part of the VOD, outside it, or matching a skip rule (``SKIP``).
+Moments in a muted part of the VOD, outside it, or matching a skip rule (``SKIP``), and
+raided or bot-heavy Moments (``crowd``) unless the channel lets them in (``keep_flagged``).
 ``of`` is the number of Moments left; the best ``SEND_PER_VOD`` go out.
 
-Reads message times (``rel_ms``) and counts only, never message text.
+Reads message times (``rel_ms``) and counts only, never message text: ``crowd.count`` reads
+a window's lines and gives back numbers.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .. import paths
+from .. import crowd, paths
 from ..export_format import WINDOW_MS
 from ..page import activity
 from ..page.shown import shown as shown_answers
@@ -96,8 +98,11 @@ def plan(
     *,
     brainchat_version: str,
     send: int = SEND_PER_VOD,
+    keep_flagged: bool = False,
 ) -> Planned:
-    """The VOD's best picks as bodies, or ``scored=False`` while a Moment still waits for a model."""
+    """The VOD's best picks as bodies, or ``scored=False`` while a Moment still waits for a model.
+
+    Raided and bot-heavy Moments are left out (``raid``, ``bot_heavy``) unless ``keep_flagged``."""
     skipped: Counter[str] = Counter()
     with store.lock:
         rows = store.conn.execute(
@@ -113,7 +118,7 @@ def plan(
     made_up_ok = bool(MADE_UP_CHANNEL.fullmatch(vod.channel))
     found: list[Candidate] = []
     for w in ids:
-        c, why_not = _candidate(store, scheme, vod, w, answers.get(w, {}), pace_of, made_up_ok)
+        c, why_not = _candidate(store, scheme, vod, w, answers.get(w, {}), pace_of, made_up_ok, keep_flagged)
         if c is None:
             skipped[why_not] += 1
         else:
@@ -161,6 +166,7 @@ def _candidate(
     answers: dict[str, Any],
     pace_of: Any,
     made_up_ok: bool,
+    keep_flagged: bool,
 ) -> tuple[Candidate | None, str]:
     w = store.window(window_id)
     with store.lock:
@@ -177,6 +183,9 @@ def _candidate(
         return None, "outside_vod"
     if vod.muted and overlaps_muted(start, end, vod.muted):
         return None, "muted"
+    flag = None if keep_flagged else crowd.count(store.messages(window_id)).flag
+    if flag is not None:
+        return None, flag
     feats = json.loads(frow[0]) if frow else {}
     r = pb.reading(
         scheme,

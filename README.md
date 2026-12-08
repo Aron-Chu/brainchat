@@ -105,6 +105,13 @@ to private design notes that are not part of this repo.
    counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
    `watch list` shows each run's result.
 
+   Picks leave out raided and bot-heavy Moments (counted as `raid` and `bot_heavy`). To let
+   one channel's back into its picks, or leave them out again:
+
+   ```
+   uv run chatbrain picks flagged <channel> on|off
+   ```
+
 4. Label Studio runs in Docker on `127.0.0.1:14610` only, with its files in
    `<data>/labelstudio`. Start Docker Desktop, then from this folder (with
    `CHATBRAIN_DATA` set):
@@ -267,6 +274,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/store.py`: the SQLite store (windows, text while it lives, and everything that outlives it).
 - `src/chatbrain/fake.py`: made-up exports, ground truth and deletion checks for tests and the demo.
 - `src/chatbrain/spread.py`: counted spread and participation (`Counts`), kept after the text expires.
+- `src/chatbrain/crowd.py`: a window's counted `bot_share` and `raid_suspect`, from its own lines, never stored; picks leave flagged Moments out.
 - `src/chatbrain/ingest.py`: import, deletion checks, the window list and the freshness gate.
 - `src/chatbrain/expiry.py`: text expiry in the store, the files and Label Studio (`TaskDeleter`).
 - `src/chatbrain/assign.py`: blind or suggested assignment, delayed repeats and rare-value picks.

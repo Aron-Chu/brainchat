@@ -131,7 +131,7 @@ class StreamPulse:
         if code == "twitch_sign_in_required":
             return ProviderError(
                 "failed",
-                "StreamPulse doesn't let an account that signs in with Twitch only link another app yet.",
+                "This StreamPulse account signs in with Twitch only, so link it with Twitch instead.",
             )
         if code == "device_linking_unavailable" or r.status_code == 404:
             return ProviderError("failed", "StreamPulse accounts aren't switched on there.")

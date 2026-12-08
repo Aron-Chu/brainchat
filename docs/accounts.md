@@ -43,7 +43,9 @@ public GQL reads.
   sync on, and elsewhere a revoke still shows only when the 30-day device token runs out.
 - **StreamPulse, Link with Twitch**: for a StreamPulse account that signs in with Twitch only.
   StreamPulse refuses the code above from such an account (`twitch_sign_in_required`), on purpose,
-  so BrainChat links through Twitch's own page, as StreamPulse's extension does.
+  so BrainChat links through Twitch's own page, as StreamPulse's extension does. StreamPulse says
+  so only on its own site, to the signed-in owner; BrainChat's poll just stays pending. So BrainChat
+  can't tell an email account from a Twitch one before linking, and offers both links.
   `chatbrain account link --twitch` (or `POST /api/v1/account/streampulse/twitch/start`, then
   `.../twitch/poll`) needs the running page, because Twitch returns there:
   1. BrainChat asks StreamPulse for a flow: `POST /v1/account/auth/twitch/start-device` with

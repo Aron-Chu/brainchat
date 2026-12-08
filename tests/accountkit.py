@@ -10,7 +10,7 @@ import base64
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 
@@ -32,7 +32,13 @@ SECRETS = (
     "made-up-device", "made-up-kick-access", "made-up-kick-refresh", "made-up-kick-code",
     "made-up-owner-secret", "made-up-polling", "made-up-sp-token", "made-up-sp-refresh",
     "made-up-sp-token-2", "made-up-sp-refresh-2", VIEWER_ID,
+    "made-up-flow-secret", "made-up-id-token", "made-up-sp-tw-token", "made-up-sp-tw-refresh", "fakechan98",
 )  # fmt: skip
+# Link with Twitch: Twitch's ID token (a JWT's shape), StreamPulse's flow secret, and the Twitch name
+# StreamPulse echoes back for display. None of them may be kept, logged or answered.
+ID_TOKEN = "made-up-header.made-up-id-token.made-up-signature"
+FLOW_SECRET = "made-up-flow-secret"
+TWITCH_NAME = "fakechan98"
 
 
 def form(request: httpx.Request) -> dict[str, str]:
@@ -72,6 +78,11 @@ class Fake:
         self.sp_live = {"made-up-sp-token"}  # device tokens StreamPulse still takes
         self.sp_check: int | str | None = None  # an outage on the check: a status, or "down"
         self.on_sp_check = lambda: None  # another process acting just before StreamPulse answers
+        self.tw_start: int | str | None = None  # a refusal at start: an error code, a status, or "down"
+        self.tw_finish: int | str | None = None  # the same, at finish
+        self.tw_redirect = sp_mod.TWITCH_RETURN  # where StreamPulse's brainchat surface sends Twitch back
+        self.tw_flows: list[str] = []  # flows StreamPulse started, in order
+        self.tw_spent: set[str] = set()
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -95,6 +106,8 @@ class Fake:
             ("POST", f"{SP_API}/v1/account/devices/refresh"): self._sp_refresh,
             ("POST", f"{SP_API}/v1/account/devices/disconnect"): lambda r: httpx.Response(204),
             ("POST", f"{SP_API}{sp_mod.CHECK_PATH}"): self._sp_check,
+            ("POST", f"{SP_API}{sp_mod.TWITCH_START_PATH}"): self._tw_start,
+            ("POST", f"{SP_API}{sp_mod.TWITCH_FINISH_PATH}"): self._tw_finish,
         }.get((request.method, where))
         if route is None:
             return httpx.Response(404, json={"error": "no such made-up route"})
@@ -222,6 +235,57 @@ class Fake:
         if request.headers.get("authorization", "").removeprefix("Bearer ") not in self.sp_live:
             return httpx.Response(401, json={"error": "unauthorized"})
         return httpx.Response(200, json={"syncEnabled": False, "retentionDays": 30})
+
+
+    # --- StreamPulse: Link with Twitch (its extension routes, on the brainchat surface) ---
+
+    @staticmethod
+    def _refusal(answer: int | str, request: httpx.Request) -> httpx.Response:
+        if answer == "down":
+            raise httpx.ConnectError("made-up outage", request=request)
+        if isinstance(answer, int):
+            return httpx.Response(answer, json={"error": "request_unavailable"} if answer >= 500 else {})
+        status = {"flow_invalid_or_expired": 401, "token_invalid": 401, "pilot_only": 403, "link_required": 403}
+        return httpx.Response(status.get(answer, 400), json={"error": answer})
+
+    def _tw_start(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers["content-type"] == "application/json"
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        assert "origin" not in request.headers  # a worker route: StreamPulse wants no Origin here
+        # StreamPulse refuses unknown fields: exactly these, with its own purpose and mode values.
+        assert json.loads(request.content) == {"surface": "brainchat", "purpose": "signin", "mode": "interactive"}
+        if self.tw_start is not None:
+            return self._refusal(self.tw_start, request)
+        flow_id = f"{len(self.tw_flows) + 1:032x}"
+        self.tw_flows.append(flow_id)
+        query = urlencode({
+            "client_id": "fakeclient02", "redirect_uri": self.tw_redirect, "response_type": "id_token",
+            "scope": "openid", "nonce": "made-up-nonce", "state": flow_id,
+            "claims": '{"id_token":{"preferred_username":null,"picture":null}}', "force_verify": "false",
+        })  # fmt: skip
+        return httpx.Response(201, json={
+            "flowId": flow_id, "flowSecret": FLOW_SECRET, "authorizeUrl": f"{sp_mod.TWITCH_AUTHORIZE}?{query}",
+            "expiresAt": "2026-12-06T12:03:00Z",
+        })  # fmt: skip
+
+    def _tw_finish(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert set(body) == {"flowId", "flowSecret", "idToken"} and "authorization" not in request.headers
+        assert "origin" not in request.headers
+        if self.tw_finish is not None:
+            return self._refusal(self.tw_finish, request)
+        if body["flowId"] not in self.tw_flows or body["flowId"] in self.tw_spent or body["flowSecret"] != FLOW_SECRET:
+            return httpx.Response(401, json={"error": "flow_invalid_or_expired"})
+        self.tw_spent.add(body["flowId"])  # spent whatever the token, as StreamPulse does
+        if body["idToken"] != ID_TOKEN:
+            return httpx.Response(401, json={"error": "token_invalid"})
+        self.sp_live = {"made-up-sp-tw-token"}
+        return httpx.Response(200, json={
+            "state": "approved", "deviceId": "made-up-device-id", "accountId": "made-up-account-id",
+            "token": "made-up-sp-tw-token", "refreshToken": "made-up-sp-tw-refresh",
+            "expiresAt": "2027-01-05T12:00:00Z", "refreshExpiresAt": "2027-03-06T12:00:00Z",
+            "created": False, "profile": {"displayName": TWITCH_NAME, "picture": "https://fake.test/p.png"},
+        })  # fmt: skip
 
 
 def accounts(store, fake: Fake, clock: Clock | None = None, *, kick: str | None = "broker", sp: bool = True) -> Accounts:

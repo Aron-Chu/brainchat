@@ -523,6 +523,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "target", nargs="?", metavar="WHICH", help="twitch, kick or streampulse; for kick-secret: set or clear"
     )
+    p.add_argument(
+        "--twitch", action="store_true",
+        help="with link: link through Twitch's own page (a StreamPulse account that signs in with Twitch only)",
+    )  # fmt: skip
     p.set_defaults(command=_account)
 
     p = sub.add_parser(
@@ -2080,7 +2084,7 @@ def _account(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
     from .accounts import commands as account_commands
 
     _run_expiry(store, data, now, args.ls)
-    return account_commands.run(store, args.action, args.target)
+    return account_commands.run(store, args.action, args.target, twitch=args.twitch)
 
 
 def _key(args: argparse.Namespace) -> int:

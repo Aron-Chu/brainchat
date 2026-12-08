@@ -41,6 +41,39 @@ public GQL reads.
   link was ended on StreamPulse's site, so BrainChat drops the token and shows Not linked. An
   outage keeps the link. So does a 404: that route exists only where StreamPulse has history
   sync on, and elsewhere a revoke still shows only when the 30-day device token runs out.
+- **StreamPulse, Link with Twitch**: for a StreamPulse account that signs in with Twitch only.
+  StreamPulse refuses the code above from such an account (`twitch_sign_in_required`), on purpose,
+  so BrainChat links through Twitch's own page, as StreamPulse's extension does.
+  `chatbrain account link --twitch` (or `POST /api/v1/account/streampulse/twitch/start`, then
+  `.../twitch/poll`) needs the running page, because Twitch returns there:
+  1. BrainChat asks StreamPulse for a flow: `POST /v1/account/auth/twitch/start-device` with
+     `{"surface":"brainchat","purpose":"signin","mode":"interactive"}`. It gets back Twitch's
+     authorize URL, the flow ID, the flow secret and when the flow ends. BrainChat opens only
+     `https://id.twitch.tv/oauth2/authorize` with this flow as `state` and the return below.
+  2. Twitch (OpenID Connect, `response_type=id_token`) returns to
+     `http://127.0.0.1:14612/auth/streampulse/twitch` with `id_token` and `state` after the `#`,
+     which no server sees. That page's script (`page/static/twitch-return.js`) posts them to
+     `POST /api/v1/account/streampulse/twitch/finish` and wipes them from the address bar and
+     history.
+  3. BrainChat checks `state` against its one started flow, spends it, and sends
+     `POST /v1/account/auth/twitch/device` with `{flowId, flowSecret, idToken}`. It keeps the
+     device token pair from the reply exactly as the code link does. It drops the account ID, the
+     device ID and the Twitch name and picture StreamPulse sends back. Renewal, the hourly check
+     and unlinking are the same as for the code link.
+
+  Each way it can stop gets one sentence (the poll's `message`, and the return page):
+
+  | What happened | Poll state | What the viewer reads |
+  | --- | --- | --- |
+  | Declined on Twitch (`error=access_denied`) | `denied` | You declined on Twitch, so BrainChat isn't linked. |
+  | A `state` that isn't the started flow, or one already used | (refused; the started flow stays) | This Twitch sign-in wasn't started here, or was already used. Start again. |
+  | The flow ran out (BrainChat's clock, or StreamPulse's `flow_invalid_or_expired`) | `expired` | That Twitch sign-in ran out of time. Start again. |
+  | StreamPulse has no `brainchat` surface yet (`surface_unavailable`, or `invalid_request` from a StreamPulse that predates it) | `failed` | StreamPulse isn't set up to take a Twitch sign-in from BrainChat yet. |
+  | StreamPulse down (no answer, or a 5xx) | `failed` | StreamPulse couldn't be reached (…). / StreamPulse isn't answering right now. Try again in a few minutes. |
+
+  StreamPulse's other refusals (`pilot_only`, `link_required`, `token_invalid`,
+  `account_deleted`, `signup_unavailable`, a 404 when its Twitch sign-in is off, a 429) each have
+  a sentence of their own in `accounts/streampulse.py`.
 - `chatbrain account signout <twitch|kick|streampulse>` ends the token at the provider (best
   effort), forgets it, and deletes that sign-in's channels. `chatbrain account sync` re-reads now.
 
@@ -53,20 +86,32 @@ public GQL reads.
   user ID (the user ID is used for one request and dropped).
 - To Twitch: the client ID, the device code, the token. To Kick (or the broker): the client ID,
   the code, the PKCE verifier, the token (and the owner's secret only when there is no broker).
-  To StreamPulse: the label `BrainChat on this PC`, the polling secret, the device tokens. The
-  hourly check's reply (history sync on or off, retention days) is not read.
+  To StreamPulse: the label `BrainChat on this PC`, the polling secret, the device tokens; for
+  Link with Twitch, the flow ID and secret and Twitch's ID token (StreamPulse checks it; BrainChat
+  never keeps, logs or answers it, nor the flow secret). The hourly check's reply (history sync on
+  or off, retention days) is not read.
 - Never sent anywhere: chat, the followed channels (they stay on this PC; StreamPulse never sees
   them), any Twitch token to StreamPulse.
 
 ## Page routes (only with the flag)
 
 `GET /api/v1/account`, `GET /api/v1/me/channels`, `POST /api/v1/account/{twitch,streampulse}/{start,poll}`,
-`POST /api/v1/account/kick/start`, `GET /auth/kick/callback`, `POST /api/v1/account/sync`,
+`POST /api/v1/account/kick/start`, `GET /auth/kick/callback`,
+`POST /api/v1/account/streampulse/twitch/{start,poll,finish}`, `GET /auth/streampulse/twitch`,
+`POST /api/v1/account/sync`,
 `POST /api/v1/account/<twitch|kick|streampulse>/sign-out`. Every POST takes `application/json`
-only and sits behind the page's Host check and its refusal of posts from another site. No reply
-carries a token, a code to finish a sign-in, a login of the viewer or an ID.
+only (256 bytes at most; the Twitch finish, 8 KB) and sits behind the page's Host check and its
+refusal of posts from another site. No reply carries a token, a code to finish a sign-in, a login
+of the viewer or an ID.
 
 `/api/v1/me/channels` answers `{version, order, signed_in, synced_at, channels: [{channel,
 provider, rank, mine, followed, streams, last_started_at}]}`: the viewer's own channel first,
 then follows in Twitch's order, with BrainChat's own stream count and newest stream start for
 each Twitch channel. Home decides its final order from that.
+
+Link with Twitch for Studio's button: `POST .../streampulse/twitch/start` answers
+`{authorize_url, expires_in}` (seconds); open `authorize_url` in a new tab. Then poll
+`POST .../streampulse/twitch/poll` every 2 seconds: `{state}`, where `state` is `pending`,
+`linked`, `denied`, `expired`, `failed` or `none` (nothing started); `denied`, `expired` and
+`failed` carry `message`, one sentence to show as is. A start that StreamPulse refuses answers 502
+with `{error}`, the same sentence. The return tab tells the viewer itself.

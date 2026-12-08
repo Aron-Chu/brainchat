@@ -13,16 +13,21 @@ device token alone, so a link ended on StreamPulse's site shows as Not linked wi
 instead of when the 30-day device token runs out. No chat, no Twitch token and no followed channel
 ever goes to StreamPulse: the Twitch sign-in stays on this PC.
 
-Today StreamPulse refuses a link approved from an account that signs in with Twitch only
-(``twitch_sign_in_required``), and its accounts are off in production, so this waits on the
-owner's StreamPulse calls (see the connector plan).
+StreamPulse refuses the code from an account that signs in with Twitch only
+(``twitch_sign_in_required``), on purpose. Such an account links through Twitch's own page
+instead, as StreamPulse's extension does (``twitch_start`` and ``twitch_finish``): StreamPulse
+starts a sign-in flow for its ``brainchat`` surface, Twitch returns an ID token to the page on this
+PC (``TWITCH_RETURN``) in the address fragment, and BrainChat hands it to StreamPulse with the flow
+secret for the same device token pair. The ID token and the flow secret go to StreamPulse only and
+are never kept, logged or answered. StreamPulse's accounts are off in production for now.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from datetime import datetime
-from urllib.parse import urlsplit
+from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -35,6 +40,28 @@ LABEL = "BrainChat on this PC"
 # synced-history settings and changes nothing. It exists only where StreamPulse switches history
 # sync on (PULSE_ACCOUNT_HISTORY_SYNC_ENABLED), and answers 404 elsewhere.
 CHECK_PATH = "/v1/account/history/settings"
+
+# Link with Twitch: StreamPulse's extension routes, on its ``brainchat`` surface.
+TWITCH_START_PATH = "/v1/account/auth/twitch/start-device"
+TWITCH_FINISH_PATH = "/v1/account/auth/twitch/device"
+TWITCH_SURFACE = "brainchat"
+TWITCH_AUTHORIZE = "https://id.twitch.tv/oauth2/authorize"
+TWITCH_RETURN = "http://127.0.0.1:14612/auth/streampulse/twitch"  # StreamPulse's fixed redirect for the surface
+TWITCH_FLOW_FOR = timedelta(minutes=3)  # StreamPulse's extension flows last 3 minutes; used when the reply says nothing
+TWITCH_FLOW_MAX = timedelta(minutes=10)
+ID_TOKEN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")  # a JWT, as Twitch sends it
+ID_TOKEN_MAX = 4096
+FLOW_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
+TWITCH_REFUSED = {
+    "surface_unavailable": ("failed", "StreamPulse isn't set up to take a Twitch sign-in from BrainChat yet."),
+    "flow_invalid_or_expired": ("expired", "That Twitch sign-in ran out of time. Start again."),
+    "token_invalid": ("failed", "StreamPulse couldn't confirm the Twitch sign-in. Start again."),
+    "pilot_only": ("failed", "StreamPulse lets only invited Twitch accounts sign in for now."),
+    "link_required": ("failed", "This Twitch account isn't on a StreamPulse account yet: add Twitch to it on StreamPulse's site first."),
+    "account_deleted": ("failed", "That StreamPulse account was deleted."),
+    "signup_unavailable": ("failed", "StreamPulse isn't taking new accounts right now. Try again later."),
+}  # fmt: skip
+TWITCH_OUTAGE = "StreamPulse isn't answering right now. Try again in a few minutes."
 
 
 def origin_ok(url: str) -> bool:
@@ -56,6 +83,17 @@ class LinkStart:
     code: str
     approve_url: str
     interval: int
+
+
+@dataclass(frozen=True)
+class TwitchFlow:
+    """One started Link with Twitch, in memory only. ``flow_id`` comes back from Twitch as ``state``;
+    ``flow_secret`` never leaves this PC except to StreamPulse's finish route."""
+
+    flow_id: str = field(repr=False)
+    flow_secret: str = field(repr=False)
+    authorize_url: str = field(repr=False)
+    expires_at: datetime
 
 
 def _when(value: object) -> datetime | None:
@@ -140,6 +178,59 @@ class StreamPulse:
         if state == "denied":
             raise ProviderError("denied", "The link was declined on StreamPulse.")
         raise ProviderError("expired", "The link code expired. Start again.")
+
+    @staticmethod
+    def _twitch_refused(r: httpx.Response) -> ProviderError:
+        code = json_body(r).get("error")
+        if isinstance(code, str) and code in TWITCH_REFUSED:
+            return ProviderError(*TWITCH_REFUSED[code])
+        if r.status_code == 404:
+            return ProviderError("failed", "StreamPulse doesn't have Twitch sign-in switched on there.")
+        if r.status_code == 429:
+            return ProviderError("failed", "StreamPulse asked BrainChat to slow down. Try again in a minute.")
+        if r.status_code >= 500:
+            return ProviderError("failed", TWITCH_OUTAGE)
+        return ProviderError("failed", f"StreamPulse refused the Twitch sign-in (HTTP {r.status_code}).")
+
+    def twitch_start(self, now: datetime) -> TwitchFlow:
+        """Ask StreamPulse for a Twitch sign-in on BrainChat's surface: Twitch's page to open, and the
+        flow to keep until Twitch returns to ``TWITCH_RETURN``. Only Twitch's own HTTPS page, sending
+        the viewer back to this PC with this flow's ``state``, is taken."""
+        r = self._post(TWITCH_START_PATH, {"surface": TWITCH_SURFACE, "purpose": "signin", "mode": "interactive"})
+        if r.status_code == 400 and json_body(r).get("error") == "invalid_request":
+            # A StreamPulse from before the brainchat surface refuses the surface itself.
+            raise ProviderError(*TWITCH_REFUSED["surface_unavailable"])
+        if r.status_code != 201:
+            raise self._twitch_refused(r)
+        body = json_body(r)
+        flow_id, secret, url = body.get("flowId"), _token_text(body.get("flowSecret")), body.get("authorizeUrl")
+        if not isinstance(flow_id, str) or not FLOW_ID.fullmatch(flow_id) or secret is None or not isinstance(url, str):
+            raise ProviderError("failed", "StreamPulse's Twitch sign-in reply was missing a field.")
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        if (
+            f"{parts.scheme}://{parts.netloc}{parts.path}" != TWITCH_AUTHORIZE
+            or query.get("state") != [flow_id]
+            or query.get("redirect_uri") != [TWITCH_RETURN]
+            or query.get("response_type") != ["id_token"]
+        ):
+            raise ProviderError("failed", "StreamPulse's Twitch sign-in doesn't come back to BrainChat on this PC.")
+        expires = _when(body.get("expiresAt"))
+        if expires is None or expires.tzinfo is None:
+            expires = now + TWITCH_FLOW_FOR
+        return TwitchFlow(flow_id, secret, url, min(expires, now + TWITCH_FLOW_MAX))
+
+    def twitch_finish(self, flow: TwitchFlow, id_token: str) -> Tokens:
+        """Hand Twitch's ID token to StreamPulse with the flow secret, for a device token pair. The
+        flow is spent there whatever the answer. The reply's account, device and Twitch profile are
+        dropped."""
+        r = self._post(TWITCH_FINISH_PATH, {"flowId": flow.flow_id, "flowSecret": flow.flow_secret, "idToken": id_token})
+        if r.status_code != 200:
+            raise self._twitch_refused(r)
+        body = json_body(r)
+        if body.get("state", "approved") != "approved":
+            raise ProviderError("failed", "StreamPulse didn't approve the link.")
+        return self._tokens(body)
 
     def refresh(self, refresh_token: str) -> Tokens:
         r = self._post("/v1/account/devices/refresh", {"refreshToken": refresh_token})

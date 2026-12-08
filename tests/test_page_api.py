@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import timedelta
 
 import pytest
 
@@ -11,8 +13,9 @@ from chatbrain import fake
 
 ORIGIN = {"origin": f"http://{pagekit.app_mod.HOST}:{pagekit.app_mod.PORT}"}
 JSON = {**ORIGIN, "content-type": "application/json"}
-# Keys that would carry chat text or a person: none may appear anywhere in a reply.
-NEVER = ("text", "lines", "speaker", "login", "display_name", "commenter_login", "sender_hash", "message_id")
+# Keys that would carry a person or a stable per-message value: none may appear anywhere in a reply.
+NEVER = ("login", "display_name", "commenter_login", "sender_hash", "message_id")
+SPEAKER = re.compile(r"s[0-9]+")
 
 
 @pytest.fixture
@@ -54,14 +57,124 @@ def test_world_lists_streams_counts_and_moments(world):
     assert m["source"] == "owner_label" and m["doing"] and m["messages"] is not None
 
 
-def test_world_and_ask_carry_no_chat_text_or_people(world):
+def test_world_and_ask_carry_no_people(world):
     c = pagekit.client(world)
     w = c.get("/api/v1/world").json()
     a = ask(c, {"q": "What were the biggest moments last stream?"}).json()
     assert not (keys(w) | keys(a)) & set(NEVER)
-    said = {m.text for win in world.export.windows for m in win.messages if len(m.text) > 12}
     blob = json.dumps(w) + json.dumps(a)
-    assert not [t for t in said if t in blob]
+    ids = {m.message_id for win in world.export.windows for m in win.messages}
+    assert not [i for i in ids if f'"{i}"' in blob]  # no message ID, as a value either
+    lines = [ln for s in w["streams"] for m in s["moments"] for ln in m["lines"]]
+    assert lines and all(SPEAKER.fullmatch(ln["speaker"]) for ln in lines)  # per-window speakers only
+
+
+def _lines_of(world, wid):
+    return sorted(world.windows[wid].messages, key=lambda m: (m.rel_ms, m.message_id))
+
+
+def test_world_moments_carry_the_lines_nearest_the_anchor(world):
+    from chatbrain.page import api as api_mod
+
+    s = pagekit.client(world).get("/api/v1/world").json()["streams"][0]
+    shown = [m for m in s["moments"] if m["text"] == "shown"]
+    assert shown
+    for m in shown:
+        win = world.windows[m["window_id"]]
+        msgs = _lines_of(world, m["window_id"])
+        anchor_ms = (win.anchor_at - win.start_at).total_seconds() * 1000
+        near = sorted(range(len(msgs)), key=lambda i: (abs(msgs[i].rel_ms - anchor_ms), i))[: api_mod.PREVIEW_LINES]
+        assert [ln["text"] for ln in m["lines"]] == [msgs[i].text for i in sorted(near)]  # in time order
+        assert [ln["id"] for ln in m["lines"]] == [f"{m['window_id']}#{i + 1}" for i in sorted(near)]
+        for ln in m["lines"]:
+            assert m["from_s"] <= ln["at_s"] <= m["to_s"]
+            assert all(e in w_emotes(world, m["window_id"]) for e in ln["emotes"])
+
+
+def w_emotes(world, wid) -> set[str]:
+    return {e.id for m in world.windows[wid].messages for e in m.emotes}
+
+
+def test_world_names_every_emote_it_uses_with_its_picture(world):
+    w = pagekit.client(world).get("/api/v1/world").json()
+    used = {e for s in w["streams"] for m in s["moments"] for ln in m["lines"] for e in ln["emotes"]}
+    used |= {e["id"] for s in w["streams"] for m in s["moments"] for e in m["emotes"]}
+    assert used and set(w["emotes"]) == used
+    assert all(v["name"] and v["url"] is None for v in w["emotes"].values())  # made-up emotes have no picture
+    m = next(m for s in w["streams"] for m in s["moments"] if m["emotes"])
+    counts = pagekit.counts(world.store, m["window_id"])["emote_counts"]
+    assert all(counts[e["id"]] == e["count"] for e in m["emotes"])
+    assert [e["count"] for e in m["emotes"]] == sorted((e["count"] for e in m["emotes"]), reverse=True)
+
+
+def test_world_sends_no_lines_once_the_text_expires(world):
+    c = pagekit.client(world, now=pagekit.NOW + timedelta(days=5))  # page start expires the old stream's text
+    w = c.get("/api/v1/world").json()
+    old = next(s for s in w["streams"] if s["stream_id"] == world.old)
+    assert old["moments"] and all(m["text"] == "expired" and m["lines"] == [] for m in old["moments"])
+    assert all(m["emotes"] for m in old["moments"] if pagekit.counts(world.store, m["window_id"]).get("emote_counts"))
+    blob = json.dumps(old)  # made-up chat repeats phrases, and the newer stream's text still shows
+    for wid in world.old_moments:
+        assert not [m.text for m in world.windows[wid].messages if len(m.text) > 12 and m.text in blob]
+
+
+def test_lines_route_returns_all_of_a_moments_lines(world):
+    c = pagekit.client(world)
+    wid = world.new_moments[0]
+    r = c.get(f"/api/v1/moments/{wid}/lines")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    body = r.json()
+    msgs = _lines_of(world, wid)
+    assert body["text"] == "shown" and body["total"] == len(msgs)
+    assert [ln["text"] for ln in body["lines"]] == [m.text for m in msgs]
+    assert {e for ln in body["lines"] for e in ln["emotes"]} == set(body["emotes"])
+    assert not keys(body) & set(NEVER)
+    s = c.get("/api/v1/world").json()["streams"][0]
+    m = next(m for m in s["moments"] if m["window_id"] == wid)
+    assert all(ln in body["lines"] for ln in m["lines"])  # the world's preview lines are the same lines
+
+
+def test_lines_route_sends_none_past_expiry_and_404s_the_rest(world):
+    now = [pagekit.NOW]
+    c = pagekit.client(world, clock=lambda: now[0])
+    wid = world.old_moments[0]
+    assert c.get(f"/api/v1/moments/{wid}/lines").json()["lines"]
+    now[0] = world.store.window(wid).text_expires_at  # no hourly run since page start
+    body = c.get(f"/api/v1/moments/{wid}/lines").json()
+    assert body["text"] == "expired" and body["lines"] == [] and body["emotes"] == {}
+    ordinary = next(w.window_id for w in world.export.windows if w.anchor_kind != "moment")
+    for bad in ("nope", ordinary):
+        assert c.get(f"/api/v1/moments/{bad}/lines").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "emote_id, url",
+    [
+        ("tw-25", "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"),
+        ("tw-emotesv2_abc123", "https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_abc123/default/dark/2.0"),
+        ("7tv-01F6MQ33FG000FFJ97ZB8MWV52", "https://cdn.7tv.app/emote/01F6MQ33FG000FFJ97ZB8MWV52/2x.webp"),
+        ("bttv-54fa925e01e468494b85b54d", "https://cdn.betterttv.net/emote/54fa925e01e468494b85b54d/2x.webp"),
+        ("ffz-128054", "https://cdn.frankerfacez.com/emote/128054/2"),
+        ("fake-pog", None),
+        ("tw-", None),
+        ("7tv-../x", None),
+        ("bttv-a.b", None),
+        ("emote-1", None),
+    ],
+)
+def test_emote_url_is_the_providers_public_picture(emote_id, url):
+    from chatbrain.page import api as api_mod
+
+    assert api_mod.emote_url(emote_id) == url
+
+
+def test_world_carries_the_channel_picture_once_known(world):
+    c = pagekit.client(world)
+    s = c.get("/api/v1/world").json()["streams"][0]
+    assert s["avatar"] is None  # no picture asked for: initials
+    pics = c.app.state.page.pictures
+    pics._urls[s["channel"]] = "https://static-cdn.jtvnw.net/jtv_user_pictures/x-profile_image-70x70.png"
+    assert c.get("/api/v1/world").json()["streams"][0]["avatar"] == pics._urls[s["channel"]]
 
 
 def test_world_without_counts_says_missing(world):

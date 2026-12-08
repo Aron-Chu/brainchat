@@ -48,10 +48,21 @@ def test_studio_serves_its_page_for_every_link_with_the_page_headers(world, bund
         assert r.headers["content-security-policy"] == studio.csp()
 
 
-def test_studio_csp_is_the_pages_with_blob_images_only():
+def test_studio_csp_is_the_pages_with_blob_and_cdn_images_only():
     page = pagekit.app_mod.SECURITY_HEADERS["Content-Security-Policy"]
-    assert studio.csp() == page.replace("img-src 'self';", "img-src 'self' blob:;")
+    hosts = "https://static-cdn.jtvnw.net https://cdn.7tv.app https://cdn.betterttv.net https://cdn.frankerfacez.com"
+    assert studio.csp() == page.replace("img-src 'self';", f"img-src 'self' blob: {hosts};")
     assert "script-src 'self';" in studio.csp() and "connect-src 'self';" in studio.csp()
+
+
+def test_every_picture_the_api_names_is_on_a_host_studio_allows():
+    from chatbrain.page import api as api_mod
+    from chatbrain.page import pictures
+
+    urls = [api_mod.emote_url(e) for e in ("tw-25", "7tv-01ABC", "bttv-0a1b", "ffz-7")]
+    urls.append(pictures.picture_url(f"https://{pictures.PICTURE_HOST}/jtv_user_pictures/a.png"))
+    for u in urls:
+        assert u is not None and any(u.startswith(h + "/") for h in studio.IMAGE_HOSTS), u
 
 
 def test_studio_assets_are_files_and_a_missing_one_is_404(world, bundle):

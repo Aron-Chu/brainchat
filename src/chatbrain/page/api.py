@@ -16,8 +16,19 @@ labels only; the ask route also returns the written answer, which can quote chat
   for ``GET /api/v1/ask/progress?key=…``, which returns an agent run's step labels while it runs, so
   Studio can show them live as the page does.
 
-Neither route returns chat text, speaker labels, message IDs or any per-user value. The opened
-Moment's chat lines stay on the page itself (``/m/<window_id>``), where text expiry is enforced.
+Studio is served by this same server (``/studio``), so it shows chat as the page does, under the
+same text expiry (C19): while a Moment's text shows, the world carries up to ``PREVIEW_LINES`` of
+its chat lines nearest its anchor, and ``GET /api/v1/moments/<window_id>/lines`` returns all of
+them (at most ``LINES_MAX``) for the opened Moment. A line is its time into the stream, its
+per-window speaker (``s1``…), its text and its emote IDs; once the text expires both send none.
+No message ID, login, display name or any value stable across windows is sent.
+
+Emotes: each Moment carries its most-used emote IDs with counts (from its counts, kept after text
+expires), and the world and the lines route each carry ``emotes``, every emote ID they name with
+its name and its picture on the provider's public CDN (``emote_url``; None for made-up and unknown
+IDs). Each stream carries its channel's Twitch picture URL as ``avatar`` once the page has it
+(``pictures``), else None. Studio's Content-Security-Policy allows pictures from those hosts only
+(``studio.IMAGE_HOSTS``).
 
 ``stream_id`` on an ask names the stream Studio has on screen: when the question names no channel,
 the ask is kept to that stream's channel (``ask.submit``'s ``channel``). ``streams`` in the reply
@@ -49,6 +60,17 @@ _ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id", "progress_key")
 _PROGRESS_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
 PROGRESS_KEYS_MAX = 64  # the newest progress keys kept; an older key reads as not running
 _EMOTE_PROVIDER_RANK = {"7TV": 0, "BTTV": 1, "FFZ": 2, "Twitch": 3, "Emote": 4}
+PREVIEW_LINES = 6  # chat lines per Moment in the world: the ones nearest its anchor
+LINES_MAX = 2000  # chat lines the lines route returns at most, from the window's start
+MOMENT_EMOTES = 8  # a Moment's most-used emotes in the world
+# Each provider's public CDN, by the emote ID's prefix (``vod_export``): the 2x picture.
+_EMOTE_CDN = (
+    ("tw-", "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0"),
+    ("7tv-", "https://cdn.7tv.app/emote/{}/2x.webp"),
+    ("bttv-", "https://cdn.betterttv.net/emote/{}/2x.webp"),
+    ("ffz-", "https://cdn.frankerfacez.com/emote/{}/2"),
+)
+_CDN_ID = re.compile(r"[A-Za-z0-9_]{1,80}")
 
 
 def emote_provider(emote_id: str) -> str:
@@ -63,6 +85,17 @@ def emote_provider(emote_id: str) -> str:
     if eid.startswith("tw-"):
         return "Twitch"
     return "Emote"
+
+
+def emote_url(emote_id: str) -> str | None:
+    """The emote's picture on its provider's public CDN, or None: made-up (``fake-…``) and
+    unknown IDs, and any ID whose rest isn't plain letters, digits and ``_``."""
+    eid = emote_id or ""
+    for prefix, pattern in _EMOTE_CDN:
+        if eid.lower().startswith(prefix):
+            rest = eid[len(prefix) :]
+            return pattern.format(rest) if _CDN_ID.fullmatch(rest) else None
+    return None
 
 
 def stream_emotes(
@@ -138,9 +171,83 @@ def world_rev(page: app_mod.Page) -> str:
         row = page.store.conn.execute(
             "SELECT (SELECT COUNT(*) FROM windows), (SELECT COALESCE(MAX(id), 0) FROM labels),"
             " (SELECT COUNT(*) FROM predictions), (SELECT COUNT(*) FROM suggestions WHERE error IS NULL),"
-            " (SELECT COUNT(*) FROM stream_activity), (SELECT COUNT(*) FROM stream_activity_expired)"
+            " (SELECT COUNT(*) FROM stream_activity), (SELECT COUNT(*) FROM stream_activity_expired),"
+            " (SELECT COUNT(*) FROM windows WHERE text_state = 'expired')"
         ).fetchone()
     return hashlib.sha256(json.dumps(list(row)).encode()).hexdigest()[:12]
+
+
+_LINES_SQL = (
+    "SELECT ROW_NUMBER() OVER (ORDER BY rel_ms, message_id) AS i, rel_ms, speaker, text, emotes_json"
+    " FROM messages WHERE window_id = ?"
+)
+
+
+class _Emotes:
+    """The emote IDs a reply names, with each one's name and picture (the reply's ``emotes``)."""
+
+    def __init__(self) -> None:
+        self.out: dict[str, dict[str, Any]] = {}
+
+    def add(self, emote_id: str, name: str) -> None:
+        if emote_id not in self.out and name:
+            self.out[emote_id] = {"name": name, "url": emote_url(emote_id)}
+
+
+def _lines(rows: list[tuple], win: app_mod.Win, base: datetime, emotes: _Emotes) -> list[dict[str, Any]]:
+    """Chat lines as Studio reads them, in time order: ``id`` (the window ID and the line's place in
+    it), ``at_s`` (seconds into the stream), ``speaker``, ``text`` and ``emotes`` (IDs, once each)."""
+    start_s = (win.start - base).total_seconds()
+    out = []
+    for i, rel_ms, speaker, text, emotes_json in sorted(rows):
+        ids: list[str] = []
+        try:
+            used = json.loads(emotes_json)
+        except ValueError:
+            used = []
+        for e in used if isinstance(used, list) else []:
+            if not isinstance(e, dict) or not isinstance(e.get("id"), str) or not isinstance(e.get("name"), str):
+                continue
+            if e["id"] not in ids:
+                ids.append(e["id"])
+            emotes.add(e["id"], e["name"])
+        out.append({
+            "id": f"{win.window_id}#{i}", "at_s": round(start_s + rel_ms / 1000, 3),
+            "speaker": speaker, "text": text, "emotes": ids,
+        })  # fmt: skip
+    return out
+
+
+def _preview(page: app_mod.Page, m: app_mod.Moment, base: datetime, emotes: _Emotes) -> list[dict[str, Any]]:
+    """Up to ``PREVIEW_LINES`` chat lines nearest the anchor, while the Moment's text shows."""
+    if not m.visible or not m.chat:
+        return []
+    anchor_ms = (m.win.anchor - m.win.start).total_seconds() * 1000
+    with page.store.lock:
+        rows = page.store.conn.execute(
+            f"SELECT * FROM ({_LINES_SQL}) ORDER BY ABS(rel_ms - ?), i LIMIT ?",
+            (m.win.window_id, anchor_ms, PREVIEW_LINES),
+        ).fetchall()
+    return _lines(rows, m.win, base, emotes)
+
+
+def _top_emotes(m: app_mod.Moment, names: dict[str, str], emotes: _Emotes) -> list[dict[str, Any]]:
+    """The Moment's most-used emotes with a known name, from its counts: ``[{id, count}]``."""
+    counts = m.win.counts.get("emote_counts")
+    if not isinstance(counts, dict):
+        return []
+    used = [(k, v) for k, v in counts.items() if isinstance(v, int) and v > 0 and names.get(k)]
+    used.sort(key=lambda kv: (-kv[1], kv[0]))
+    for k, _ in used[:MOMENT_EMOTES]:
+        emotes.add(k, names[k])
+    return [{"id": k, "count": v} for k, v in used[:MOMENT_EMOTES]]
+
+
+def _text_state(m: app_mod.Moment) -> str:
+    """``shown`` while the text shows and the window has chat, ``expired`` after, ``none`` without chat."""
+    if not m.visible:
+        return "expired"
+    return "shown" if m.chat else "none"
 
 
 def _moment(m: app_mod.Moment, base: datetime) -> dict[str, Any]:
@@ -204,11 +311,56 @@ def _stream_clock(page: app_mod.Page) -> Callable[[Any], str]:
     return clock
 
 
+def _emote_names(page: app_mod.Page, channel: str) -> dict[str, str]:
+    with page.store.lock:
+        rows = page.store.conn.execute("SELECT emote_id, name FROM emote_names WHERE channel = ?", (channel,)).fetchall()
+    return {str(k): str(v) for k, v in rows}
+
+
+def stream_base(page: app_mod.Page, stream_id: str, now: datetime) -> datetime | None:
+    """Where the stream's times count from, as ``world`` sets it: its counts' start, else its first
+    window's; None for an unknown stream."""
+    s = next((x for x in page.streams(now) if x.stream_id == stream_id), None)
+    if s is None:
+        return None
+    act = page.counts(stream_id, now)[1]
+    return act.started_at if act is not None else s.start
+
+
+def moment_lines(page: app_mod.Page, window_id: str) -> dict[str, Any] | None:
+    """The lines route's reply for one Moment, or None when no Moment has ``window_id``."""
+    win = page.window(window_id)
+    if win is None or win.kind != "moment":
+        return None
+    now = page.now()
+    base = stream_base(page, win.stream_id, now)
+    if base is None:
+        return None
+    emotes = _Emotes()
+    lines: list[dict[str, Any]] = []
+    total = 0
+    if win.visible(now):
+        with page.store.lock:
+            total = page.store.conn.execute("SELECT COUNT(*) FROM messages WHERE window_id = ?", (window_id,)).fetchone()[0]
+            rows = page.store.conn.execute(f"{_LINES_SQL} ORDER BY rel_ms, message_id LIMIT ?", (window_id, LINES_MAX)).fetchall()
+        lines = _lines(rows, win, base, emotes)
+    return {
+        "version": API_VERSION,
+        "window_id": window_id,
+        "text": ("shown" if total > 1 else "none") if win.visible(now) else "expired",
+        "total": total,
+        "lines": lines,
+        "emotes": emotes.out,
+    }
+
+
 def world(page: app_mod.Page) -> dict[str, Any]:
-    """Every stream, newest first, with its counts and its Moments (numbers and labels only)."""
+    """Every stream, newest first, with its counts and its Moments: labels, top emotes and, while
+    the text shows, a few chat lines each."""
     now = page.now()
     p = page.plan()
     out = []
+    emotes = _Emotes()
     for s in page.streams(now):
         state, act = page.counts(s.stream_id, now)
         base = act.started_at if act is not None else s.start
@@ -220,6 +372,14 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         if act is not None:
             lead = round((act.started_at - base).total_seconds())  # 0: the counts set the base
             people = {"first_s": lead, "bins": list(act.chatters)}
+        names = _emote_names(page, s.channel)
+        moments = []
+        for m in ms:
+            row = _moment(m, base)
+            row["emotes"] = _top_emotes(m, names, emotes)
+            row["text"] = _text_state(m)
+            row["lines"] = _preview(page, m, base, emotes)
+            moments.append(row)
         out.append(
             {
                 "stream_id": s.stream_id,
@@ -231,7 +391,8 @@ def world(page: app_mod.Page) -> dict[str, Any]:
                 "counts": state,
                 "people": people,
                 "usual": page.usual(s.channel, now) if act is not None else None,
-                "moments": [_moment(m, base) for m in ms],
+                "avatar": page.pictures.get(s.channel),
+                "moments": moments,
             }
         )
     return {
@@ -243,6 +404,7 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         "model_provider_label": _provider_label(page.narrator),
         "model_name": page.narrator.model if page.narrator is not None else None,
         "streams": out,
+        "emotes": emotes.out,
     }
 
 
@@ -335,6 +497,14 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
     @app.get("/api/v1/world")
     def api_world() -> JSONResponse:
         return JSONResponse(world(page))
+
+    @app.get("/api/v1/moments/{window_id}/lines")
+    def api_moment_lines(window_id: str) -> JSONResponse:
+        """All of an opened Moment's chat lines (at most ``LINES_MAX``) while its text shows."""
+        reply = moment_lines(page, window_id)
+        if reply is None:
+            return _error(404, "No such Moment.")
+        return JSONResponse(reply, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/ask/progress")
     async def api_ask_progress(key: str = "") -> JSONResponse:

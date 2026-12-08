@@ -11,9 +11,10 @@ brainchat-design-lab); ``studio/BUILD.json`` names the lab branch and commit tha
 
 Studio reads ``GET /api/v1/world`` and asks through ``POST /api/v1/ask`` on the same origin
 (``page.api``), so it has the page's Host check, its guard against posts from other sites and its
-security headers. One addition: Studio's document may show ``blob:`` images, for the Moment card it
-draws in the browser when the clipboard won't take a picture. Without a bundle, ``/studio``
-answers 404 and says how to build one.
+security headers. Two additions to its pictures: ``blob:``, for the Moment card it draws in the
+browser when the clipboard won't take a picture, and ``IMAGE_HOSTS``, the public CDNs of Twitch,
+7TV, BTTV and FFZ, for emotes and channel pictures (``api.emote_url``, ``pictures``). Nothing else
+may load from another host. Without a bundle, ``/studio`` answers 404 and says how to build one.
 """
 
 from __future__ import annotations
@@ -29,6 +30,13 @@ from . import app as app_mod
 STUDIO_DIR = Path(__file__).parent / "studio"
 PREFIX = "/studio"
 ASSETS = f"{PREFIX}/assets/"
+# Emote pictures (``api.emote_url``) and channel pictures (``pictures.PICTURE_HOST``).
+IMAGE_HOSTS = (
+    "https://static-cdn.jtvnw.net",
+    "https://cdn.7tv.app",
+    "https://cdn.betterttv.net",
+    "https://cdn.frankerfacez.com",
+)
 NO_BUNDLE = (
     "Studio isn't built into this checkout. In brainchat-design-lab run"
     " `npm run build:engine -- --out <this BrainChat checkout>`, then reload."
@@ -36,9 +44,10 @@ NO_BUNDLE = (
 
 
 def csp() -> str:
-    """The page's Content-Security-Policy, with ``blob:`` images allowed for Studio's drawn card."""
+    """The page's Content-Security-Policy, with ``blob:`` images (Studio's drawn card) and pictures
+    from ``IMAGE_HOSTS`` (emotes and channel pictures) allowed."""
     page = app_mod.SECURITY_HEADERS["Content-Security-Policy"]
-    out = page.replace("img-src 'self';", "img-src 'self' blob:;")
+    out = page.replace("img-src 'self';", f"img-src 'self' blob: {' '.join(IMAGE_HOSTS)};")
     if out == page:
         raise RuntimeError("the page's CSP has no img-src 'self'; to widen for Studio")
     return out

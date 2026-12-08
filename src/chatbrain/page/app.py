@@ -92,6 +92,7 @@ from ..scheme import Question, Scheme, validate_answers, validate_cause_source
 from ..store import ActivityState, Store
 from . import activity as activity_mod
 from . import shown as shown_mod
+from .pictures import Pictures
 from .shown import Shown
 
 HOST = "127.0.0.1"
@@ -361,6 +362,7 @@ class Page:
         cpu_captions: bool = False,
         show_suggestions: bool = False,
         ask_mode: str = "classic",
+        pictures: Pictures | None = None,
     ) -> None:
         from ..ask.agent import RateLimiter
 
@@ -378,6 +380,8 @@ class Page:
         self.cpu_captions = cpu_captions  # captions even while the model runs on the CPU
         self.show_suggestions = show_suggestions  # opt-in fallback to teacher/ModelGateway suggestions
         self.ask_mode = ask_mode  # "classic" (fixed intents) or "agent" (open-ended streaming/ReplayForge analyst)
+        # channel picture URLs for Studio (``pictures``); one without a fetch never asks Twitch
+        self.pictures = pictures if pictures is not None else Pictures()
         self.agent_limiter = RateLimiter()
         # an agent run's steps so far, by ask id, while it runs: the page shows them live
         self.agent_progress: dict[int, list[dict[str, Any]]] = {}
@@ -419,6 +423,12 @@ class Page:
         expiry.run(self.store, now, self.imported_dir, None, models_dir=self.models_dir)
         self.store.backfill_moment_emotes(now)
         shown_mod.backfill_rung0(self.store, self.scheme, self.models_dir, now)
+
+    def refresh_pictures(self) -> int:
+        """Ask Twitch for the pictures of channels not asked about yet (``pictures.Pictures``)."""
+        if self.pictures.fetch is None:
+            return 0
+        return self.pictures.refresh(s.channel for s in self.streams(self.now()))
 
     # reads
 
@@ -1156,6 +1166,7 @@ def create_app(
     show_suggestions: bool = False,
     ask_mode: str = "classic",
     accounts: Any = None,
+    pictures: Pictures | None = None,
 ) -> FastAPI:
     """The page over ``store``. Page start (expiry, then the rung-0 backfill) runs here, before
     the app is returned; ``hourly`` starts the thread that repeats both every hour while it runs.
@@ -1167,7 +1178,10 @@ def create_app(
 
     ``accounts`` (``accounts.service.Accounts``) adds the sign-in routes and keeps the channel list
     fresh hourly; None builds one from the environment when ``CHATBRAIN_ACCOUNTS=1`` and otherwise
-    leaves the routes out."""
+    leaves the routes out.
+
+    ``pictures`` (``pictures.Pictures``) is asked once at start, in the background, and hourly for
+    channel pictures Studio draws; None never asks Twitch (Studio keeps the initials)."""
     from .. import ask as ask_mod  # here, not at the top: ``ask`` builds on this module
     from ..ask import model as model_mod
     from ..ask import query as q_mod
@@ -1183,6 +1197,7 @@ def create_app(
         cpu_captions=cpu_captions,
         show_suggestions=show_suggestions,
         ask_mode=ask_mode,
+        pictures=pictures,
     )
     page.maintain()
     if accounts is None:
@@ -1202,6 +1217,8 @@ def create_app(
             ).start()
             if accounts is not None:  # validate and re-read the channel lists once at start, off the request path
                 threading.Thread(target=accounts.hourly, name="chatbrain-accounts-start", daemon=True).start()
+        if page.pictures.fetch is not None:  # off the request path; Studio shows initials until then
+            threading.Thread(target=_pictures, args=(page,), name="chatbrain-page-pictures", daemon=True).start()
         if page.narrator is not None and page.preloader is None:  # once per app, not per start
             page.preloader = threading.Thread(target=_preload, args=(page,), name="chatbrain-page-preload", daemon=True)
             page.preloader.start()
@@ -1515,12 +1532,20 @@ def _preload(page: Page) -> None:
         print(f"page: model preload failed ({type(e).__name__})", file=sys.stderr)
 
 
+def _pictures(page: Page) -> None:
+    try:
+        page.refresh_pictures()
+    except Exception as e:  # keep serving with initials; the next hour asks again
+        print(f"page: channel pictures failed ({type(e).__name__})", file=sys.stderr)
+
+
 def _hourly(page: Page, stop: threading.Event, accounts: Any = None) -> None:
     while not stop.wait(HOURLY_S):
         try:
             page.maintain()
         except Exception as e:  # keep serving; the next hour tries again
             print(f"page: hourly expiry and backfill failed ({type(e).__name__})", file=sys.stderr)
+        _pictures(page)
         if accounts is not None:
             accounts.hourly()  # Twitch asks apps to validate tokens hourly; it catches its own errors
 

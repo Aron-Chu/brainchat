@@ -316,6 +316,10 @@ def _parser() -> argparse.ArgumentParser:
         help=f"ask engine: agent (open-ended streaming/ReplayForge analyst, default for {hosted_or}) or classic",
     )  # fmt: skip
     p.add_argument("--no-model", action="store_true", help="ask with the keyword path alone; never call a model")
+    p.add_argument(
+        "--no-pictures", action="store_true",
+        help="never ask Twitch for channel pictures (Studio shows initials instead)",
+    )  # fmt: skip
     p.set_defaults(command=_page)
 
     p = sub.add_parser("ask-eval", help="score the model on the classic 60-question set or the agent prompt bank (rates only)")
@@ -1936,9 +1940,12 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
         ask_mode = "agent" if (nr is not None and entry is not None) else "classic"
     else:
         ask_mode = raw_mode if nr is not None else "classic"
+    from .page import pictures as page_pictures
+
+    pics = page_pictures.Pictures(None if getattr(args, "no_pictures", False) else page_pictures.fetch_twitch)
     app = page_app.create_app(
         store, scheme_module.load(), data / "models", imported_dir=data / "imported", narrator=nr,
-        cpu_captions=args.cpu_captions, show_suggestions=show_sug, ask_mode=ask_mode,
+        cpu_captions=args.cpu_captions, show_suggestions=show_sug, ask_mode=ask_mode, pictures=pics,
     )  # fmt: skip
     print(f"page: http://{args.host}:{args.port}/ (Ctrl+C stops it)")
     from .page import studio as page_studio

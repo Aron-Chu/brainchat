@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{#- Twitch's return for Link with Twitch (docs/accounts.md). Twitch puts the sign-in after "#",
+    which no server sees; twitch-return.js reads it, posts it to BrainChat on this PC and wipes it
+    from the address bar. The page's CSP allows no inline script, so the script is a file. -#}
+{% block title %}Linking StreamPulse · BrainChat{% endblock %}
+{% block body %}
+<main class="main" id="main" tabindex="-1">
+<div class="col">
+<section class="card msgc" aria-labelledby="tr-title">
+<h1 class="sh" id="tr-title">Linking StreamPulse</h1>
+<p class="msg" id="tr-msg" role="status">Finishing the Twitch sign-in…</p>
+<noscript><p class="msg">This page needs JavaScript to finish the link. Turn it on, then start the link again.</p></noscript>
+<p class="msg"><a class="rl" href="/">Back to BrainChat</a></p>
+</section>
+</div>
+</main>
+<script src="/static/twitch-return.js"></script>
+{% endblock %}

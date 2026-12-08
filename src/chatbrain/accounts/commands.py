@@ -9,6 +9,9 @@
 - ``signout twitch|kick|streampulse``: ends the sign-in at the provider and forgets it here;
 - ``sync``: re-reads each signed-in channel list now (the page does it hourly);
 - ``link``: links StreamPulse (its site opens; approve the code there);
+- ``link --twitch``: links a StreamPulse account that signs in with Twitch only, through Twitch's own
+  page. Twitch returns to the running page (started with ``CHATBRAIN_ACCOUNTS=1``), so this asks
+  that page to start, opens Twitch's page, and waits until the page has the link;
 - ``kick-secret set|clear``: the owner's Kick client secret in Windows Credential Manager, typed in
   hidden. Only for the owner's own PC: a copy others install signs in through the broker.
 
@@ -52,12 +55,23 @@ def run(
     open_url: Callable[[str], Any] = webbrowser.open,
     page_transport: httpx.BaseTransport | None = None,
     out: Callable[[str], None] = print,
+    twitch: bool = False,
 ) -> int:
-    """One ``chatbrain account`` action. ``accounts``, ``sleep``, ``open_url`` and
-    ``page_transport`` are for tests; by default the settings come from the environment."""
+    """One ``chatbrain account`` action. ``twitch``: link through Twitch's page (``link`` only).
+    ``accounts``, ``sleep``, ``open_url`` and ``page_transport`` are for tests; by default the
+    settings come from the environment."""
     if not enabled():
         out(OFF)
         return 1
+    if twitch and action != "link":
+        out("account: --twitch goes with link only")
+        return 2
+    if twitch:
+        try:
+            return _link_twitch(sleep, open_url, page_transport, out)
+        except KeyboardInterrupt:
+            out("account: stopped")
+            return 1
     own = accounts is None
     acc = accounts if accounts is not None else Accounts.from_env(store, _utc)
     try:
@@ -209,6 +223,43 @@ def _link(acc: Accounts, sleep: Callable, open_url: Callable, out: Callable[[str
             out(f"streampulse: not linked ({state})")
             return 1
     out("streampulse: not linked (the code ran out)")
+    return 1
+
+
+def _link_twitch(sleep: Callable, open_url: Callable, transport: httpx.BaseTransport | None, out: Callable[[str], None]) -> int:
+    base = f"{PAGE}/api/v1/account/streampulse/twitch"
+    # The page is on this PC: no proxy from the environment, no redirects.
+    with httpx.Client(transport=transport, timeout=httpx.Timeout(10.0), trust_env=False, follow_redirects=False) as http:
+        try:
+            r = http.get(f"{PAGE}/api/v1/account")
+            if r.status_code != 200:
+                out(f"streampulse: the running page has sign-ins off. Restart it with {FLAG}=1.")
+                return 1
+            linked = json_body(r).get("streampulse")
+            if isinstance(linked, dict) and linked.get("linked"):
+                out("streampulse: already linked. To unlink: uv run chatbrain account signout streampulse")
+                return 0
+            r = http.post(f"{base}/start", json={})
+            body = json_body(r)
+            if r.status_code != 200 or not isinstance(body.get("authorize_url"), str):
+                out(f"streampulse: {body.get('error') or f'the page refused (HTTP {r.status_code})'}")
+                return 1
+            open_url(body["authorize_url"])
+            out("streampulse: Twitch's sign-in page is open in your browser. Approve it there; waiting...")
+            expires_in = body.get("expires_in")
+            for _ in range((expires_in if isinstance(expires_in, int) else 180) // 2 + 15):
+                sleep(2)
+                got = json_body(http.post(f"{base}/poll", json={}))
+                if got.get("state") == "linked":
+                    out("streampulse: linked")
+                    return 0
+                if got.get("state") != "pending":
+                    out(f"streampulse: not linked. {got.get('message') or 'Start again.'}")
+                    return 1
+        except httpx.HTTPError:
+            out(f"streampulse: the page isn't running. Start it with {FLAG}=1 uv run chatbrain page, then run this again.")
+            return 1
+    out("streampulse: not linked (the Twitch sign-in ran out of time). Run this again to start over.")
     return 1
 
 

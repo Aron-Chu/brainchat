@@ -345,6 +345,196 @@ def test_streampulse_takes_origins_only(url, ok):
     assert sp_mod.origin_ok(url) is ok
 
 
+# --- StreamPulse: Link with Twitch -------------------------------------------------------------------
+
+
+def twitch_state(start: dict) -> str:
+    """The ``state`` Twitch hands back: the flow ID in the authorize URL BrainChat opened."""
+    return parse_qs(urlsplit(start["authorize_url"]).query)["state"][0]
+
+
+def finishes(fake: ak.Fake) -> list[httpx.Request]:
+    return fake.requests_to(f"{ak.SP_API}{sp_mod.TWITCH_FINISH_PATH}")
+
+
+def test_link_with_twitch_keeps_only_the_device_tokens(store, fake):
+    clock = ak.Clock()
+    acc = ak.accounts(store, fake, clock)
+    start = acc.twitch_link_start()
+    assert start["authorize_url"].startswith(f"{sp_mod.TWITCH_AUTHORIZE}?") and start["expires_in"] == 180
+    assert acc.twitch_link_poll() == {"state": "pending"}
+    acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+    assert acc.twitch_link_poll() == {"state": "linked"}
+    tok = acc.tokens.get("streampulse")
+    assert (tok.access_token, tok.refresh_token) == ("made-up-sp-tw-token", "made-up-sp-tw-refresh")
+    for gone in ("made-up-account-id", "made-up-device-id", ak.TWITCH_NAME, ak.FLOW_SECRET, ak.ID_TOKEN):
+        assert gone not in tok.to_json()
+    assert acc.status()["streampulse"] == {"set_up": True, "linked": True}
+    # The ID token and the flow secret went to StreamPulse's finish route and nowhere else.
+    carried = [r for r in fake.seen if ak.ID_TOKEN.encode() in r.content or ak.FLOW_SECRET.encode() in r.content]
+    assert carried == finishes(fake) and len(carried) == 1
+    # From here it is the code link's: the hourly check, then unlinking.
+    clock.tick(minutes=5)
+    assert acc.sync() == {"streampulse": "linked"}
+    assert fake.requests_to(f"{ak.SP_API}{sp_mod.CHECK_PATH}")[-1].headers["authorization"] == "Bearer made-up-sp-tw-token"
+    assert acc.sign_out("streampulse") is True and acc.tokens.get("streampulse") is None
+
+
+def test_link_with_twitch_refuses_a_foreign_or_replayed_state(store, fake):
+    acc = ak.accounts(store, fake)
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(f"{1:032x}", id_token=ak.ID_TOKEN)  # nothing started here
+    assert e.value.status == 400 and "wasn't started here" in e.value.message
+    start = acc.twitch_link_start()
+    for foreign in ("f" * 32, "", "flöw", twitch_state(start) + "0"):
+        with pytest.raises(AccountError) as e:
+            acc.twitch_link_finish(foreign, id_token=ak.ID_TOKEN)
+        assert e.value.status == 400 and "wasn't started here" in e.value.message
+    assert acc.twitch_link_poll() == {"state": "pending"}  # a foreign state leaves the started flow alone
+    acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)  # replayed
+    assert e.value.status == 400 and "already used" in e.value.message
+    assert len(finishes(fake)) == 1  # refused here, before StreamPulse is asked
+
+
+def test_a_newer_link_with_twitch_replaces_one_not_finished(store, fake):
+    acc = ak.accounts(store, fake)
+    old, new = acc.twitch_link_start(), acc.twitch_link_start()
+    with pytest.raises(AccountError):
+        acc.twitch_link_finish(twitch_state(old), id_token=ak.ID_TOKEN)
+    acc.twitch_link_finish(twitch_state(new), id_token=ak.ID_TOKEN)
+    assert acc.twitch_link_poll() == {"state": "linked"}
+
+
+@pytest.mark.parametrize(
+    "error,state,says",
+    [("access_denied", "denied", "You declined on Twitch, so BrainChat isn't linked."),
+     ("server_error", "failed", "Twitch didn't finish the sign-in. Start again.")],
+)  # fmt: skip
+def test_link_with_twitch_says_when_twitch_declined(store, fake, error, state, says):
+    acc = ak.accounts(store, fake)
+    start = acc.twitch_link_start()
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(twitch_state(start), error=error)
+    assert (e.value.status, e.value.message) == (400, says)
+    assert acc.twitch_link_poll() == {"state": state, "message": says}
+    assert finishes(fake) == [] and acc.tokens.get("streampulse") is None
+    with pytest.raises(AccountError):  # spent: Twitch can't come back to it
+        acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+
+
+def test_link_with_twitch_runs_out_of_time(store, fake):
+    clock = ak.Clock()
+    acc = ak.accounts(store, fake, clock)
+    expired = {"state": "expired", "message": "That Twitch sign-in ran out of time. Start again."}
+    acc.twitch_link_start()
+    clock.tick(minutes=3)
+    assert acc.twitch_link_poll() == expired
+    start = acc.twitch_link_start()
+    clock.tick(minutes=4)
+    with pytest.raises(AccountError) as e:  # Twitch came back late: refused before StreamPulse is asked
+        acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+    assert e.value.status == 400 and acc.twitch_link_poll() == expired and finishes(fake) == []
+    start = acc.twitch_link_start()
+    fake.tw_finish = "flow_invalid_or_expired"  # StreamPulse's clock disagrees
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+    assert e.value.status == 400 and acc.twitch_link_poll() == expired
+
+
+def test_link_with_twitch_keeps_a_flow_ten_minutes_at_most(store, fake, monkeypatch):
+    acc = ak.accounts(store, fake)
+    real = fake._tw_start
+
+    def far(request):
+        return httpx.Response(201, json={**real(request).json(), "expiresAt": "2027-12-06T12:00:00Z"})
+
+    monkeypatch.setattr(fake, "_tw_start", far)
+    assert acc.twitch_link_start()["expires_in"] == 600
+
+
+@pytest.mark.parametrize(
+    "refusal,says",
+    [("surface_unavailable", "StreamPulse isn't set up to take a Twitch sign-in from BrainChat yet."),
+     ("invalid_request", "StreamPulse isn't set up to take a Twitch sign-in from BrainChat yet."),
+     (404, "StreamPulse doesn't have Twitch sign-in switched on there."),
+     ("down", "StreamPulse couldn't be reached (ConnectError)."),
+     (503, "StreamPulse isn't answering right now. Try again in a few minutes."),
+     (429, "StreamPulse asked BrainChat to slow down. Try again in a minute.")],
+)  # fmt: skip
+def test_link_with_twitch_says_why_streampulse_could_not_start_it(store, fake, refusal, says):
+    acc = ak.accounts(store, fake)
+    fake.tw_start = refusal
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_start()
+    assert (e.value.status, e.value.message) == (502, says)
+    assert acc.twitch_link_poll() == {"state": "none"}
+
+
+@pytest.mark.parametrize(
+    "refusal,says",
+    [("down", "StreamPulse couldn't be reached (ConnectError)."),
+     (503, "StreamPulse isn't answering right now. Try again in a few minutes."),
+     ("surface_unavailable", "StreamPulse isn't set up to take a Twitch sign-in from BrainChat yet."),
+     ("token_invalid", "StreamPulse couldn't confirm the Twitch sign-in. Start again."),
+     ("pilot_only", "StreamPulse lets only invited Twitch accounts sign in for now."),
+     ("link_required", "This Twitch account isn't on a StreamPulse account yet: add Twitch to it on StreamPulse's site first.")],
+)  # fmt: skip
+def test_link_with_twitch_says_why_streampulse_refused_the_finish(store, fake, refusal, says):
+    acc = ak.accounts(store, fake)
+    start = acc.twitch_link_start()
+    fake.tw_finish = refusal
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(twitch_state(start), id_token=ak.ID_TOKEN)
+    assert (e.value.status, e.value.message) == (502, says)
+    assert acc.twitch_link_poll() == {"state": "failed", "message": says}
+    assert acc.tokens.get("streampulse") is None
+
+
+@pytest.mark.parametrize("bad", ["", "not-a-jwt", "a.b", "a.b.c d", "a." * 3000 + "b"])
+def test_link_with_twitch_sends_streampulse_only_a_token_shaped_like_one(store, fake, bad):
+    acc = ak.accounts(store, fake)
+    start = acc.twitch_link_start()
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_finish(twitch_state(start), id_token=bad)
+    assert e.value.status == 400 and finishes(fake) == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://id.twitch.tv.evil.test/oauth2/authorize", "http://id.twitch.tv/oauth2/authorize",
+     "https://id.twitch.tv/oauth2/token"],
+)  # fmt: skip
+def test_link_with_twitch_opens_only_twitchs_own_page(store, fake, monkeypatch, url):
+    acc = ak.accounts(store, fake)
+    real = fake._tw_start
+
+    def elsewhere(request):
+        body = real(request).json()
+        body["authorizeUrl"] = url + "?" + urlsplit(body["authorizeUrl"]).query
+        return httpx.Response(201, json=body)
+
+    monkeypatch.setattr(fake, "_tw_start", elsewhere)
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_start()
+    assert "doesn't come back to BrainChat" in e.value.message
+
+
+def test_link_with_twitch_needs_streampulse_to_send_twitch_back_here(store, fake):
+    acc = ak.accounts(store, fake)
+    fake.tw_redirect = "http://localhost:14612/auth/streampulse/twitch"
+    with pytest.raises(AccountError) as e:
+        acc.twitch_link_start()
+    assert e.value.status == 502 and "doesn't come back to BrainChat on this PC" in e.value.message
+
+
+def test_a_started_link_with_twitch_shows_no_secret(store, fake):
+    acc = ak.accounts(store, fake)
+    acc.twitch_link_start()
+    assert ak.FLOW_SECRET not in repr(acc._twitch_flow) and "made-up-nonce" not in repr(acc._twitch_flow)
+
+
 # --- settings from the environment --------------------------------------------------------------------
 
 

@@ -1,13 +1,14 @@
 """The sign-ins together: start and finish each, keep the channel list fresh, sign out.
 
 ``Accounts`` is what the page and ``chatbrain account`` use. It holds a started Twitch device code,
-started Kick sign-ins and a started StreamPulse link in memory only, the tokens in a ``TokenStore``
-(Credential Manager unless a test passes another), and writes the channel list to the store's
-``account_channels``. Network calls run outside its lock.
+started Kick sign-ins, a started StreamPulse link and a started Link with Twitch in memory only, the
+tokens in a ``TokenStore`` (Credential Manager unless a test passes another), and writes the channel
+list to the store's ``account_channels``. Network calls run outside its lock.
 """
 
 from __future__ import annotations
 
+import hmac
 import os
 import sys
 import threading
@@ -25,6 +26,9 @@ from . import streampulse as sp_mod
 from . import twitch as twitch_mod
 
 PENDING_MAX = 5  # Kick sign-ins started and not finished, kept at once
+TWITCH_LINK_MISMATCH = "This Twitch sign-in wasn't started here, or was already used. Start again."
+TWITCH_LINK_DENIED = "You declined on Twitch, so BrainChat isn't linked."
+TWITCH_LINK_EXPIRED = sp_mod.TWITCH_REFUSED["flow_invalid_or_expired"][1]
 
 
 class Accounts:
@@ -49,6 +53,8 @@ class Accounts:
         self._device: tuple[twitch_mod.DeviceStart, datetime] | None = None
         self._kick_pending: dict[str, kick_mod.Pending] = {}
         self._link: tuple[sp_mod.LinkStart, datetime] | None = None
+        self._twitch_flow: sp_mod.TwitchFlow | None = None  # one Link with Twitch at a time
+        self._twitch_outcome: dict[str, str] | None = None  # how the last one ended, for its poll
 
     @classmethod
     def from_env(
@@ -262,6 +268,67 @@ class Accounts:
             self._link = None
         self.tokens.put("streampulse", got)
         return "linked"
+
+    # --- StreamPulse link through Twitch's page (accounts that sign in with Twitch only) --------
+
+    def twitch_link_start(self) -> dict[str, Any]:
+        """Start a Link with Twitch: Twitch's page to open, and how many seconds it has. A new start
+        replaces one not finished."""
+        sp = self._need(self.streampulse, "The StreamPulse link", f"{sp_mod.API_ENV} and {sp_mod.SITE_ENV}")
+        now = self.clock()
+        try:
+            flow = sp.twitch_start(now)
+        except ProviderError as e:
+            raise AccountError(502, e.message) from None
+        with self._lock:
+            self._twitch_flow, self._twitch_outcome = flow, None
+        return {"authorize_url": flow.authorize_url, "expires_in": max(1, int((flow.expires_at - now).total_seconds()))}
+
+    def twitch_link_poll(self) -> dict[str, str]:
+        """``{"state": pending | linked | denied | expired | failed | none}``; denied, expired and
+        failed carry a one-sentence ``message``. ``none``: nothing started since the page started."""
+        self._need(self.streampulse, "The StreamPulse link", sp_mod.API_ENV)
+        with self._lock:
+            flow = self._twitch_flow
+            if flow is not None and self.clock() >= flow.expires_at:
+                self._twitch_flow, flow = None, None
+                self._twitch_outcome = {"state": "expired", "message": TWITCH_LINK_EXPIRED}
+            outcome = self._twitch_outcome
+        if flow is not None:
+            return {"state": "pending"}
+        return dict(outcome) if outcome is not None else {"state": "none"}
+
+    def twitch_link_finish(self, state: str, id_token: str = "", error: str = "") -> None:
+        """Twitch's return, posted by the page's return script. ``state`` must name the one flow
+        started here, which is spent at once whatever follows; any other ``state`` is refused and
+        leaves that flow alone. The ID token goes to StreamPulse only."""
+        sp = self._need(self.streampulse, "The StreamPulse link", sp_mod.API_ENV)
+        with self._lock:
+            flow = self._twitch_flow
+            if flow is None or not state or not hmac.compare_digest(state.encode(), flow.flow_id.encode()):
+                raise AccountError(400, TWITCH_LINK_MISMATCH)
+            self._twitch_flow = None
+        if error == "access_denied":
+            raise self._twitch_ended("denied", TWITCH_LINK_DENIED, 400)
+        if error:
+            raise self._twitch_ended("failed", "Twitch didn't finish the sign-in. Start again.", 400)
+        if self.clock() >= flow.expires_at:
+            raise self._twitch_ended("expired", TWITCH_LINK_EXPIRED, 400)
+        if len(id_token) > sp_mod.ID_TOKEN_MAX or not sp_mod.ID_TOKEN.fullmatch(id_token):
+            raise self._twitch_ended("failed", "Twitch sent back no usable sign-in. Start again.", 400)
+        try:
+            got = sp.twitch_finish(flow, id_token)
+        except ProviderError as e:
+            expired = e.kind == "expired"
+            raise self._twitch_ended("expired" if expired else "failed", e.message, 400 if expired else 502) from None
+        self.tokens.put("streampulse", got)
+        with self._lock:
+            self._twitch_outcome = {"state": "linked"}
+
+    def _twitch_ended(self, state: str, message: str, status: int) -> AccountError:
+        with self._lock:
+            self._twitch_outcome = {"state": state, "message": message}
+        return AccountError(status, message)
 
     # --- keeping it fresh ---------------------------------------------------------------------
 

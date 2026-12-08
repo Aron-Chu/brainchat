@@ -1749,7 +1749,8 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
 
     1. Fetch again each stream last checked over 5 days ago, so the freshness gate (7 days)
        never stops the asking: what Twitch no longer has is dropped, and a VOD that is gone
-       has its text dropped.
+       has its text dropped. The first run after 8 Dec's chat fetch fix fetches every stream
+       again once (that fetch could stop early). A stream that gains Moments is asked again.
     2. Ask about the Moments of streams an earlier run imported but didn't finish asking.
     3. Look up each channel's newest past broadcasts; import those that ended over an hour ago
        and under 14 days ago and aren't done (``--max-vods``, newest first), and ask about each
@@ -1766,15 +1767,21 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     print(f"watch: {len(chans)} channel(s); {used} of {args.daily_calls} call(s) for today used, {budget} for this run")
     code = 0
 
-    stale = watch.streams_to_recheck(store, now, WATCH_RECHECK_AFTER)
+    refetch = not watch.refetched(store)  # chat fetched before 8 Dec's fix could stop early
+    stale = watch.streams_to_recheck(store, now, timedelta(0) if refetch else WATCH_RECHECK_AFTER)
+    failed_rc = 0
     if stale:
-        fetched = gone = failed_rc = dropped = 0
+        fetched = gone = dropped = 0
+        rows = watch.vods(store)
         for sid in stale:
             vod_id = sid.removeprefix("twvod-")
             rc, rep, _, why = _quiet_import(store, data, now, args, vod_id)
             if rc == 0:
                 fetched += 1
                 dropped += int(rep.get("dropped", 0))  # type: ignore[call-overload]
+                row = rows.get(vod_id)
+                if row is not None and row.state == "done" and int(rep.get("added", 0)):  # type: ignore[call-overload]
+                    watch.put_vod(store, vod_id, row.channel, parse_dt(row.ended_at), "imported", now)  # new Moments
             elif rep.get("gone"):
                 gone += 1
                 _, applied = ingest.recheck_windows(store, ingest.stream_windows_with_text(store, sid), (), now)
@@ -1783,9 +1790,13 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
                 failed_rc += 1
                 code = 1
                 print(f"re-check: VOD {vod_id}: {why}")
-        print(f"re-check: {len(stale)} stream(s) last checked over {WATCH_RECHECK_AFTER.days} days ago: {fetched}"
+        why_now = ("imported before 8 Dec's chat fetch fix (that fetch could stop early)" if refetch
+                   else f"last checked over {WATCH_RECHECK_AFTER.days} days ago")  # fmt: skip
+        print(f"re-check: {len(stale)} stream(s) {why_now}: {fetched}"
               f" fetched again, {gone} gone from Twitch (text dropped), {failed_rc} failed;"
               f" {dropped} message(s) deleted on Twitch were dropped")  # fmt: skip
+    if refetch and failed_rc == 0:
+        watch.mark_refetched(store)
 
     known = watch.vods(store)
     todo: list[tuple[str, str, datetime]] = []

@@ -537,6 +537,11 @@ def _fetch_vod_comments(
 
     ``start_s`` and ``end_s`` fetch one part of the VOD: from that offset, up to but not
     including ``end_s``. The first page may hold a few lines from before ``start_s``.
+
+    Twitch can answer "no more" (an empty page, or no next page) with hours of the VOD left,
+    so that answer is checked by asking by offset from just after the last line; only an
+    offset page with nothing new ends the fetch. A part that ends that way before ``end_s``
+    raises ``VodExportError``, so the parts give way to one fetch from the start.
     """
     use_cursor = False
     cursor_disabled = False
@@ -621,6 +626,12 @@ def _fetch_vod_comments(
         if not isinstance(edges, list):
             raise VodExportError("Twitch GQL comments returned an unexpected response shape")
         if not edges:
+            if use_cursor:  # check "no more" by offset from just after the last line
+                use_cursor, cursor = False, None
+                offset_s = max(offset_s + 1, last_offset_s + 1)
+                continue
+            if end_s is not None:
+                raise VodExportError("Twitch GQL comments stopped before the end of a part")
             break
 
         page_cursor: str | None = None
@@ -678,6 +689,12 @@ def _fetch_vod_comments(
             empty_offset_steps = 0
         has_next = bool(((cobj or {}).get("pageInfo") or {}).get("hasNextPage"))
         if not has_next:
+            if use_cursor or added_on_page > 0:  # check "no more" by offset from just after the last line
+                use_cursor, cursor = False, None
+                offset_s = max(offset_s + 1, last_offset_s + 1)
+                continue
+            if end_s is not None:
+                raise VodExportError("Twitch GQL comments stopped before the end of a part")
             break
         if not cursor_disabled and page_cursor:
             if page_cursor not in seen_cursors:

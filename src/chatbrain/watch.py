@@ -12,6 +12,9 @@ never a chat line, a chatter or a title.
   ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
   ``MAX_TRIES`` runs). Rows go 30 days after the stream ended.
 - ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them).
+- ``watch_refetched``: a row once every stream imported before 8 Dec's chat fetch fix was
+  fetched again (that fetch could stop early: a burst of chat each hour, nothing between). A
+  store that had no ``export-vod`` stream when the table came is marked at once.
 """
 
 from __future__ import annotations
@@ -55,14 +58,32 @@ CREATE TABLE IF NOT EXISTS watch_runs (
     calls       INTEGER NOT NULL DEFAULT 0,
     code        INTEGER
 );
+CREATE TABLE IF NOT EXISTS watch_refetched (
+    reason TEXT PRIMARY KEY
+);
 """
+REFETCH = "chat-stops-20261208"
 
 
 def ensure(store: Store) -> None:
     with store.lock:
         if store.conn.in_transaction:
             raise RuntimeError("watch.ensure runs outside a transaction")
+        new = store.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'watch_refetched'").fetchone() is None
         store.conn.executescript(SCHEMA)
+        if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
+            mark_refetched(store)
+
+
+def refetched(store: Store) -> bool:
+    """True once the streams imported before 8 Dec's chat fetch fix were fetched again."""
+    with store.lock:
+        return store.conn.execute("SELECT 1 FROM watch_refetched WHERE reason = ?", (REFETCH,)).fetchone() is not None
+
+
+def mark_refetched(store: Store) -> None:
+    with store.transaction() as c:
+        c.execute("INSERT OR IGNORE INTO watch_refetched (reason) VALUES (?)", (REFETCH,))
 
 
 # --- channels ---------------------------------------------------------------------------------

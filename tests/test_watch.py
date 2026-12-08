@@ -16,7 +16,7 @@ from test_picks_bridge import API, FakeRF
 from test_scale_run import CHANNELS, FakeTwitch, FlakyGateway, _edges, _line, _no_chat, _num
 from test_vod_export import SECRET_KEY, _empty_emote_transport
 
-from chatbrain import cli, gateway, ingest, watch
+from chatbrain import cli, gateway, ingest, teacher, watch
 from chatbrain.picks import commands
 from chatbrain.picks.replayforge import MemoryLink
 from chatbrain.store import Store
@@ -307,6 +307,40 @@ def test_a_message_deleted_on_twitch_is_dropped_at_the_recheck(env, capsys):
     }  # nothing else was dropped
     _gate_passes(env, later + timedelta(days=4))  # checked again 6 days on: good for 7 more
     _no_chat(out)
+
+
+def test_streams_imported_before_the_chat_fetch_fix_are_fetched_again_once(env, capsys):
+    """A store from before 8 Dec's fix (no ``watch_refetched`` table) has every stream fetched
+    again on its next run, once. A stream whose old fetch stopped early gains its Moments, and
+    the same run asks about them."""
+    assert env("watch", "add", "fakechan01") == 0
+    vod = "910010000"
+    sid = f"twvod-{vod}"
+    full = env.twitch.vods[vod]["edges"]
+    env.twitch.vods[vod]["edges"] = full[: len(full) // 4]  # the old fetch stopped a few minutes in
+    assert env.at(env.now) == 0
+    capsys.readouterr()
+    with Store(env.data / cli.DB_NAME) as store:
+        assert watch.refetched(store)  # a store with no stream yet has nothing to fetch again
+        store.conn.executescript("DROP TABLE watch_refetched")  # as a store from before the fix
+    env.twitch.vods[vod]["edges"] = full
+    before = _messages(env)
+    calls = env.gw.calls
+
+    later = env.now + timedelta(hours=1)
+    assert env.at(later) == 0
+    out = capsys.readouterr().out
+    line = _line(out, "re-check:")
+    assert "4 stream(s) imported before 8 Dec's chat fetch fix (that fetch could stop early): 4 fetched again" in line
+    after = _messages(env)
+    assert after[sid] > before[sid] and env.gw.calls > calls  # its new Moments came in and were asked
+    with Store(env.data / cli.DB_NAME) as store:
+        assert watch.refetched(store) and teacher.moments_to_ask(store, later, sid) == 0
+    assert _vods(env)[vod].state == "done"
+    _no_chat(out)
+
+    assert env.at(later + timedelta(hours=1)) == 0
+    assert "re-check:" not in capsys.readouterr().out  # once only
 
 
 def test_a_vod_gone_from_twitch_has_its_text_dropped(env, capsys):

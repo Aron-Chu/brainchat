@@ -8,7 +8,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2 adds moments.score, the hub's score
 DAY_MS = 86_400_000
 KEEP_MS = 30 * DAY_MS  # hosted StreamPulse purges Moments at 30 days; YouTube data must go by then too
 
@@ -18,9 +18,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS moments (
     id TEXT PRIMARY KEY, login TEXT NOT NULL, stream_id TEXT NOT NULL,
     offset_seconds REAL NOT NULL, minute_start INTEGER NOT NULL,
-    stream_live INTEGER NOT NULL DEFAULT 0, reaction_key TEXT, reaction_label TEXT,
+    stream_live INTEGER NOT NULL DEFAULT 0, reaction_key TEXT, reaction_label TEXT, score REAL,
     clock TEXT NOT NULL DEFAULT 'pending',  -- pending | verified | no_clock
     first_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS hub_buckets (start INTEGER PRIMARY KEY, read_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS checks (
     moment_id TEXT NOT NULL, due_at INTEGER NOT NULL, done_at INTEGER,
     PRIMARY KEY (moment_id, due_at));
@@ -75,6 +76,10 @@ def open_store(path) -> sqlite3.Connection:
     row = db.execute("SELECT version FROM schema_version").fetchone()
     if row is None:
         db.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+        db.commit()
+    elif row["version"] == 1:
+        db.execute("ALTER TABLE moments ADD COLUMN score REAL")
+        db.execute("UPDATE schema_version SET version = 2")
         db.commit()
     elif row["version"] != SCHEMA_VERSION:
         raise RuntimeError(f"store schema {row['version']} is not {SCHEMA_VERSION}; move the old store aside")

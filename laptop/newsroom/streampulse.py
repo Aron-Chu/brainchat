@@ -1,6 +1,7 @@
-"""StreamPulse sources: the public Moments feed, stream detail (the VOD clock) and nearby clips."""
+"""StreamPulse sources: the hub's Moments, stream detail (the VOD clock) and nearby clips."""
 
 import logging
+import re
 import urllib.parse
 
 from newsroom import match, store
@@ -8,61 +9,82 @@ from newsroom import match, store
 log = logging.getLogger("newsroom.streampulse")
 
 SOURCE = "streampulse"
+# The hub's top Moments for one bucket of its 24 h activity chart, the list the portal shows.
+WINDOW = "24h"
+BUCKET_MS = 6 * 60_000  # the 24 h chart's bucket
+HUB_LIMIT = 10  # the route's cap
+# A copy built while the bucket was open can be served for up to 11 min (max-age 60 s plus
+# stale-while-revalidate 600 s), so a bucket is read once, 12 min after it ends.
+SETTLE_MS = 12 * 60_000
 LOOKBACK_MS = 12 * 3_600_000
-MAX_PAGES = 5
+MAX_BUCKETS = 8  # a run: the newest bucket first, then older ones a stopped laptop missed
+MAX_CHECKS = 30  # Moments checked in a run, oldest first; the rest wait for the next run
+EMPTY = "no_corpus_peaks_in_bucket"  # a real empty bucket; any other empty answer is read again
 CHECK_AFTER_MS = (15 * 60_000, 2 * 3_600_000, 8 * 3_600_000, 24 * 3_600_000)  # the S1 check schedule
 
 
 def _moment(item):
+    """A hub Moment has no id, so its key is the stream and the minute."""
     if not isinstance(item, dict):
         return None
-    offset, minute = match.num(item.get("offsetSeconds")), match.num(item.get("minuteStart"))
-    mid, login, stream_id = item.get("id"), item.get("login"), item.get("streamId")
-    if not mid or not isinstance(login, str) or not stream_id or offset is None or minute is None:
+    offset, at = match.num(item.get("offsetSeconds")), match.num(item.get("at"))
+    login, stream_id = item.get("login"), item.get("streamId")
+    if not isinstance(login, str) or not login or not stream_id or offset is None or not at:
         return None
-    reaction = item.get("reaction") if isinstance(item.get("reaction"), dict) else {}
+    minute = int(at) // 60_000 * 60_000
+    text = lambda key: item[key] if isinstance(item.get(key), str) and item[key] else None  # noqa: E731
     return {
-        "id": str(mid), "login": login.lower(), "stream_id": str(stream_id),
-        "offset_seconds": float(offset), "minute_start": int(minute),
-        "stream_live": 1 if item.get("streamLive") is True else 0,
-        "reaction_key": reaction.get("key"), "reaction_label": reaction.get("label"),
+        "id": f"{stream_id}:{minute}", "login": login.lower(), "stream_id": str(stream_id),
+        "offset_seconds": float(offset), "minute_start": minute,
+        "reaction_key": text("kind"), "reaction_label": text("label"), "score": match.num(item.get("score")),
     }
 
 
+def buckets_to_read(db, now_ms) -> list[int]:
+    """Bucket starts not read yet, newest first, at most MAX_BUCKETS, none older than LOOKBACK_MS."""
+    newest = (now_ms - SETTLE_MS - BUCKET_MS) // BUCKET_MS * BUCKET_MS
+    oldest = now_ms - LOOKBACK_MS
+    done = {r[0] for r in db.execute("SELECT start FROM hub_buckets WHERE start >= ?", (oldest,))}
+    out, start = [], newest
+    while start >= oldest and len(out) < MAX_BUCKETS:
+        if start not in done:
+            out.append(start)
+        start -= BUCKET_MS
+    return out
+
+
 def poll_moments(client, db, cfg, now_ms) -> str:
-    """Read up to 5 pages of new Moments from the last 12 h; keep only configured streamers."""
-    since = (now_ms - LOOKBACK_MS) // 600_000 * 600_000
-    params = {"sort": "new", "from": since, "limit": 50}
-    kept = new = pages = 0
-    stale = False
-    while pages < MAX_PAGES:
-        data = client.get_json(SOURCE, f"{cfg.api_base}/v1/public/moments", params) or {}
-        pages += 1
-        stale = stale or data.get("stale") is True
-        for item in data.get("items") or []:
+    """Read the hub's top Moments for closed buckets not read yet; keep only configured streamers."""
+    db.execute("DELETE FROM hub_buckets WHERE start < ?", (now_ms - LOOKBACK_MS,))
+    read = kept = new = 0
+    note = ""
+    for start in buckets_to_read(db, now_ms):
+        data = client.get_json(SOURCE, f"{cfg.api_base}/v1/public/hub/moments",
+                               {"bucketT": start, "activityWindow": WINDOW, "limit": HUB_LIMIT}) or {}
+        read += 1
+        status, reason = data.get("status"), data.get("reason")
+        if status != "ready" and reason != EMPTY:
+            said = "; ".join(re.sub(r"[^a-z0-9_]", "", str(x).lower())[:40] for x in (status, reason) if x)
+            note = f" (bucket {store.iso(start)} answered {said or 'nothing'}; read again next run)"
+            break
+        for item in data.get("moments") or []:
             m = _moment(item)
             if m is None or m["login"] not in cfg.streamers:
                 continue
             kept += 1
             inserted = db.execute(
-                "INSERT OR IGNORE INTO moments (id, login, stream_id, offset_seconds, minute_start, stream_live, "
-                "reaction_key, reaction_label, first_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (m["id"], m["login"], m["stream_id"], m["offset_seconds"], m["minute_start"], m["stream_live"],
-                 m["reaction_key"], m["reaction_label"], now_ms),
+                "INSERT OR IGNORE INTO moments (id, login, stream_id, offset_seconds, minute_start, "
+                "reaction_key, reaction_label, score, first_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (m["id"], m["login"], m["stream_id"], m["offset_seconds"], m["minute_start"],
+                 m["reaction_key"], m["reaction_label"], m["score"], now_ms),
             ).rowcount
             if inserted:
                 new += 1
                 db.executemany("INSERT OR IGNORE INTO checks (moment_id, due_at) VALUES (?, ?)",
                                [(m["id"], m["minute_start"] + after) for after in CHECK_AFTER_MS])
-            else:
-                db.execute("UPDATE moments SET stream_live = ?, reaction_key = ?, reaction_label = ? WHERE id = ?",
-                           (m["stream_live"], m["reaction_key"], m["reaction_label"], m["id"]))
+        db.execute("INSERT OR REPLACE INTO hub_buckets (start, read_at) VALUES (?, ?)", (start, now_ms))
         db.commit()
-        cursor = data.get("nextCursor")
-        if not cursor:
-            break
-        params = {**params, "cursor": cursor}
-    return f"moments: {pages} page(s), {kept} for configured streamers, {new} new" + (" (feed says stale)" if stale else "")
+    return f"moments: {read} hub bucket(s), {kept} for configured streamers, {new} new{note}"
 
 
 def _save_clock(db, stream_id, detail, trusted, now_ms):
@@ -96,15 +118,18 @@ def _clip(item):
 
 
 def run_checks(client, db, cfg, now_ms) -> str:
-    """The S1 check for every Moment with a check due: one stream detail call, one clips call."""
+    """The S1 check for Moments with a check due: one stream detail call a stream, one clips call a Moment."""
     rows = db.execute(
         "SELECT * FROM moments m WHERE EXISTS (SELECT 1 FROM checks c WHERE c.moment_id = m.id "
-        "AND c.done_at IS NULL AND c.due_at <= ?) ORDER BY m.minute_start", (now_ms,)).fetchall()
+        "AND c.done_at IS NULL AND c.due_at <= ?) ORDER BY m.minute_start LIMIT ?", (now_ms, MAX_CHECKS)).fetchall()
+    details = {}
     seen = {"exact": 0, "no_vod_data": 0, "other_video": 0, "no_overlap": 0, "no_clock_yet": 0}
     finals = {"verified": 0, "no_clock": 0}
     for m in rows:
-        stream = urllib.parse.quote(m["stream_id"], safe="")
-        detail = client.get_json(SOURCE, f"{cfg.api_base}/v1/portal/analytics/streams/{stream}")
+        if m["stream_id"] not in details:
+            stream = urllib.parse.quote(m["stream_id"], safe="")
+            details[m["stream_id"]] = client.get_json(SOURCE, f"{cfg.api_base}/v1/portal/analytics/streams/{stream}")
+        detail = details[m["stream_id"]]
         clock = _save_clock(db, m["stream_id"], detail, match.trusted_clock(detail), now_ms)
         login = urllib.parse.quote(m["login"], safe="")
         data = client.get_json(SOURCE, f"{cfg.api_base}/v1/channels/{login}/clips", {

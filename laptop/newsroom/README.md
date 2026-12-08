@@ -9,8 +9,8 @@ No pip, no uv.
 
 1. Reads the top Moments the StreamPulse hub shows for each 6-minute bucket of its 24 h
    chart (at most 10 a bucket, across all channels) and keeps the streamers in your config.
-   It reads each bucket once, 12 minutes after it ends, newest first, at most 8 a run, and
-   fills in up to 12 hours the laptop missed. A hub Moment has no id, so its key is
+   It reads each bucket once, 12 minutes after it ends, at most 8 a run: the newest first,
+   with 2 kept for the oldest, so it fills in up to 12 hours the laptop missed. A hub Moment has no id, so its key is
    `streamId:minute`.
 2. About 15 min, 2 h, 8 h and 24 h after each Moment, it reads the stream's VOD clock and
    the Twitch clips near it. A clip links only when it sits on the same VOD and overlaps the
@@ -105,3 +105,5 @@ xdg-open ~/.local/share/streampulse-newsroom/out/newsroom-preview.html
 ```
 
 Only `exact` and `checked` items count as linked. `review set` rewrites the preview at once.
+A run can move an item out of the queue (a stronger Moment or a proving link); `review set`
+then says "No match", and `review list` shows what replaced it.

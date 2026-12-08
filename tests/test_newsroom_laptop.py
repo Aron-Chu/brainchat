@@ -245,7 +245,9 @@ def test_hub_buckets_newest_first_once_each_and_streamer_filter(tmp_path, monkey
     hub = w.hits("/v1/public/hub/moments")
     first = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hub[0]).query))
     assert first == {"bucketT": str(T0 - 6 * MIN), "activityWindow": "24h", "limit": "10"}
-    assert [bucket_of(u) for u in hub] == [T0 - k * 6 * MIN for k in range(1, REAL_MAX_BUCKETS + 1)]
+    newest = [T0 - k * 6 * MIN for k in range(1, REAL_MAX_BUCKETS - streampulse.OLD_SLOTS + 1)]
+    lo = T0 + 18 * MIN - 12 * HOUR  # the oldest start still inside the 12 h lookback
+    assert [bucket_of(u) for u in hub] == newest + [lo + 6 * MIN, lo]
     assert w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 0
     assert all(h["User-Agent"] == "streampulse-newsroom/0.1" for h in w.headers)
     assert w.sleeps == [net.PAUSE_S] * (len(w.calls) - 1)
@@ -253,7 +255,7 @@ def test_hub_buckets_newest_first_once_each_and_streamer_filter(tmp_path, monkey
     w.run(SEEN)
     hub = [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
     assert hub[0] == T0  # the newest settled bucket first
-    assert hub[1] == T0 - (REAL_MAX_BUCKETS + 1) * 6 * MIN  # then the next one not read yet
+    assert hub[1] == newest[-1] - 6 * MIN  # then the newest one not read yet
     ids = {r["id"] for r in w.db.execute("SELECT id FROM moments")}
     assert ids == {mid(), mid("s3", T0 + MIN)}  # fakechan02 is not configured
     stored = "\n".join(w.db.iterdump())
@@ -272,6 +274,20 @@ def test_hub_outage_answer_is_read_again_next_run(tmp_path):
     w.run(SEEN + 5 * MIN)
     assert T0 in [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
     assert w.db.execute("SELECT COUNT(*) FROM moments").fetchone()[0] == 1
+
+
+def test_a_long_catch_up_reads_every_bucket_in_the_lookback(tmp_path, monkeypatch):
+    monkeypatch.setattr(streampulse, "MAX_BUCKETS", REAL_MAX_BUCKETS)
+    w = World(tmp_path)
+    start = T0 + 13 * MIN  # a fresh store: 12 h of buckets unread, as after a long stop
+    lo = -(-(start - 12 * HOUR) // (6 * MIN)) * (6 * MIN)
+    read = []
+    for k in range(40):  # one run every 5 minutes
+        w.run(start + k * 5 * MIN)
+        read += [bucket_of(u) for u in w.hits("/v1/public/hub/moments")]
+    last = (start + 39 * 5 * MIN - 18 * MIN) // (6 * MIN) * (6 * MIN)
+    assert len(read) == len(set(read))
+    assert sorted(read) == list(range(lo, last + 1, 6 * MIN))
 
 
 def test_old_read_buckets_are_forgotten(tmp_path):
@@ -569,6 +585,28 @@ def test_a_version_1_store_gains_the_score_column(tmp_path):
     assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 2
     assert "score" in [c["name"] for c in db.execute("PRAGMA table_info(moments)")]
     db.close()
+    assert store.open_store(path).execute("SELECT version FROM schema_version").fetchone()[0] == 2
+
+
+def test_a_failed_upgrade_leaves_version_1_whole(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript("CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version VALUES (1);"
+                      "CREATE TABLE moments (id TEXT PRIMARY KEY, login TEXT NOT NULL, stream_id TEXT NOT NULL, "
+                      "offset_seconds REAL NOT NULL, minute_start INTEGER NOT NULL, stream_live INTEGER NOT NULL "
+                      "DEFAULT 0, reaction_key TEXT, reaction_label TEXT, clock TEXT NOT NULL DEFAULT 'pending', "
+                      "first_seen INTEGER NOT NULL);"
+                      "CREATE TRIGGER stop BEFORE UPDATE ON schema_version BEGIN SELECT RAISE(ABORT, 'stop'); END;")
+    old.close()
+    with pytest.raises(sqlite3.DatabaseError):
+        store.open_store(path)  # the version update fails after the column was added
+    check = sqlite3.connect(path)
+    assert "score" not in [c[1] for c in check.execute("PRAGMA table_info(moments)")]
+    assert check.execute("SELECT version FROM schema_version").fetchone()[0] == 1
+    check.execute("DROP TRIGGER stop")
+    check.commit()
+    check.close()
     assert store.open_store(path).execute("SELECT version FROM schema_version").fetchone()[0] == 2
 
 

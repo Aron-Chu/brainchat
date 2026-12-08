@@ -117,7 +117,8 @@ def review_set(db, cfg, match_id, verdict, now_ms) -> int:
                          (verdict, now_ms, match_id)).rowcount
     db.commit()
     if not changed:
-        print(f"No match #{match_id}.", file=sys.stderr)
+        print(f"No match #{match_id}. The queue holds the 3 strongest Moments per video and drops a row "
+              "once a link proves another minute, so run `review list` again.", file=sys.stderr)
         return 2
     outputs.write_all(db, cfg.out_dir, now_ms, units_line(db, cfg, now_ms))
     print(f"Match #{match_id}: {verdict}.")

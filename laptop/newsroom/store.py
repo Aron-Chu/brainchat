@@ -78,9 +78,10 @@ def open_store(path) -> sqlite3.Connection:
         db.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
         db.commit()
     elif row["version"] == 1:
-        db.execute("ALTER TABLE moments ADD COLUMN score REAL")
-        db.execute("UPDATE schema_version SET version = 2")
-        db.commit()
+        db.execute("BEGIN")  # the column and the version land together or not at all
+        with db:
+            db.execute("ALTER TABLE moments ADD COLUMN score REAL")
+            db.execute("UPDATE schema_version SET version = 2")
     elif row["version"] != SCHEMA_VERSION:
         raise RuntimeError(f"store schema {row['version']} is not {SCHEMA_VERSION}; move the old store aside")
     return db

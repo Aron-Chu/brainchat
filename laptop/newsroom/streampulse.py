@@ -18,6 +18,7 @@ HUB_LIMIT = 10  # the route's cap
 SETTLE_MS = 12 * 60_000
 LOOKBACK_MS = 12 * 3_600_000
 MAX_BUCKETS = 8  # a run: the newest bucket first, then older ones a stopped laptop missed
+OLD_SLOTS = 2  # of those, kept for the oldest unread, so a long catch-up lets none age out
 MAX_CHECKS = 30  # Moments checked in a run, oldest first; the rest wait for the next run
 EMPTY = "no_corpus_peaks_in_bucket"  # a real empty bucket; any other empty answer is read again
 CHECK_AFTER_MS = (15 * 60_000, 2 * 3_600_000, 8 * 3_600_000, 24 * 3_600_000)  # the S1 check schedule
@@ -41,16 +42,16 @@ def _moment(item):
 
 
 def buckets_to_read(db, now_ms) -> list[int]:
-    """Bucket starts not read yet, newest first, at most MAX_BUCKETS, none older than LOOKBACK_MS."""
+    """Bucket starts not read yet, none older than LOOKBACK_MS, at most MAX_BUCKETS: newest first,
+    plus the OLD_SLOTS oldest. The lookback moves 5 min a run and those slots read 12 min of the
+    oldest, so after a long stop every bucket still in the lookback gets read."""
     newest = (now_ms - SETTLE_MS - BUCKET_MS) // BUCKET_MS * BUCKET_MS
     oldest = now_ms - LOOKBACK_MS
     done = {r[0] for r in db.execute("SELECT start FROM hub_buckets WHERE start >= ?", (oldest,))}
-    out, start = [], newest
-    while start >= oldest and len(out) < MAX_BUCKETS:
-        if start not in done:
-            out.append(start)
-        start -= BUCKET_MS
-    return out
+    todo = [start for start in range(newest, oldest - 1, -BUCKET_MS) if start not in done]
+    if len(todo) <= MAX_BUCKETS:
+        return todo
+    return todo[:MAX_BUCKETS - OLD_SLOTS] + todo[-OLD_SLOTS:]
 
 
 def poll_moments(client, db, cfg, now_ms) -> str:

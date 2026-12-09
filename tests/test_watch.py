@@ -8,12 +8,14 @@ ModelGateway that answers every call unless a test says otherwise. Every store l
 from __future__ import annotations
 
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 from test_picks_bridge import API, FakeRF
-from test_scale_run import CHANNELS, FakeTwitch, FlakyGateway, _edges, _line, _no_chat, _num
+from test_scale_run import CHANNELS, TEXTS, VOD_S, FakeTwitch, FlakyGateway, _edges, _line, _no_chat, _num
 from test_vod_export import SECRET_KEY, _empty_emote_transport
 
 from chatbrain import cli, gateway, ingest, teacher, watch
@@ -128,7 +130,7 @@ def test_runs_import_every_ended_stream_once_and_ask_every_moment(env, capsys):
     assert env("watch", "add", *CHANNELS) == 0
     capsys.readouterr()
 
-    assert env.at(env.now) == 0
+    assert env.at(env.now, "--max-vods", "10") == 0
     out = capsys.readouterr().out
     assert "fakechan01: 4 ended stream(s) to import, 0 live or ended under an hour ago, 0 done before" in out
     assert "watch: importing the newest 10; 2 wait for the next run" in out
@@ -207,17 +209,32 @@ def test_a_vod_that_fails_to_import_is_tried_again(env, capsys):
     _no_chat(out)
 
 
-def test_the_daily_cap_holds_over_runs(env, capsys):
+def test_the_daily_cap_holds_over_runs_and_keeps_calls_for_new_streams_top_moments(env, capsys):
     assert env("watch", "add", "fakechan01") == 0  # 4 VODs, about 11 Moments each
     capsys.readouterr()
 
+    # 1 channel, top 2: 2 of the day's 20 calls stay for the next new stream's strongest 2
     assert env.at(env.now, "--daily-calls", "20") == 0
     out = capsys.readouterr().out
-    assert "20 for this run" in out and "this run's 20 call(s) reached" in out
-    assert env.gw.calls == 20 and "watch: 4 imported, " in out
+    assert "20 for this run" in out
+    for i in range(1, 5):  # each new stream's strongest 2 as it is imported
+        vod = _num(_line(out, f"import {i}/4: VOD"), r"VOD (\d+)")
+        assert f"ask: VOD {vod}: 2 asked, 2 answered" in out
+    assert "; today's calls less the 2 kept for new streams' top 2 reached" in out  # then the rest, cut short
+    assert "Moment(s) wait: 2 of today's calls are kept for new streams' top 2 (2 per watched channel)" in out
+    assert env.gw.calls == 18 and "watch: 4 imported, " in out
     assert any(r.state == "imported" for r in _vods(env).values())
 
+    new = "910090000"  # a stream that ended since: its strongest 2 get the 2 calls kept
+    env.twitch.vods[new] = {"channel": "fakechan01", "started": env.now - timedelta(hours=2), "edges": _edges(77)}
+    env.twitch.recent["fakechan01"].insert(0, new)
     assert env.at(env.now + timedelta(minutes=5), "--daily-calls", "20") == 0
+    out = capsys.readouterr().out
+    assert "18 of 20 call(s) for today used, 2 for this run" in out
+    assert f"ask: VOD {new}: 2 asked, 2 answered" in out and "ask (rest)" not in out
+    assert env.gw.calls == 20
+
+    assert env.at(env.now + timedelta(minutes=10), "--daily-calls", "20") == 0
     out = capsys.readouterr().out
     assert "20 of 20 call(s) for today used, 0 for this run" in out
     assert "Moment(s) wait: the 20 calls for today are used up" in out
@@ -226,8 +243,214 @@ def test_the_daily_cap_holds_over_runs(env, capsys):
     assert env.at(env.now + timedelta(hours=25), "--daily-calls", "20") == 0
     out = capsys.readouterr().out
     assert "0 of 20 call(s) for today used, 20 for this run" in out
-    assert env.gw.calls == 40
+    assert "ask (rest): VOD " in out and env.gw.calls == 38
     _no_chat(out)
+
+
+def _bursts(sizes: list[int]) -> list[dict]:
+    """Background chat every 20 s and, every 200 s from 150 s, a burst by ``sizes[k]`` speakers."""
+    out: list[tuple[int, int, str]] = [(off, 1 + (off // 20) % 30, TEXTS[off % len(TEXTS)])
+                                       for off in range(10, VOD_S - 10, 20)]  # fmt: skip
+    for k, size in enumerate(sizes):
+        out += [(150 + 200 * k + j, 1 + j, TEXTS[j % len(TEXTS)]) for j in range(size)]
+    out.sort()
+    return [
+        {"cursor": f"c{i}", "node": {
+            "id": f"cid-b-{i}", "contentOffsetSeconds": off,
+            "commenter": {"id": f"uid-{s}", "login": f"s{s}", "displayName": f"s{s}"},
+            "message": {"body": text, "fragments": [{"text": text}]},
+        }}
+        for i, (off, s, text) in enumerate(out)
+    ]  # fmt: skip
+
+
+def test_each_streams_strongest_moments_are_asked_first(env, capsys):
+    vod = "910010000"
+    env.twitch.vods[vod]["edges"] = _bursts([8, 9, 10, 11, 12, 13, 14, 15, 16, 30, 24])  # the biggest come last
+    env.twitch.recent["fakechan01"] = [vod]
+    assert env("watch", "add", "fakechan01") == 0
+    capsys.readouterr()
+
+    assert env.at(env.now, "--daily-calls", "4") == 0  # 2 kept for new streams: only the top 2 are asked
+    out = capsys.readouterr().out
+    assert f"ask: VOD {vod}: 2 asked, 2 answered" in out and env.gw.calls == 2
+    with Store(env.data / cli.DB_NAME) as store, store.lock:
+        rows = store.conn.execute(
+            "SELECT w.window_id, w.anchor_at, json_extract(f.json, '$.distinct_posters'),"
+            " json_extract(f.json, '$.n_messages'), EXISTS (SELECT 1 FROM suggestions s WHERE s.window_id = w.window_id)"
+            " FROM windows w JOIN features f ON f.window_id = w.window_id"
+            " WHERE w.stream_id = ? AND w.anchor_kind = 'moment'",
+            (f"twvod-{vod}",),
+        ).fetchall()
+    assert len(rows) > 4
+    strongest = sorted(rows, key=lambda r: (-r[2], -r[3], r[1], r[0]))[:2]
+    assert {r[0] for r in rows if r[4]} == {r[0] for r in strongest}
+    assert {r[0] for r in strongest} != {r[0] for r in sorted(rows, key=lambda r: r[1])[:2]}  # not stream order
+    _no_chat(out)
+
+    assert env.at(env.now + timedelta(hours=25)) == 0  # a day on, the rest, strongest first
+    out = capsys.readouterr().out
+    assert f"ask (rest): VOD {vod}: {len(rows) - 2} asked" in out
+    assert _vods(env)[vod].state == "done"
+
+
+def test_fetches_run_ahead_of_the_import_being_asked_about(env, monkeypatch, capsys):
+    real = cli._fetch_vod
+    lock = threading.Lock()
+    seen = {"now": 0, "most": 0, "full": {}}
+
+    def fetch(now, args):
+        with lock:
+            seen["now"] += 1
+            seen["most"] = max(seen["most"], seen["now"])
+            seen["full"][args.vod] = args.full_chat
+        try:
+            time.sleep(0.05)
+            return real(now, args)
+        finally:
+            with lock:
+                seen["now"] -= 1
+
+    monkeypatch.setattr(cli, "_fetch_vod", fetch)
+    assert env("watch", "add", *CHANNELS) == 0
+    with pytest.raises(SystemExit):
+        env("watch", "run", "--fetch-workers", "9")
+    assert "must be 8 or less" in capsys.readouterr().err
+    capsys.readouterr()
+
+    assert env.at(env.now, "--fetch-workers", "3") == 0
+    out = capsys.readouterr().out
+    assert seen["most"] > 1  # several VODs were fetched at the same time
+    assert "watch: 12 imported, 12 done, 0 failed" in out
+    for i in range(1, 12):  # still imported, and asked about, one at a time in order
+        assert out.index(f"import {i}/12:") < out.index(f"import {i + 1}/12:")
+    assert set(seen["full"]) == {i for c in CHANNELS for i in _ids(c)} and not any(seen["full"].values())
+    _no_chat(out)
+
+
+def test_a_full_chat_channel_imports_every_line(env, monkeypatch, capsys):
+    real = cli._fetch_vod
+    full: dict[str, bool] = {}
+
+    def fetch(now, args):
+        full[args.vod] = args.full_chat
+        return real(now, args)
+
+    monkeypatch.setattr(cli, "_fetch_vod", fetch)
+    assert env("watch", "add", "fakechan01", "--full-chat") == 0
+    assert "watch: fakechan01 added; 4 past broadcast(s)" in (out := capsys.readouterr().out)
+    assert "its streams import every line" in out
+    assert env("watch", "add", "fakechan02") == 0
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 0 VOD(s) done, 0 still asking, 0 failed, 0 given up; picks off; full chat" in out
+    assert "fakechan02: 0 VOD(s) done, 0 still asking, 0 failed, 0 given up; picks off\n" in out
+
+    assert env.at(env.now) == 0
+    assert {v for v, on in full.items() if on} == set(_ids("fakechan01"))
+    assert {v for v, on in full.items() if not on} == set(_ids("fakechan02"))
+    assert all(r.state == "done" for r in _vods(env).values())
+    _no_chat(capsys.readouterr().out)
+
+    assert env("watch", "add", "fakechan01", "--no-full-chat") == 0
+    out = capsys.readouterr().out
+    assert "fakechan01 was already followed" in out and "its streams import the text around Moments" in out
+    assert env("watch", "list") == 0
+    assert "full chat" not in capsys.readouterr().out
+    full.clear()  # the re-check 5 days on fetches its streams without full chat
+    assert env.at(env.now + timedelta(days=5, hours=1)) == 0
+    assert full and not any(full.values())
+    _no_chat(capsys.readouterr().out)
+
+
+class FakeStreamPulse:
+    """StreamPulse's public hub: live channels with viewers, and much else BrainChat ignores."""
+
+    def __init__(self, live: list[dict], status: int = 200) -> None:
+        self.live, self.status, self.requests = live, status, []
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        self.requests.append(req)
+        body = {"poolSize": 1000, "moments": [{"title": "made-up"}], "liveChannels": self.live}
+        return httpx.Response(self.status, json=body)
+
+
+def _hub(monkeypatch, sp: FakeStreamPulse) -> None:
+    monkeypatch.delenv("CHATBRAIN_STREAMPULSE_API", raising=False)
+    monkeypatch.setattr(cli, "_streampulse_transport", lambda: httpx.MockTransport(sp))
+
+
+def test_add_from_streampulse_follows_its_top_live_channels_by_viewers(env, monkeypatch, capsys):
+    sp = FakeStreamPulse([
+        {"login": "fakechan03", "viewers": 500, "chatPerMin": 9.5}, {"login": "fakechan02", "viewers": 900},
+        {"login": "FakeChan01", "viewers": 500}, {"login": "fakechan04", "viewers": 100},  # fakechan04: not on Twitch
+        {"login": "not a name!", "viewers": 9999}, {"login": "fakechan05", "viewers": True},
+        {"login": "fakechan06"}, {"login": "fakechan01", "viewers": 50}, "junk",
+    ])  # fmt: skip
+    _hub(monkeypatch, sp)
+    assert env("watch", "add", "--from-streampulse", "--top", "3") == 0
+    out = capsys.readouterr().out
+    assert "watch: StreamPulse lists 4 live channel(s); taking its top 3 by viewers" in out
+    assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 14 days" in out
+    assert "watch: added fakechan02, fakechan01, fakechan03" in out  # most viewers first, ties by name
+    assert "picks are off for the channels added" in out
+    (req,) = sp.requests
+    assert req.method == "GET" and str(req.url) == "https://api.streampulse.stream/v1/public/hub"
+    assert req.content == b"" and "authorization" not in req.headers and "cookie" not in req.headers
+
+    assert env("watch", "add", "fakechan01", "--from-streampulse", "--top", "4") == 0
+    out = capsys.readouterr().out
+    assert "watch: fakechan01 was already followed" in out
+    assert "watch: from StreamPulse, 0 added, 2 already followed, 1 not on Twitch (not added);" in out
+    assert env("watch", "list") == 0
+    assert "watch: 3 channel(s)" in capsys.readouterr().out
+
+    assert env.at(env.now, "--max-vods", "12") == 0  # chat comes from Twitch's VOD replay, as for any channel
+    assert "watch: 12 imported, 12 done, 0 failed" in (out := capsys.readouterr().out)
+    assert len(sp.requests) == 2  # a run never asks StreamPulse
+    _no_chat(out)
+
+
+@pytest.mark.parametrize(
+    ("argv", "said", "code"),
+    [
+        ((), "name a channel, or add StreamPulse's top channels", 2),
+        (("fakechan01", "--top", "5"), "--top goes with --from-streampulse", 2),
+        (("--from-streampulse", "--full-chat"), "--full-chat is for channels you name", 2),
+    ],
+)
+def test_add_refuses_what_it_cannot_do(env, monkeypatch, capsys, argv, said, code):
+    _hub(monkeypatch, FakeStreamPulse([{"login": "fakechan01", "viewers": 5}]))
+    assert env("watch", "add", *argv) == code
+    assert said in capsys.readouterr().out
+    assert env("watch", "list") == 0 and "watch: no channels" in capsys.readouterr().out
+
+
+def test_add_from_streampulse_when_streampulse_cannot_be_read(env, monkeypatch, capsys):
+    _hub(monkeypatch, FakeStreamPulse([], status=503))
+    assert env("watch", "add", "--from-streampulse") == 1
+    assert "StreamPulse's live channels could not be read: StreamPulse answered HTTP 503" in capsys.readouterr().out
+    assert env("watch", "add", "fakechan01", "--from-streampulse") == 1  # the channels named are still added
+    out = capsys.readouterr().out
+    assert "could not be read" in out and "watch: fakechan01 added" in out
+
+    _hub(monkeypatch, FakeStreamPulse([{"login": "not a name!", "viewers": 3}]))
+    assert env("watch", "add", "--from-streampulse") == 1
+    assert "StreamPulse listed no live channel" in capsys.readouterr().out
+
+
+def test_a_store_from_before_full_chat_gains_the_column(tmp_path):
+    with Store(tmp_path / "db.sqlite") as store:
+        with store.lock:
+            store.conn.executescript(
+                "CREATE TABLE watch_channels (channel TEXT PRIMARY KEY, added_at TEXT NOT NULL);"
+                "INSERT INTO watch_channels VALUES ('fakechan01', '2026-12-01T00:00:00Z');"
+            )
+        watch.ensure(store)
+        watch.ensure(store)  # twice is fine
+        assert watch.channels(store) == ["fakechan01"] and watch.full_chat_channels(store) == set()
+        assert watch.set_full_chat(store, "fakechan01", True) and not watch.set_full_chat(store, "fakechan01", True)
+        assert watch.full_chat_channels(store) == {"fakechan01"}
 
 
 def test_asking_stops_for_the_run_after_streams_in_a_row_stop_and_picks_up_next_run(env, capsys):

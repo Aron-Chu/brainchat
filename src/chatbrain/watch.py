@@ -7,7 +7,8 @@ channel on. These tables hold what that needs to skip finished work, to cap call
 to show the owner what ran. Channel names, VOD IDs, times, counts and short status notes only:
 never a chat line, a chatter or a title.
 
-- ``watch_channels``: the channels to follow.
+- ``watch_channels``: the channels to follow; ``full_chat`` marks one whose streams are
+  imported with every line (``export-vod --full-chat``), not only the text around Moments.
 - ``watch_vods``: one row per VOD a run took up: ``imported`` (Moments still to ask),
   ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
   ``MAX_TRIES`` runs). Rows go 30 days after the stream ended.
@@ -36,8 +37,9 @@ STATES = ("imported", "done", "failed", "gave_up")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_channels (
-    channel  TEXT PRIMARY KEY,
-    added_at TEXT NOT NULL
+    channel   TEXT PRIMARY KEY,
+    added_at  TEXT NOT NULL,
+    full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS watch_vods (
     vod_id     TEXT PRIMARY KEY,
@@ -71,6 +73,11 @@ def ensure(store: Store) -> None:
             raise RuntimeError("watch.ensure runs outside a transaction")
         new = store.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'watch_refetched'").fetchone() is None
         store.conn.executescript(SCHEMA)
+        cols = {r[1] for r in store.conn.execute("PRAGMA table_info(watch_channels)")}
+        if "full_chat" not in cols:  # a store from before 8 Dec's --full-chat
+            store.conn.execute(
+                "ALTER TABLE watch_channels ADD COLUMN full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1))"
+            )
         if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
             mark_refetched(store)
 
@@ -105,6 +112,20 @@ def remove_channel(store: Store, channel: str) -> bool:
 def channels(store: Store) -> list[str]:
     with store.lock:
         return [r[0] for r in store.conn.execute("SELECT channel FROM watch_channels ORDER BY channel")]
+
+
+def set_full_chat(store: Store, channel: str, on: bool) -> bool:
+    """Import this followed channel's streams with every line, or only the text around Moments.
+    True when it changed."""
+    with store.transaction() as c:
+        cur = c.execute("UPDATE watch_channels SET full_chat = ? WHERE channel = ? AND full_chat <> ?",
+                        (int(on), channel, int(on)))  # fmt: skip
+        return cur.rowcount == 1
+
+
+def full_chat_channels(store: Store) -> set[str]:
+    with store.lock:
+        return {r[0] for r in store.conn.execute("SELECT channel FROM watch_channels WHERE full_chat = 1")}
 
 
 # --- VODs -------------------------------------------------------------------------------------

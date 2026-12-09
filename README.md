@@ -286,6 +286,60 @@ to private design notes that are not part of this repo.
 
 Coding agents never open the data folder; see `AGENTS.md`.
 
+## MCP server in Claude Code and Claude Desktop
+
+`chatbrain mcp` is BrainChat's private MCP server. It runs on this PC over stdio and answers with
+counts and status only, never chat text, speakers, channels or IDs. It has four tools:
+`brainchat_status`, `brainchat_doctor`, `brainchat_demo_run` and `brainchat_eval_run` (both runs
+use made-up chat). It also has one prompt, Weekly check. See `docs/mcp.md`.
+
+1. Check the setup, then install the `mcp` extra once, so the first start doesn't wait on a
+   download:
+
+   ```powershell
+   uv run --project C:\Users\Aron\brainchat chatbrain --data-dir C:\brainchat-scale doctor
+   ```
+
+   ```powershell
+   uv run --project C:\Users\Aron\brainchat --extra mcp python -c "import mcp"
+   ```
+
+2. Claude Code, for every project (`--scope user`). The command is `add-json` because the
+   PowerShell `claude` shim drops a bare `--`:
+
+   ```powershell
+   claude mcp add-json brainchat '{"type":"stdio","command":"C:\\Users\\Aron\\.local\\bin\\uv.exe","args":["run","--project","C:\\Users\\Aron\\brainchat","--extra","mcp","chatbrain","mcp"],"env":{"CHATBRAIN_DATA":"C:\\brainchat-scale"}}' --scope user
+   ```
+
+   ```powershell
+   claude mcp get brainchat
+   ```
+
+   The second command should say it's connected. In a new Claude Code session, run the weekly
+   check with `/mcp__brainchat__weekly_check`.
+
+3. Claude Desktop. This PC's Claude Desktop (the Microsoft Store build) reads
+   `C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`.
+   The command below adds the `brainchat` entry and keeps everything else in the file:
+
+   ```powershell
+   $cfg = "C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; if (-not $c.Contains("mcpServers")) { $c["mcpServers"] = [ordered]@{} }; $c["mcpServers"]["brainchat"] = [ordered]@{ command = "C:\Users\Aron\.local\bin\uv.exe"; args = @("run", "--project", "C:\Users\Aron\brainchat", "--extra", "mcp", "chatbrain", "mcp"); env = [ordered]@{ CHATBRAIN_DATA = "C:\brainchat-scale" } }; $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
+   ```
+
+   Then quit Claude Desktop from its tray icon and open it again. Quitting also stops every
+   Claude Code session running in the app, so wait until none is working. In a chat, the `+`
+   menu lists Weekly check under brainchat.
+
+To remove it later:
+
+```powershell
+claude mcp remove brainchat --scope user
+```
+
+```powershell
+$cfg = "C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; $c["mcpServers"].Remove("brainchat"); $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
+```
+
 ## Layout
 
 - `config/labels_v1.json`: label scheme v1 (spec section 4) and guide version.

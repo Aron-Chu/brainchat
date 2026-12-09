@@ -78,21 +78,29 @@ def run(
     out: Callable[[str], None],
     *,
     limit: int | None = None,
+    summary: dict[str, Any] | None = None,
 ) -> int:
+    """``nr`` None reads the keyword path alone. ``summary``, when given, is filled with the same
+    numbers as the output (counts, rates' parts and codes only), for the private MCP server."""
     entries = json.loads(Path(questions).read_text(encoding="utf-8"))
     if limit is not None:
         entries = entries[:limit]
     is_gateway = isinstance(nr, gateway.GatewayNarrator)
     provider = nr.label if is_gateway else "Ollama"
-    try:
-        nr.check()
-    except (ollama.OllamaError, gateway.GatewayError) as exc:
-        out(f"{provider}: {exc}")
-        return 1
-    st = nr.state(fresh=True)
-    if not st.ok:
-        out(f"{provider}: {PROBLEM.get(st.problem or '', st.problem)}")
-        return 1
+    if nr is not None:
+        try:
+            nr.check()
+        except (ollama.OllamaError, gateway.GatewayError) as exc:
+            out(f"{provider}: {exc}")
+            if summary is not None:
+                summary["problem"] = "unreachable"
+            return 1
+        st = nr.state(fresh=True)
+        if not st.ok:
+            out(f"{provider}: {PROBLEM.get(st.problem or '', st.problem)}")
+            if summary is not None:
+                summary["problem"] = st.problem or "unknown"
+            return 1
     n = len(entries)
     m_intent = m_filters = k_intent = k_filters = 0
     failed: Counter[str] = Counter()
@@ -109,6 +117,8 @@ def run(
                 if got["intent"] == expect["intent"]:
                     k_intent += 1
                     k_filters += same(got, expect) == []
+                if nr is None:
+                    continue
                 try:
                     raw = nr.interpret(e["q"], schema=schema, previous=None, previous_rows=[], scheme=scheme)
                 except narrator.StepTimeout:
@@ -129,7 +139,17 @@ def run(
                     m_intent += 1
                     m_filters += same(q, expect) == []
     met = n and m_intent / n >= BAR_INTENT and m_filters / n >= BAR_FILTERS
-    if is_gateway:
+    if summary is not None:
+        summary.update(
+            questions=n,
+            keyword={"intent": k_intent, "filters": k_filters},
+            model=None if nr is None else {"intent": m_intent, "filters": m_filters},
+            bar_met=None if nr is None else bool(met),
+            failed=dict(failed),
+        )
+    if nr is None:
+        pass
+    elif is_gateway:
         out(
             f"gateway model ({nr.spec}): exact intent {_rate(m_intent, n)}, exact filters {_rate(m_filters, n)}"
             f" (prompt {narrator.PROMPT_VERSION})"
@@ -144,6 +164,7 @@ def run(
         out(f"local model {nr.model}: exact intent {_rate(m_intent, n)}, exact filters {_rate(m_filters, n)}"
             f" (prompt {narrator.PROMPT_VERSION})")  # fmt: skip
     out(f"keyword path: exact intent {_rate(k_intent, n)}, exact filters {_rate(k_filters, n)}")
-    out(f"bar: {BAR_INTENT:.0%} intent, {BAR_FILTERS:.0%} filters: {'met' if met else 'not met'}")
+    if nr is not None:
+        out(f"bar: {BAR_INTENT:.0%} intent, {BAR_FILTERS:.0%} filters: {'met' if met else 'not met'}")
     out("failed: " + (", ".join(f"{code} {k}" for code, k in sorted(failed.items())) or "none"))
     return 0

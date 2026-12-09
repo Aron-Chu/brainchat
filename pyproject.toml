@@ -21,9 +21,17 @@ dependencies = [
 [project.scripts]
 chatbrain = "chatbrain.cli:main"
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.3.0",
+]
+
 [build-system]
 requires = ["uv_build>=0.10.5,<0.11.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["chatbrain", "brainchat_mcp"]
 
 [dependency-groups]
 dev = [

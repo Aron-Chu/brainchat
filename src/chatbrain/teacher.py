@@ -431,10 +431,12 @@ def run_gateway(
     all_moments: bool = False,
     stream_id: str | None = None,
     stop_when: Callable[[], bool] | None = None,
+    strongest: bool = False,
 ) -> int:
     """Suggest for up to ``limit`` eligible windows using ModelGateway; returns recorded row count.
 
-    With ``all_moments``, ``stream_id`` keeps the batch to that stream's Moments (``after-stream``).
+    With ``all_moments``, ``stream_id`` keeps the batch to that stream's Moments (``after-stream``),
+    and ``strongest`` takes them most posters first instead of in stream order (``watch run``).
     ``stop_when`` is asked before each window; once it says yes no further window is asked
     (``scale-run --max-calls``).
     """
@@ -450,7 +452,8 @@ def run_gateway(
         return iso(now + timedelta(seconds=clock() - started))
 
     recorded = 0
-    for window_id in _candidates(store, now_s, limit, all_moments=all_moments, stream_id=stream_id):
+    for window_id in _candidates(store, now_s, limit, all_moments=all_moments, stream_id=stream_id,
+                                 strongest=strongest):  # fmt: skip
         if stop_when is not None and stop_when():
             break
         with store.lock:
@@ -475,17 +478,41 @@ def moments_to_ask(store: Store, now: datetime, stream_id: str) -> int:
         ).fetchone()[0]
 
 
+def moments_asked(store: Store, stream_id: str) -> int:
+    """How many of ``stream_id``'s Moments have an answer: a suggestion, or the owner's label."""
+    with store.lock:
+        return store.conn.execute(
+            "SELECT COUNT(*) FROM windows w WHERE w.anchor_kind = 'moment' AND w.stream_id = :stream"
+            " AND (EXISTS (SELECT 1 FROM suggestions s WHERE s.window_id = w.window_id AND s.error IS NULL)"
+            " OR EXISTS (SELECT 1 FROM labels l WHERE l.window_id = w.window_id AND l.origin = 'aron'"
+            " AND (l.answers_json <> '{}' OR l.not_sure_json <> '{}')))",
+            {"stream": stream_id},
+        ).fetchone()[0]
+
+
+# A Moment's strength: how many people posted in its window, then how many lines.
+_STRONGEST_FIRST = (
+    "COALESCE(json_extract(f.json, '$.distinct_posters'), 0) DESC,"
+    " COALESCE(json_extract(f.json, '$.n_messages'), 0) DESC, "
+)
+
+
 def _candidates(
-    store: Store, now_s: str, limit: int, *, all_moments: bool = False, stream_id: str | None = None
-) -> list[str]:
+    store: Store, now_s: str, limit: int, *, all_moments: bool = False, stream_id: str | None = None,
+    strongest: bool = False,
+) -> list[str]:  # fmt: skip
     if stream_id is not None and not all_moments:
         raise ValueError("stream_id needs all_moments")
+    if strongest and not all_moments:
+        raise ValueError("strongest needs all_moments")
     with store.lock:
         if all_moments:
             only = "" if stream_id is None else " AND w.stream_id = :stream"
+            join = " LEFT JOIN features f ON f.window_id = w.window_id" if strongest else ""
+            first = _STRONGEST_FIRST if strongest else ""
             sql = (
-                f"SELECT w.window_id FROM windows w WHERE {_ELIGIBLE_ALL_MOMENTS}{only}"
-                " ORDER BY w.anchor_at, w.window_id LIMIT :limit"
+                f"SELECT w.window_id FROM windows w{join} WHERE {_ELIGIBLE_ALL_MOMENTS}{only}"
+                f" ORDER BY {first}w.anchor_at, w.window_id LIMIT :limit"
             )
         else:
             sql = (

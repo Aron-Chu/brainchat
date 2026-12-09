@@ -94,17 +94,29 @@ to private design notes that are not part of this repo.
    `watch run` by hand or hourly:
 
    ```
-   uv run chatbrain watch add <channel>...
-   uv run chatbrain watch run [--max-vods 10] [--max-calls 300] [--daily-calls 1000]
+   uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat]
+   uv run chatbrain watch add --from-streampulse [--top 50]
+   uv run chatbrain watch run [--max-vods 30] [--fetch-workers 3] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
    uv run chatbrain watch list
    powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 [-DataDir PATH] [-DailyCalls N] [-Remove]
    ```
 
+   `--from-streampulse` adds the live channels with the most viewers on StreamPulse right
+   now (one read of its public hub: names and viewer counts only). Run it again later to add
+   that moment's top channels. Chat never comes from StreamPulse: every channel's chat comes
+   from Twitch's VOD replay. `--full-chat` imports a channel's streams with every line, not
+   only the text around Moments; `--no-full-chat` switches it back, and the extra text goes
+   at each stream's next re-check.
+
    Each run fetches again every stream last checked over 5 days ago (dropping what Twitch
-   deleted since), imports each stream that ended over 1 hour and under 14 days ago, asks
-   ModelGateway about its Moments as soon as it is imported, and sends picks for channels
-   whose picks are on. A long stream's chat downloads in up to 6 parts at once. It prints
-   counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
+   deleted since) and imports each stream that ended over 1 hour and under 14 days ago, up to
+   `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once,
+   ahead of the one being imported, and a long stream's chat downloads in up to 6 parts at
+   once. As each stream is imported it asks ModelGateway about that stream's `--top-moments`
+   strongest Moments (the most people posting). Then it asks about the rest, newest stream
+   first, while calls last, keeping `--top-moments` calls per watched channel of the day's
+   `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on. It
+   prints counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
    `watch list` shows each run's result.
 
    Picks leave out raided and bot-heavy Moments (counted as `raid` and `bot_heavy`). To let
@@ -308,6 +320,7 @@ Coding agents never open the data folder; see `AGENTS.md`.
 - `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
 - `scripts/schedule-expiry.ps1`: registers the daily `chatbrain expire` task (C27).
 - `src/chatbrain/watch.py`: the channels `chatbrain watch` follows, each VOD's state, each run's counts, and the run lock.
+- `src/chatbrain/streampulse_top.py`: StreamPulse's live channels by viewers, for `watch add --from-streampulse` (names only).
 - `scripts/schedule-watch.ps1`: registers the hourly `chatbrain watch run` task.
 - `compose.yaml`: Label Studio 1.23.2 (pinned by digest) on `127.0.0.1:14610`, telemetry off, every Linux capability dropped and `no-new-privileges`.
 - `docs/LABELING_GUIDE.md`: the labeling guide (`cb_guide_2026_11_06_v1`); its definitions equal `labels_v1.json` `help`.

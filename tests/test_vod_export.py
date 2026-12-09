@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import threading
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -883,18 +884,28 @@ def _comments_transport(
     *,
     fail_offset: int | None = None,
     empty_offset: int | None = None,
+    empty_times: int | None = None,
+    push_back: int = 0,
     quirk: str | None = None,
 ) -> httpx.MockTransport:
     """Comment pages of 25. Like Twitch, a page asked by offset starts a few lines early;
     ``offsets`` gets each offset asked, asking for ``fail_offset`` is always HTTP 500 and
-    for ``empty_offset`` an empty page. ``quirk`` is a way Twitch says "no more" too early:
-    ``cursor_empty`` (every page asked by cursor is empty), ``cursor_runs_out`` (no next page
-    three cursor pages after an offset page) or ``offset_no_next`` (no next page on any page
-    asked by offset)."""
+    for ``empty_offset`` an empty page (only its first ``empty_times`` asks, when given).
+    The first ``push_back`` requests get an empty page, as Twitch answers a burst. ``quirk``
+    is a way Twitch says "no more" too early: ``cursor_empty`` (every page asked by cursor is
+    empty), ``cursor_runs_out`` (no next page three cursor pages after an offset page) or
+    ``offset_no_next`` (no next page on any page asked by offset)."""
     depth: dict[str, int] = {}
+    asked = {"all": 0, "empty": 0}
+    lock = threading.Lock()
+    empty = httpx.Response(200, json={"data": {"video": {"comments": {"edges": [], "pageInfo": {}}}}})
 
     def handler(req: httpx.Request) -> httpx.Response:
         v = json.loads(req.content)["variables"]
+        with lock:
+            asked["all"] += 1
+            if asked["all"] <= push_back:
+                return empty
         if "cursor" in v:
             if quirk == "cursor_empty":
                 return httpx.Response(200, json={"data": {"video": {"comments": {"edges": [], "pageInfo": {}}}}})
@@ -906,7 +917,10 @@ def _comments_transport(
             if off == fail_offset:
                 return httpx.Response(500)
             if off == empty_offset:
-                return httpx.Response(200, json={"data": {"video": {"comments": {"edges": [], "pageInfo": {}}}}})
+                with lock:
+                    asked["empty"] += 1
+                    if empty_times is None or asked["empty"] <= empty_times:
+                        return empty
             start = next((i for i, e in enumerate(edges) if e["node"]["contentOffsetSeconds"] >= off - 10), len(edges))
             d = 0
         page = edges[start : start + 25]
@@ -982,18 +996,59 @@ def test_twitch_saying_no_more_with_vod_left_loses_no_chat(quirk: str) -> None:
 
 
 def test_a_part_cut_short_gives_way_to_one_fetch_from_the_start() -> None:
-    """An empty page asked by offset inside a part, with the VOD going on, leaves a hole: the
-    parts give way to one fetch from the start."""
+    """An empty page asked by offset inside a part, with the VOD going on, leaves a hole. It is
+    asked again after each wait; still empty, the part is fetched again on its own, and still
+    empty after that, the parts give way to one fetch from the start."""
     edges = _long_vod_edges()
     offsets: list[int] = []
+    waits: list[float] = []
     third = LONG_VOD_S * 2 // vod_export.FETCH_PARTS
     transport = _comments_transport(edges, offsets, empty_offset=third)
     with vod_export.make_gql_client(transport=transport) as client:
         rows, cut = vod_export._fetch_comments_in_parts(
-            client, lambda: vod_export.make_gql_client(transport=transport), "999000111", duration_s=LONG_VOD_S
-        )
+            client, lambda: vod_export.make_gql_client(transport=transport), "999000111", duration_s=LONG_VOD_S,
+            sleep=waits.append,
+        )  # fmt: skip
     assert [r.comment_id for r in rows] == [e["node"]["id"] for e in edges] and not cut
-    assert offsets.count(0) == 2 and offsets.count(third) == 1  # the first part, then the fetch from the start
+    tries = 1 + len(vod_export.EMPTY_WAIT_S)
+    assert offsets.count(0) == 2 and offsets.count(third) == 2 * tries  # the part twice, then the fetch from the start
+    assert waits == [*vod_export.EMPTY_WAIT_S] * 2
+
+
+def test_twitch_pushing_back_with_empty_pages_loses_no_chat() -> None:
+    """8 Dec: Twitch answers a burst of requests with empty pages for about 10 seconds. The
+    fetch waits and asks again, where it used to read the whole VOD as having no chat."""
+    edges = _long_vod_edges()
+    offsets: list[int] = []
+    waits: list[float] = []
+    transport = _comments_transport(edges, offsets, push_back=2)
+    with vod_export.make_gql_client(transport=transport) as client:
+        rows, cut = vod_export._fetch_vod_comments(client, "999000111", duration_s=LONG_VOD_S, sleep=waits.append)
+    assert [r.comment_id for r in rows] == [e["node"]["id"] for e in edges] and not cut
+    assert waits == [*vod_export.EMPTY_WAIT_S[:2]] and offsets[0] == 0  # the third ask, still from the start
+
+    waits.clear()  # pushing back for longer than every wait: no chat read
+    transport = _comments_transport(edges, offsets, push_back=99)
+    with vod_export.make_gql_client(transport=transport) as client:
+        rows, _ = vod_export._fetch_vod_comments(client, "999000111", duration_s=LONG_VOD_S, sleep=waits.append)
+    assert rows == [] and waits == [*vod_export.EMPTY_WAIT_S]
+
+
+def test_a_part_that_fails_is_fetched_again_on_its_own() -> None:
+    """A part Twitch pushed back on is fetched again alone once the others are done, not the
+    whole VOD from the start."""
+    edges = _long_vod_edges()
+    offsets: list[int] = []
+    third = LONG_VOD_S * 2 // vod_export.FETCH_PARTS
+    tries = 1 + len(vod_export.EMPTY_WAIT_S)
+    transport = _comments_transport(edges, offsets, empty_offset=third, empty_times=tries)
+    with vod_export.make_gql_client(transport=transport) as client:
+        rows, cut = vod_export._fetch_comments_in_parts(
+            client, lambda: vod_export.make_gql_client(transport=transport), "999000111", duration_s=LONG_VOD_S,
+            sleep=lambda _s: None,
+        )  # fmt: skip
+    assert [r.comment_id for r in rows] == [e["node"]["id"] for e in edges] and not cut
+    assert offsets.count(0) == 1 and offsets.count(third) == tries + 1  # no fetch from the start
 
 
 def test_export_vod_of_a_long_vod_writes_what_one_fetch_writes(monkeypatch: pytest.MonkeyPatch) -> None:

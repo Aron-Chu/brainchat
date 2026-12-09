@@ -1346,7 +1346,9 @@ def _export_vod(
             f" {imp.skipped_language} skipped (language), {imp.skipped_expired} skipped (expired)"
         )
         rechecked = dropped = 0
-        if before:  # fetched before: what Twitch no longer has goes, and the windows count as checked
+        if before and not res.comments_read:  # Twitch's push-back reads as no chat: that deletes nothing
+            print("deletion check: skipped, this fetch read no chat; the stored chat stays")
+        elif before:  # fetched before: what Twitch no longer has goes, and the windows count as checked
             fresh = parse_export(res.payload)
             rechecked, applied = ingest.recheck_windows(store, before, fresh.windows, min(fresh.exported_at, now))
             dropped = applied.messages_dropped
@@ -1762,7 +1764,7 @@ def _prefetch(args: argparse.Namespace, now: datetime, items: list[tuple[str, bo
 
 WATCH_RECENT = 20  # past broadcasts looked up per channel and run: more than 14 days of daily streams
 WATCH_MAX_VODS = 30  # --max-vods's default
-WATCH_FETCH_WORKERS = 3  # --fetch-workers's default: VODs fetched at once (each in up to 6 parts)
+WATCH_FETCH_WORKERS = 1  # --fetch-workers's default: Twitch caps chat reads per machine, so more draws push-back
 WATCH_FETCH_WORKERS_MAX = 8
 WATCH_TOP_MOMENTS = 2  # --top-moments's default: each stream's strongest Moments, asked first
 WATCH_FROM_STREAMPULSE_TOP = 50  # watch add --from-streampulse --top's default
@@ -1905,12 +1907,14 @@ def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
     by: dict[str, Counter[str]] = {c: Counter() for c in chans}
     for row in watch.vods(store).values():
         by.setdefault(row.channel, Counter())[row.state] += 1
+    moments = teacher.moments_by_channel(store, now)
     print(f"watch: {len(chans)} channel(s)")
     for c in chans:
         k = by[c]
+        stored, answered, askable = moments.get(c, (0, 0, 0))
         print(f"  {c}: {k['done']} VOD(s) done, {k['imported']} still asking, {k['failed']} failed,"
-              f" {k['gave_up']} given up; picks {'on' if c in on else 'off'}"
-              f"{'; full chat' if c in full else ''}")  # fmt: skip
+              f" {k['gave_up']} given up; Moments: {stored} stored, {answered} answered, {askable} to ask;"
+              f" picks {'on' if c in on else 'off'}{'; full chat' if c in full else ''}")  # fmt: skip
     print(f"calls in the last 24 hours: {watch.calls_since(store, now - timedelta(hours=24))}"
           f" (watch run --daily-calls, {WATCH_DAILY_CALLS} by default)")  # fmt: skip
     runs = watch.recent_runs(store)
@@ -1970,7 +1974,11 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         with contextlib.closing(_prefetch(args, now, items, args.fetch_workers)) as ahead_all:
             for sid, (vod_id, _), ahead in zip(stale, items, ahead_all, strict=True):
                 rc, rep, _, why = _quiet_import(store, data, now, args, vod_id, ahead=ahead)
-                if rc == 0:
+                if rc == 0 and not int(rep.get("comments", 0)):  # type: ignore[call-overload]
+                    failed_rc += 1  # the stored chat stayed (export-vod's deletion check skips such a fetch)
+                    code = 1
+                    print(f"re-check: VOD {vod_id}: Twitch sent no chat; checked again next run")
+                elif rc == 0:
                     fetched += 1
                     dropped += int(rep.get("dropped", 0))  # type: ignore[call-overload]
                     row = rows.get(vod_id)
@@ -2083,6 +2091,8 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             for i, ((vod_id, ch, end), ahead) in enumerate(zip(todo, ahead_all, strict=True), 1):
                 rc, rep, took, why = _quiet_import(store, data, now, args, vod_id, ahead=ahead)
                 head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
+                if rc == 0 and "added" in rep and not int(rep.get("comments", 0)):  # type: ignore[call-overload]
+                    rc, why = 1, "Twitch sent no chat (it pushes back on bursts); fetched again next run"
                 if rc != 0 or "added" not in rep:
                     failed += 1
                     code = 1

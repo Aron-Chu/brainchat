@@ -8,6 +8,7 @@ ModelGateway that answers every call unless a test says otherwise. Every store l
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,7 @@ from test_picks_bridge import API, FakeRF
 from test_scale_run import CHANNELS, TEXTS, VOD_S, FakeTwitch, FlakyGateway, _edges, _line, _no_chat, _num
 from test_vod_export import SECRET_KEY, _empty_emote_transport
 
-from chatbrain import cli, gateway, ingest, teacher, watch
+from chatbrain import cli, gateway, ingest, teacher, vod_export, watch
 from chatbrain.picks import commands
 from chatbrain.picks.replayforge import MemoryLink
 from chatbrain.store import Store
@@ -178,7 +179,10 @@ def test_runs_import_every_ended_stream_once_and_ask_every_moment(env, capsys):
 
     assert env("watch", "list", "--now", (env.now + timedelta(minutes=121)).isoformat()) == 0
     out = capsys.readouterr().out
-    assert "fakechan01: 4 VOD(s) done, 0 still asking, 0 failed, 0 given up; picks off" in out
+    # every Moment of a done stream is stored and answered, none left to ask
+    m = re.search(r"fakechan01: 4 VOD\(s\) done, 0 still asking, 0 failed, 0 given up;"
+                  r" Moments: (\d+) stored, (\d+) answered, 0 to ask; picks off", out)  # fmt: skip
+    assert m and int(m[1]) > 0 and m[1] == m[2]
     assert f"calls in the last 24 hours: {calls}" in out
     assert out.count("; ok") == 3
     _no_chat(out)
@@ -224,6 +228,89 @@ def test_a_vod_that_fails_to_import_is_tried_again(env, capsys):
     assert env("watch", "list") == 0
     out = capsys.readouterr().out
     assert "1 failed" in out and "exit 1" in out
+    _no_chat(out)
+
+
+def test_a_stream_twitch_sends_no_chat_for_is_fetched_again_not_done(env, monkeypatch, capsys):
+    """Twitch answers a burst with empty pages. A stream read as having no chat used to be
+    marked done and never fetched again; now it is failed and fetched again next run."""
+    monkeypatch.setattr(vod_export, "EMPTY_WAIT_S", (0, 0, 0))
+    vod = "910010000"
+    full = env.twitch.vods[vod]["edges"]
+    env.twitch.vods[vod]["edges"] = []
+    assert env("watch", "add", "fakechan01") == 0
+    capsys.readouterr()
+
+    assert env.at(env.now) == 1
+    out = capsys.readouterr().out
+    assert f"VOD {vod} (fakechan01): Twitch sent no chat" in out and "watch: 3 imported, 3 done, 1 failed" in out
+    assert _vods(env)[vod].state == "failed" and f"twvod-{vod}" not in _messages(env)
+    _no_chat(out)
+
+    env.twitch.vods[vod]["edges"] = full  # Twitch answers this time
+    assert env.at(env.now + timedelta(hours=1)) == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 1 ended stream(s) to import" in out and "watch: 1 imported, 1 done, 0 failed" in out
+    assert _vods(env)[vod].state == "done" and _messages(env)[f"twvod-{vod}"] > 0
+    _no_chat(out)
+
+
+def test_a_recheck_that_reads_no_chat_keeps_the_stored_chat(env, monkeypatch, capsys):
+    """A re-check fetch that reads no chat deleted every stored line as "deleted on Twitch".
+    Now it keeps them, counts as failed, and the stream is checked again next run."""
+    monkeypatch.setattr(vod_export, "EMPTY_WAIT_S", (0, 0, 0))
+    assert env("watch", "add", "fakechan01") == 0
+    assert env.at(env.now) == 0
+    capsys.readouterr()
+    before = _messages(env)
+    vod = "910010000"
+    full = env.twitch.vods[vod]["edges"]
+    env.twitch.vods[vod]["edges"] = []
+
+    later = env.now + timedelta(days=6)
+    assert env.at(later) == 1
+    out = capsys.readouterr().out
+    assert f"re-check: VOD {vod}: Twitch sent no chat; checked again next run" in out
+    assert "4 stream(s) last checked over 5 days ago: 3 fetched again, 0 gone from Twitch (text dropped), 1 failed" in out
+    assert _messages(env) == before
+    _no_chat(out)
+
+    env.twitch.vods[vod]["edges"] = full
+    assert env.at(later + timedelta(hours=1)) == 0
+    out = capsys.readouterr().out
+    assert "1 stream(s) last checked over 5 days ago: 1 fetched again" in out and _messages(env) == before
+    _gate_passes(env, later + timedelta(hours=1))
+
+
+def test_streams_marked_done_with_no_chat_before_the_fix_are_fetched_again_once(env, capsys):
+    """Before 8 Dec's fix a stream Twitch pushed back on was marked done with nothing stored.
+    Such a stream is fetched again once; one in another language (chat counted, no English
+    window) stays done."""
+    assert env("watch", "add", "fakechan01") == 0
+    assert env.at(env.now) == 0
+    capsys.readouterr()
+    empty, other = "910090000", "910080000"
+    for vod in (empty, other):
+        env.twitch.vods[vod] = {"channel": "fakechan01", "started": env.now - timedelta(hours=3), "edges": _edges(77)}
+        env.twitch.recent["fakechan01"].insert(0, vod)
+    end = env.now - timedelta(hours=2)
+    with Store(env.data / cli.DB_NAME) as store:
+        for vod in (empty, other):
+            watch.put_vod(store, vod, "fakechan01", end, "done", env.now)
+        with store.transaction() as c:
+            c.execute(
+                "INSERT INTO stream_activity (stream_id, channel, start_at, end_at, bin_s, counts_json, exported_at,"
+                " imported_at, expires_at) VALUES (?, 'fakechan01', ?, ?, 10, '[0, 4, 1]', ?, ?, ?)",
+                (f"twvod-{other}", *[(env.now + timedelta(days=d)).isoformat() for d in (-1, -1, 0, 0, 29)]),
+            )
+            c.execute("DELETE FROM watch_refetched WHERE reason = ?", (watch.NO_CHAT,))  # as a store from before
+
+    later = env.now + timedelta(hours=1)
+    assert env.at(later) == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 1 ended stream(s) to import, 0 live or ended under an hour ago, 5 done before" in out
+    assert f"import 1/1: VOD {empty} (fakechan01)" in out and _vods(env)[empty].state == "done"
+    assert _messages(env)[f"twvod-{empty}"] > 0 and _vods(env)[other].state == "done"
     _no_chat(out)
 
 
@@ -361,8 +448,9 @@ def test_a_full_chat_channel_imports_every_line(env, monkeypatch, capsys):
     assert env("watch", "add", "fakechan02") == 0
     assert env("watch", "list") == 0
     out = capsys.readouterr().out
-    assert "fakechan01: 0 VOD(s) done, 0 still asking, 0 failed, 0 given up; picks off; full chat" in out
-    assert "fakechan02: 0 VOD(s) done, 0 still asking, 0 failed, 0 given up; picks off\n" in out
+    none = "0 VOD(s) done, 0 still asking, 0 failed, 0 given up; Moments: 0 stored, 0 answered, 0 to ask"
+    assert f"fakechan01: {none}; picks off; full chat" in out
+    assert f"fakechan02: {none}; picks off\n" in out
 
     assert env.at(env.now) == 0
     assert {v for v, on in full.items() if on} == set(_ids("fakechan01"))

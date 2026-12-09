@@ -490,6 +490,23 @@ def moments_asked(store: Store, stream_id: str) -> int:
         ).fetchone()[0]
 
 
+def moments_by_channel(store: Store, now: datetime) -> dict[str, tuple[int, int, int]]:
+    """Each channel's Twitch VOD Moments in the store: (stored, answered, askable now). Answered is a
+    suggestion or the owner's label (``moments_asked``); askable is ``moments_to_ask``'s rule. Counts only."""
+    answered = (
+        "(EXISTS (SELECT 1 FROM suggestions s WHERE s.window_id = w.window_id AND s.error IS NULL)"
+        " OR EXISTS (SELECT 1 FROM labels l WHERE l.window_id = w.window_id AND l.origin = 'aron'"
+        " AND (l.answers_json <> '{}' OR l.not_sure_json <> '{}')))"
+    )
+    with store.lock:
+        rows = store.conn.execute(
+            f"SELECT w.channel, COUNT(*), SUM({answered}), SUM({_ELIGIBLE_ALL_MOMENTS}) FROM windows w"
+            " WHERE w.anchor_kind = 'moment' AND w.stream_id LIKE 'twvod-%' GROUP BY w.channel",
+            {"now": iso(now)},
+        ).fetchall()
+    return {r[0]: (int(r[1]), int(r[2] or 0), int(r[3] or 0)) for r in rows}
+
+
 # A Moment's strength: how many people posted in its window, then how many lines.
 _STRONGEST_FIRST = (
     "COALESCE(json_extract(f.json, '$.distinct_posters'), 0) DESC,"

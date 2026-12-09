@@ -15,7 +15,10 @@ never a chat line, a chatter or a title.
 - ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them).
 - ``watch_refetched``: a row once every stream imported before 8 Dec's chat fetch fix was
   fetched again (that fetch could stop early: a burst of chat each hour, nothing between). A
-  store that had no ``export-vod`` stream when the table came is marked at once.
+  store that had no ``export-vod`` stream when the table came is marked at once. A second row,
+  ``NO_CHAT``, marks the one-time step that sent every ``done`` VOD with no stored window and
+  no chat counted in its activity back to ``failed`` (a stream in another language keeps chat
+  counts, so it stays ``done``): until 8 Dec's fix, Twitch's push-back on a burst read as a stream with no chat.
 """
 
 from __future__ import annotations
@@ -65,6 +68,7 @@ CREATE TABLE IF NOT EXISTS watch_refetched (
 );
 """
 REFETCH = "chat-stops-20261208"
+NO_CHAT = "no-chat-20261208"  # done VODs with nothing stored went back to failed, once
 
 
 def ensure(store: Store) -> None:
@@ -80,6 +84,15 @@ def ensure(store: Store) -> None:
             )
         if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
             mark_refetched(store)
+        with store.transaction() as c:  # once: VODs marked done while Twitch's push-back read as no chat
+            if c.execute("INSERT OR IGNORE INTO watch_refetched (reason) VALUES (?)", (NO_CHAT,)).rowcount:
+                c.execute(
+                    "UPDATE watch_vods SET state = 'failed', tries = 0, note = ? WHERE state = 'done'"
+                    " AND NOT EXISTS (SELECT 1 FROM windows w WHERE w.stream_id = 'twvod-' || watch_vods.vod_id)"
+                    " AND NOT EXISTS (SELECT 1 FROM stream_activity a, json_each(a.counts_json) b"  # chat, no English
+                    " WHERE a.stream_id = 'twvod-' || watch_vods.vod_id AND b.value > 0)",
+                    ("read no chat before 8 Dec's fix; fetched again",),
+                )
 
 
 def refetched(store: Store) -> bool:

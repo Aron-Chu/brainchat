@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -541,7 +542,7 @@ def test_marker_holds_only_stream_id(tmp_path):
     assert {r[1] for r in s.conn.execute("PRAGMA table_info(imported_streams)")} == {"path", "stream_id", "exported_at"}
     assert {r[1] for r in s.conn.execute("PRAGMA table_info(stream_activity)")} == {
         "stream_id", "channel", "start_at", "end_at", "title", "bin_s", "counts_json", "exported_at",
-        "imported_at", "expires_at",
+        "imported_at", "expires_at", "emotes_json",
     }  # fmt: skip
     # The schema text is in the database file, and P0's ask tests check those bytes for a refused
     # question's words, "started" and "chatter" among them.
@@ -549,7 +550,7 @@ def test_marker_holds_only_stream_id(tmp_path):
     assert "started" not in schema and "chatter" not in schema
     with pytest.raises(sqlite3.IntegrityError), s.conn:
         s.conn.execute(
-            "INSERT INTO stream_activity VALUES ('fs-09', 'fakechan01', 'a', 'b', NULL, 60, '[]', 'c', 'd', 'e')"
+            "INSERT INTO stream_activity VALUES ('fs-09', 'fakechan01', 'a', 'b', NULL, 60, '[]', 'c', 'd', 'e', NULL)"
         )
 
 
@@ -637,3 +638,74 @@ def test_activity_reads_wait_for_the_lock(tmp_path, call):
         assert not done.wait(0.3), "the call ran while another thread held the store's lock"
     assert done.wait(10)
     t.join(10)
+
+
+# --- Emote counts per 10 s (format /4; combined graph ENGINE.md section 1) ----------------------
+
+
+def _counted(a: StreamActivity, top="fake-kekw", name="KEKW") -> StreamActivity:
+    """``a`` with made-up emote counts: about half its people, ``top`` in every counted bin, null where missed."""
+    people = tuple(None if c is None else c // 2 for c in a.chatters)
+    tops = tuple(None if n is None or n == 0 else top for n in people)
+    return dataclasses.replace(a, emote_people=people, top_emotes=tops, emote_names=(Emote(top, name),))
+
+
+def test_emote_counts_round_trip_and_missed_bins_stay_null(tmp_path):
+    s = Store(tmp_path / "cb.db")
+    a = _counted(_activity())
+    assert a.emote_people[3] is None and a.top_emotes[3] is None  # bin 3 was missed
+    assert _put(s, a, S0 + timedelta(days=1), S0 + timedelta(days=2)) == "written"
+    got = s.stream_activity("fs-01", now=S0 + timedelta(days=2))
+    assert got == a
+    assert got.emote_people[3] is None and got.top_emotes[3] is None
+    assert s.channel_activity("fakechan01", now=S0 + timedelta(days=2)) == [a]
+    # counts only: no text, speaker or per-user ID in the column
+    raw = s.conn.execute("SELECT emotes_json FROM stream_activity").fetchone()[0]
+    assert set(json.loads(raw)) == {"people", "top", "names"}
+    # a stream without emote counts reads back with none
+    assert _put(s, _activity("fs-02"), S0 + timedelta(days=1), S0 + timedelta(days=2)) == "written"
+    plain = s.stream_activity("fs-02", now=S0 + timedelta(days=2))
+    assert plain.emote_people is None and plain.top_emotes is None and plain.emote_names == ()
+
+
+def test_newer_export_without_emote_counts_keeps_them_only_for_the_same_people_counts(tmp_path):
+    s = Store(tmp_path / "cb.db")
+    now = S0 + timedelta(days=5)
+    counted = _counted(_activity())
+    assert _put(s, counted, S0 + timedelta(days=1), now) == "written"
+    # a /2 re-export of the same chat (offline, say): same people counts, so the emote counts stay
+    assert _put(s, _activity(title="Retitled"), S0 + timedelta(days=2), now) == "written"
+    kept = s.stream_activity("fs-01", now=now)
+    assert kept.title == "Retitled" and kept.emote_people == counted.emote_people
+    # different people counts: the emote counts were checked against the old ones, so they go
+    assert _put(s, _activity(base=9), S0 + timedelta(days=3), now) == "written"
+    assert s.stream_activity("fs-01", now=now).emote_people is None
+    # a newer /4 brings them back; an older one changes nothing
+    assert _put(s, _counted(_activity(base=9), top="fake-lul", name="LUL"), S0 + timedelta(days=4), now) == "written"
+    assert _put(s, counted, S0 + timedelta(days=1), now) == "kept"
+    assert s.stream_activity("fs-01", now=now).top_emotes[0] == "fake-lul"
+
+
+def test_schema_step_adds_the_emote_counts_column_to_an_older_store(tmp_path):
+    path = tmp_path / "cb.db"
+    old = Store(path)
+    with old.conn:  # the store as it was before format /4: no emotes_json
+        old.conn.execute("DROP TABLE stream_activity")
+        old.conn.execute(
+            "CREATE TABLE stream_activity (stream_id TEXT PRIMARY KEY, channel TEXT NOT NULL, start_at TEXT NOT NULL,"
+            " end_at TEXT NOT NULL, title TEXT, bin_s INTEGER NOT NULL CHECK (bin_s = 10), counts_json TEXT NOT NULL,"
+            " exported_at TEXT NOT NULL, imported_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+        )
+        old.conn.execute(
+            "INSERT INTO stream_activity VALUES ('fs-01', 'fakechan01', ?, ?, 'Made-up stream 1', 10, '[1,2]', ?, ?, ?)",
+            (iso(S0), iso(S0 + timedelta(seconds=20)), iso(S0), iso(S0), iso(S0 + timedelta(days=30))),
+        )
+    old.close()
+    s = Store(path)
+    assert [r[1] for r in s.conn.execute("PRAGMA table_info(stream_activity)")][-1] == "emotes_json"
+    got = s.stream_activity("fs-01", now=S0 + timedelta(days=1))
+    assert got.chatters == (1, 2) and got.emote_people is None
+    s.close()
+    Store(path).close()  # a second open finds the column and changes nothing
+    schema = " ".join(r[0] for r in sqlite3.connect(path).execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    assert "started" not in schema and "chatter" not in schema

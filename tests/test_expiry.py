@@ -10,6 +10,7 @@ from chatbrain import expiry, ingest
 from chatbrain.export_format import (
     EXPORT_FORMAT,
     EXPORT_FORMAT_V2,
+    EXPORT_FORMAT_V4,
     Emote,
     Export,
     Message,
@@ -745,3 +746,29 @@ def test_tally_dies_with_counts_at_30d(tmp_path):
     assert _faces_count(store, "fs-02") == 0
     assert store.backfill_moment_emotes(NOW) == 0  # a marked or expired stream is never filled again
     assert _count(store, "moment_emotes") == 0
+
+
+def test_emote_counts_expire_with_their_stream_line(tmp_path):
+    # Format /4: a stream's emote counts live in its activity line and go when it does (30 days).
+    store = Store(tmp_path / "cb.db")
+    a = _stream()
+    people = tuple(None if c is None else 3 for c in a.chatters)
+    tops = tuple(None if n is None else "fake-heron31laugh" for n in people)
+    counted = dataclasses.replace(
+        a, emote_people=people, top_emotes=tops, emote_names=(Emote("fake-heron31laugh", "Heron31Laugh"),)
+    )
+    src = tmp_path / "inbox" / "e4.json"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(dump_export(Export(EXPORT_FORMAT_V4, NOW, "vod", (_win("w-1"),), (counted,))))
+    ingest.import_export(store, src, tmp_path / "imported", NOW)
+    assert store.stream_activity("fs-01", now=T) == counted
+    assert b"fake-heron31laugh" in _db_bytes(tmp_path) and b"Heron31Laugh" in _db_bytes(tmp_path)
+
+    expiry.run(store, T, tmp_path / "imported")  # text expiry leaves the counts
+    assert store.stream_activity("fs-01", now=T).emote_people == people
+
+    assert store.stream_activity("fs-01", now=A_DUE) is None  # left out before any sweep
+    expiry.run(store, A_DUE, tmp_path / "imported")
+    assert _count(store, "stream_activity") == 0
+    store.close()
+    assert b"fake-heron31laugh" not in _db_bytes(tmp_path) and b"Heron31Laugh" not in _db_bytes(tmp_path)

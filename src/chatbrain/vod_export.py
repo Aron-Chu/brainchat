@@ -1,5 +1,5 @@
 """Privacy-hardened Twitch VOD exporter: turns a public Twitch VOD (or local VOD chat JSON)
-into a strict ``chatbrain-export/2`` file ready for ``chatbrain import``.
+into a strict ``chatbrain-export/4`` file (``/2`` without the clip lookup) ready for ``chatbrain import``.
 
 Security & privacy invariants (matching ``docs/export-format.md`` and ``AGENTS.md``):
 - Only ``https://gql.twitch.tv`` is permitted for live VOD fetches, with ``trust_env=False``
@@ -44,7 +44,7 @@ from . import scrub
 from .export_format import (
     ACTIVITY_BIN_S,
     EXPORT_FORMAT_V2,
-    EXPORT_FORMAT_V3,
+    EXPORT_FORMAT_V4,
     MAX_ACTIVITY_BINS,
     MAX_CHATTERS,
     MAX_CLIP_VIEWS,
@@ -1121,15 +1121,33 @@ def apply_third_party_emotes(
 
 
 def build_activity(meta: VodMeta, comments: Sequence[RawComment], *, duration_s: int) -> StreamActivity:
-    """Count distinct posters per 10-second bin across ``[0, duration_s)``."""
+    """Count distinct posters per 10-second bin across ``[0, duration_s)``, and their emotes.
+
+    Per bin: ``chatters``, the distinct posters; ``emote_people``, those of them with at least one
+    emote in that bin (each poster once, however many emote lines); ``top_emotes``, the emote ID
+    the most of them used, ties to the lowest ID, so the same chat always counts the same. Emotes
+    are whatever ``c.emotes`` holds, so third-party ones count once ``apply_third_party_emotes``
+    tagged them. The poster sets live only in memory, here; only counts and public emote IDs leave.
+    """
     capped_s = min(duration_s, MAX_ACTIVITY_BINS * ACTIVITY_BIN_S)
     n_bins = max(1, math.ceil(capped_s / ACTIVITY_BIN_S))
     bins: list[set[str]] = [set() for _ in range(n_bins)]
+    emote_bins: list[set[str]] = [set() for _ in range(n_bins)]
+    used_by: list[dict[str, set[str]]] = [{} for _ in range(n_bins)]  # emote ID -> its posters
+    names: dict[str, str] = {}  # emote ID -> its name, for the top emotes
     for c in comments:
         b = c.offset_ms // (ACTIVITY_BIN_S * 1000)
         if 0 <= b < n_bins:
             bins[b].add(c.commenter_key)
+            if c.emotes:
+                emote_bins[b].add(c.commenter_key)
+                for e in c.emotes:
+                    used_by[b].setdefault(e.id, set()).add(c.commenter_key)
+                    names.setdefault(e.id, e.name)
     counts = tuple(min(len(s), MAX_CHATTERS) for s in bins)
+    # A subset of the bin's posters, capped the same way, so never more than ``counts``.
+    emote_people = tuple(min(len(s), MAX_CHATTERS) for s in emote_bins)
+    tops = tuple(min(u, key=lambda k: (-len(u[k]), k)) if u else None for u in used_by)
     title = meta.title
     if meta.game:
         if not title:
@@ -1144,6 +1162,9 @@ def build_activity(meta: VodMeta, comments: Sequence[RawComment], *, duration_s:
         title=title,
         bin_s=ACTIVITY_BIN_S,
         chatters=counts,
+        emote_people=emote_people,
+        top_emotes=tops,
+        emote_names=tuple(Emote(id=k, name=names[k]) for k in sorted({t for t in tops if t is not None})),
     )
 
 
@@ -1384,10 +1405,11 @@ def build_vod_export(
     full_chat: bool = False,
     clips: Sequence[Clip] | None = None,
 ) -> VodExportResult:
-    """Build and strictly validate a ``chatbrain-export/2`` payload from VOD metadata & comments.
+    """Build and strictly validate a ``chatbrain-export/4`` payload from VOD metadata & comments.
 
-    With ``clips`` (even empty: they were looked up) the payload is ``chatbrain-export/3`` and
-    carries them on the stream; ``None`` means nobody looked, so it stays ``/2``.
+    With ``clips`` (even empty: they were looked up) the payload is ``chatbrain-export/4``: it
+    carries them and the emote counts on the stream. ``None`` means nobody looked, so it stays
+    ``/2``, with neither: a ``/4`` with no clips would wipe the stream's stored ones on import.
     """
     if language is not None:
         meta = VodMeta(
@@ -1449,8 +1471,10 @@ def build_vod_export(
             and (title := _clean_clip_title(scrub.scrub(c.title, names, {}, counts))) is not None
         )[:MAX_CLIPS]
         activity = dataclasses.replace(activity, clips=kept_clips)
+    else:
+        activity = dataclasses.replace(activity, emote_people=None, top_emotes=None, emote_names=())
     exp = Export(
-        format=EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V3,
+        format=EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V4,
         exported_at=exported_at,
         source="vod",
         windows=tuple(windows),
@@ -1496,7 +1520,7 @@ def export_vod(
     """Fetch a Twitch VOD (or load a local JSON dump) and return a validated export.
 
     A live fetch also reads the VOD's viewer clip titles (unless ``viewer_clips`` is False) and
-    writes ``chatbrain-export/3``; a local JSON dump writes ``/2``.
+    writes ``chatbrain-export/4``, with the emote counts; a local JSON dump writes ``/2``.
     """
     truncated = False
     clips: tuple[Clip, ...] | None = None

@@ -6,8 +6,11 @@ check and the same guard against posts from another site). The world route retur
 labels only; the ask route also returns the written answer, which can quote chat (speakers as ``s1``…):
 
 - ``GET /api/v1/world``: every stream with its people-chatting counts per 10 s (``null`` where a
-  bin was not recorded; no list at all when the counts are missing or expired) and its Moments
-  (window ID, number, offsets from the stream's start, peak, the shown labels and message count);
+  bin was not recorded; no list at all when the counts are missing or expired), its emote counts
+  per 10 s when it has them (format /4: ``emote_bins``, how many of those people used an emote,
+  and ``top_emotes``, the emote ID the most of them used; both ``null`` where ``bins`` is, both
+  ``null`` as a whole for a stream without emote counts) and its Moments (window ID, number,
+  offsets from the stream's start, peak, the shown labels and message count);
 - ``POST /api/v1/ask``: a JSON body ``{"q", "thread_id"?, "window_id"?, "stream_id"?}`` runs and
   stores one ask exactly as ``POST /ask`` does (``ask.submit``) and returns the answer's line,
   result window IDs, counts and steps. Times in the line are times into the window's stream
@@ -24,7 +27,8 @@ per-window speaker (``s1``…), its text and its emote IDs; once the text expire
 No message ID, login, display name or any value stable across windows is sent.
 
 Emotes: each Moment carries its most-used emote IDs with counts (from its counts, kept after text
-expires), and the world and the lines route each carry ``emotes``, every emote ID they name with
+expires), each stream with emote counts its top emote per 10 s, and the world and the lines route
+each carry ``emotes``, every emote ID they name with
 its name and its picture on the provider's public CDN (``emote_url``; None for made-up and unknown
 IDs). Each stream carries its channel's Twitch picture URL as ``avatar`` once the page has it
 (``pictures``), else None. Studio's Content-Security-Policy allows pictures from those hosts only
@@ -50,7 +54,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .. import providers
-from ..export_format import iso
+from ..export_format import StreamActivity, iso
 from . import app as app_mod
 
 API_VERSION = 1
@@ -166,13 +170,16 @@ def _error(status: int, message: str) -> JSONResponse:
 
 
 def world_rev(page: app_mod.Page) -> str:
-    """A short tag that changes when the stored windows, labels, predictions, suggestions or counts change."""
+    """A short tag that changes when the stored windows, labels, predictions, suggestions or counts
+    (emote counts included) change."""
     with page.store.lock:
         row = page.store.conn.execute(
             "SELECT (SELECT COUNT(*) FROM windows), (SELECT COALESCE(MAX(id), 0) FROM labels),"
             " (SELECT COUNT(*) FROM predictions), (SELECT COUNT(*) FROM suggestions WHERE error IS NULL),"
             " (SELECT COUNT(*) FROM stream_activity), (SELECT COUNT(*) FROM stream_activity_expired),"
-            " (SELECT COUNT(*) FROM windows WHERE text_state = 'expired')"
+            " (SELECT COUNT(*) FROM windows WHERE text_state = 'expired'),"
+            # a re-export's newer counts, and a stream that gained (or lost) its emote counts
+            " (SELECT MAX(imported_at) FROM stream_activity), (SELECT COUNT(emotes_json) FROM stream_activity)"
         ).fetchone()
     return hashlib.sha256(json.dumps(list(row)).encode()).hexdigest()[:12]
 
@@ -241,6 +248,19 @@ def _top_emotes(m: app_mod.Moment, names: dict[str, str], emotes: _Emotes) -> li
     for k, _ in used[:MOMENT_EMOTES]:
         emotes.add(k, names[k])
     return [{"id": k, "count": v} for k, v in used[:MOMENT_EMOTES]]
+
+
+def _emote_bins(act: StreamActivity, names: dict[str, str], emotes: _Emotes) -> dict[str, list[Any] | None]:
+    """A stream's emote counts per 10 s (format /4), next to its ``bins``: ``emote_bins`` (people
+    who used an emote) and ``top_emotes`` (the emote ID the most of them used, ``null`` when nobody
+    did); both ``null`` where a bin was not recorded, and as a whole for a stream without them.
+    Each top emote goes into ``emotes`` with its name (the export's, else the channel's) and picture."""
+    if act.emote_people is None or act.top_emotes is None:
+        return {"emote_bins": None, "top_emotes": None}
+    known = {e.id: e.name for e in act.emote_names}
+    for emote_id in sorted({t for t in act.top_emotes if t is not None}):
+        emotes.add(emote_id, known.get(emote_id) or names.get(emote_id, ""))
+    return {"emote_bins": list(act.emote_people), "top_emotes": list(act.top_emotes)}
 
 
 def _text_state(m: app_mod.Moment) -> str:
@@ -369,10 +389,10 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         ms = page.moments(wins, now, p)
         app_mod._number(ms, wins, act)
         people = None
+        names = _emote_names(page, s.channel)
         if act is not None:
             lead = round((act.started_at - base).total_seconds())  # 0: the counts set the base
-            people = {"first_s": lead, "bins": list(act.chatters)}
-        names = _emote_names(page, s.channel)
+            people = {"first_s": lead, "bins": list(act.chatters), **_emote_bins(act, names, emotes)}
         moments = []
         for m in ms:
             row = _moment(m, base)

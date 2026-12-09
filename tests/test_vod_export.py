@@ -176,8 +176,9 @@ def test_gql_export_privacy_mentions_emotes_and_integrity_fallback() -> None:
 
     # Must strictly pass BrainChat's own fail-closed parser
     parsed = export_format.parse_export(res.payload)
-    # A live export looks clips up, so it is /3 even when the VOD has none (this mock serves none).
-    assert parsed.format == export_format.EXPORT_FORMAT_V3
+    # A live export looks clips up, so it is /4 even when the VOD has none (this mock serves none).
+    assert parsed.format == export_format.EXPORT_FORMAT_V4
+    assert parsed.streams[0].emote_people is not None and max(parsed.streams[0].emote_people) > 0
     assert len(parsed.streams) == 1
     assert parsed.streams[0].title == "Fake Stream With Control Chars"
     assert parsed.streams[0].clips == () and res.clips == 0
@@ -1231,7 +1232,7 @@ def test_fetch_vod_clips_stops_at_max_pages_and_caps_count() -> None:
     assert clips[0].offset_s == 599 and clips[-1].offset_s == 100  # the 500 most viewed
 
 
-def test_export_vod_writes_v3_with_viewer_clips_and_v2_without() -> None:
+def test_export_vod_writes_v4_with_viewer_clips_and_v2_without() -> None:
     now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
     started_at = now - timedelta(hours=3)
     pages = [[_clip_node(300, "fake clip for @FakeClipper", 12), _clip_node(1500, "past the VOD's end", 99)]]
@@ -1252,7 +1253,8 @@ def test_export_vod_writes_v3_with_viewer_clips_and_v2_without() -> None:
 
     res, seen = run(True)
     parsed = export_format.parse_export(res.payload)
-    assert parsed.format == export_format.EXPORT_FORMAT_V3 and len(seen) == 1
+    assert parsed.format == export_format.EXPORT_FORMAT_V4 and len(seen) == 1
+    assert parsed.streams[0].emote_people is not None  # /4 carries the emote counts
     assert res.clips == 1
     assert parsed.streams[0].clips == (export_format.Clip(offset_s=300, title="fake clip for @user", views=12),)
     assert b"FakeClipper" not in res.payload
@@ -1261,6 +1263,7 @@ def test_export_vod_writes_v3_with_viewer_clips_and_v2_without() -> None:
     parsed = export_format.parse_export(res.payload)
     assert parsed.format == export_format.EXPORT_FORMAT_V2 and seen == []
     assert res.clips == 0 and parsed.streams[0].clips == ()
+    assert parsed.streams[0].emote_people is None and parsed.streams[0].top_emotes is None
 
 
 def test_build_keeps_only_clips_inside_the_48_hour_activity_line() -> None:
@@ -1471,3 +1474,75 @@ def test_export_from_json_scrubs_display_names_and_pii_and_prints_counts_only(
     )
     for leak in ("名前", "fakeviewer", "fakechan02", "example.com", "555-123", "KEKW"):
         assert leak not in stdout
+
+
+# --- Emote counts per 10 s (format /4; combined graph ENGINE.md section 1) ----------------------
+
+
+def _emote_meta(duration_s: int = 60) -> vod_export.VodMeta:
+    started = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    return vod_export.VodMeta(
+        vod_id="777000111", channel="fakechan01", title="Made-up emotes", started_at=started, duration_s=duration_s
+    )
+
+
+def _say(i: int, at_s: float, speaker: str, *emotes: str) -> vod_export.RawComment:
+    """A made-up comment by ``speaker`` at ``at_s`` with ``fake-<name>`` emotes."""
+    em = tuple(export_format.Emote(id=f"fake-{e.lower()}", name=e) for e in emotes)
+    return vod_export.RawComment(f"c{i}", int(at_s * 1000), speaker, None, " ".join(emotes) or "hi chat", em)
+
+
+def test_emote_people_counts_each_poster_once_and_never_more_than_chatters() -> None:
+    comments = [_say(i, 1 + i * 0.5, "s1", "KEKW") for i in range(10)]  # one poster, ten emote lines
+    comments += [_say(20, 3, "s2"), _say(21, 4, "s3")]  # two posters with no emote
+    comments += [_say(30, 12, "s4"), _say(31, 15, "s5", "LUL", "KEKW"), _say(32, 16, "s5", "LUL")]
+    act = vod_export.build_activity(_emote_meta(), comments, duration_s=60)
+    assert act.chatters == (3, 2, 0, 0, 0, 0)
+    assert act.emote_people == (1, 1, 0, 0, 0, 0)
+    assert act.top_emotes == ("fake-kekw", "fake-kekw", None, None, None, None)  # one person each: the lower ID
+    assert act.emote_names == (export_format.Emote(id="fake-kekw", name="KEKW"),)
+    assert all(e <= c for e, c in zip(act.emote_people, act.chatters))
+
+
+def test_top_emote_is_the_one_most_people_used_ties_to_the_lowest_id() -> None:
+    lines = [
+        _say(1, 1, "s1", "LUL"), _say(2, 2, "s1", "LUL"), _say(3, 3, "s1", "LUL"),  # 1 person, 3 lines
+        _say(4, 4, "s2", "Pog"), _say(5, 5, "s3", "Pog"),  # 2 people: wins on people, not lines
+        _say(6, 12, "s1", "Pog"), _say(7, 13, "s2", "KEKW"),  # a tie: fake-kekw < fake-pog
+        _say(8, 14, "s3", "Pog"), _say(9, 15, "s4", "KEKW"),
+    ]  # fmt: skip
+    for comments in (lines, list(reversed(lines))):  # the same chat counts the same in any order
+        act = vod_export.build_activity(_emote_meta(), comments, duration_s=60)
+        assert act.top_emotes[:2] == ("fake-pog", "fake-kekw")
+        assert act.emote_people[:2] == (3, 4)
+        assert [e.id for e in act.emote_names] == ["fake-kekw", "fake-pog"]
+
+
+def test_a_7tv_emote_counts_once_tagged() -> None:
+    seventv = {"fakeLaugh": export_format.Emote(id="7tv-fake-laugh", name="fakeLaugh")}
+    comments = [
+        vod_export.RawComment("c1", 2000, "s1", None, "fakeLaugh fakeLaugh"),
+        vod_export.RawComment("c2", 3000, "s2", None, "so fakeLaugh"),
+        vod_export.RawComment("c3", 4000, "s3", None, "no emote here"),
+    ]
+    untagged = vod_export.build_activity(_emote_meta(), comments, duration_s=60)
+    assert untagged.emote_people[0] == 0 and untagged.top_emotes[0] is None
+    act = vod_export.build_activity(_emote_meta(), vod_export.apply_third_party_emotes(comments, seventv), duration_s=60)
+    assert act.chatters[0] == 3 and act.emote_people[0] == 2
+    assert act.top_emotes[0] == "7tv-fake-laugh"
+    assert act.emote_names == (export_format.Emote(id="7tv-fake-laugh", name="fakeLaugh"),)
+
+
+def test_v4_export_carries_emote_counts_and_no_names_of_people() -> None:
+    meta = _emote_meta(600)
+    now = meta.started_at + timedelta(days=1)
+    comments = [_say(i, 5 + i, f"s{i % 7 + 1}", "KEKW" if i % 3 else "LUL") for i in range(400)]
+    exp = export_format.parse_export(vod_export.build_vod_export(meta, comments, now=now, clips=()).payload)
+    s = exp.streams[0]
+    assert exp.format == export_format.EXPORT_FORMAT_V4
+    assert len(s.emote_people) == len(s.chatters) == 60
+    assert s.top_emotes[1] == "fake-kekw" and s.emote_names[0].name == "KEKW"
+    assert all(e is None or 0 <= e <= c for e, c in zip(s.emote_people, s.chatters))
+    # without the clip lookup it stays /2, so a re-import never wipes the stored clips
+    exp2 = export_format.parse_export(vod_export.build_vod_export(meta, comments, now=now).payload)
+    assert exp2.format == export_format.EXPORT_FORMAT_V2 and exp2.streams[0].emote_people is None

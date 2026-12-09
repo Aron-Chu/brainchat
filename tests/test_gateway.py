@@ -922,3 +922,101 @@ def test_bad_json_does_not_bench_a_model_and_a_timeout_benches_it_for_15s() -> N
         assert attempts == ["gpt-6.2-sol"]
     finally:
         nr.close()
+
+
+# --- 12. A model that answers without reading the prompt is benched, not retried every ask ---------
+
+
+def _reply_with_usage(content: str, prompt_tokens: int, cached: int | None = None) -> httpx.Response:
+    usage: dict[str, Any] = {"prompt_tokens": prompt_tokens, "completion_tokens": 9}
+    if cached is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}], "usage": usage})
+
+
+def test_a_canned_reply_that_read_a_sliver_of_the_prompt_benches_the_model_for_15_minutes() -> None:
+    attempts: list[str] = []
+    now_t = [100.0]
+    stubs = {"gpt-6.2-sol"}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(
+                200,
+                json=_status_payload(
+                    {"gpt-6.2-sol": _health_entry(latency_ms=600.0), "gpt-6.1-sol": _health_entry(latency_ms=900.0)}
+                ),
+            )
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.2-sol", "gpt-6.1-sol"])
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        attempts.append(mid)
+        if mid in stubs:  # a canned one-liner, billed for a few dozen tokens of a prompt thousands long
+            return _reply_with_usage("Keep going, you are doing great.", prompt_tokens=40)
+        return _reply_with_usage(_valid_query_json(), prompt_tokens=len(req.content) // 4)
+
+    def ask() -> dict[str, Any]:
+        return nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, transport=httpx.MockTransport(handler), cooldown_s=60.0, clock=lambda: now_t[0]
+    )
+    try:
+        assert ask()["intent"] == "list_moments"
+        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]
+        assert nr.stats_summary()["models"]["gpt-6.2-sol"]["failed"] == {"ignored_prompt": 1}
+
+        attempts.clear()
+        now_t[0] += gateway.COOLDOWN_S + 1  # past an ordinary bench: still benched
+        assert ask()["intent"] == "list_moments"
+        assert attempts == ["gpt-6.1-sol"]
+
+        attempts.clear()
+        now_t[0] += gateway.IGNORED_PROMPT_COOLDOWN_S  # the bench ends: tried first again
+        stubs.clear()
+        assert ask()["intent"] == "list_moments"
+        assert attempts == ["gpt-6.2-sol"]
+
+        stubs.update({"gpt-6.2-sol", "gpt-6.1-sol"})  # every model canned: the ask fails with that code
+        now_t[0] += 1.0
+        with pytest.raises(narrator.StepFailed) as exc_info:
+            ask()
+        assert exc_info.value.code == "ignored_prompt"
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize(
+    ("usage_tokens", "cached", "content", "code"),
+    [
+        (40, None, "not json at all", "ignored_prompt"),  # read a sliver, answered something else
+        (None, None, "not json at all", "bad_json"),  # no token count: an ordinary bad reply
+        (2000, None, "not json at all", "bad_json"),  # read the prompt, wrote bad JSON
+        (40, 2000, "not json at all", "bad_json"),  # cached tokens left out of the count
+        (40, None, None, None),  # a sliver but valid JSON: the answer stands
+    ],
+)
+def test_ignored_prompt_needs_both_a_sliver_read_and_an_unparsable_reply(
+    usage_tokens: int | None, cached: int | None, content: str | None, code: str | None
+) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gpt-6.2-sol": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.2-sol"])
+        text = content if content is not None else _valid_query_json()
+        if usage_tokens is None:
+            return _chat_completion(text)
+        return _reply_with_usage(text, prompt_tokens=usage_tokens, cached=cached)
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler), allow_fallback=False)
+    try:
+        if code is None:
+            out = nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+            assert out["intent"] == "list_moments"
+        else:
+            with pytest.raises(narrator.StepFailed) as exc_info:
+                nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+            assert exc_info.value.code == code
+    finally:
+        nr.close()

@@ -48,6 +48,10 @@ CATALOG_TTL_S = 60.0
 COOLDOWN_S = 60.0
 TIMEOUT_COOLDOWN_S = 15.0  # a timeout benches a model for this long at most
 CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
+# A model whose reply says it read a sliver of the prompt answered something else (seen 9 Dec 2026:
+# three models sent a canned one-liner for every ask): bench it long enough for the run to move on.
+IGNORED_PROMPT_COOLDOWN_S = 15 * 60.0
+IGNORED_PROMPT_CHARS_PER_TOKEN = 20  # no tokenizer packs 20 characters into a token
 MAX_FAILOVER_ATTEMPTS = 3
 MAX_PROMPT_PER_M = 3.0
 MAX_COMPLETION_PER_M = 15.0
@@ -680,6 +684,25 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return doc
 
 
+def _prompt_ignored(messages: list[dict[str, str]], doc: Any) -> bool:
+    """True when the reply's ``usage`` says the model read far less than was sent.
+
+    Counts only, never the words. A reply without a prompt-token count is never called ignored.
+    """
+    usage = doc.get("usage") if isinstance(doc, dict) else None
+    if not isinstance(usage, dict):
+        return False
+    read = usage.get("prompt_tokens")
+    if type(read) is not int or read < 0:
+        return False
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(cached) is int and cached > read:  # a provider that leaves cached tokens out of the count
+        read = cached
+    sent = sum(len(m.get("content") or "") for m in messages)
+    return read * IGNORED_PROMPT_CHARS_PER_TOKEN < sent
+
+
 class GatewayNarrator:
     """OpenAI-compatible hosted narrator (one ``providers`` entry; ModelGateway by default) with
     live recent-model selection and failover."""
@@ -992,6 +1015,11 @@ class GatewayNarrator:
             raise narrator.StepFailed("bad_response") from None
         if not isinstance(content, str) or not content.strip():
             raise narrator.StepFailed("empty")
+        if json_mode and _prompt_ignored(messages, doc):
+            try:
+                _extract_json_object(content)
+            except ValueError:
+                raise narrator.StepFailed("ignored_prompt") from None
         return content, ms
 
     def _run_with_failover(
@@ -1090,7 +1118,12 @@ class GatewayNarrator:
                     all_auth_errors = False
                 # a bad reply (unparsable JSON, an over-long caption) says nothing about whether the
                 # model is up: the next ask tries it again instead of benching it for a minute
-                self._record_fail(cand, exc.code, cooldown=exc.code not in CONTENT_FAILS)
+                self._record_fail(
+                    cand,
+                    exc.code,
+                    cooldown=exc.code not in CONTENT_FAILS,
+                    cooldown_s=IGNORED_PROMPT_COOLDOWN_S if exc.code == "ignored_prompt" else None,
+                )
                 log.info("%s model=%s code=%s ms=%d", step, cand, exc.code, ms)
                 last_code = exc.code
                 continue

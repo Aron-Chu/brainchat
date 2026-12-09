@@ -79,8 +79,8 @@ Without the extra, `chatbrain mcp` says so and prints that command.
 
 ## Add it to Claude Code and Claude Desktop
 
-See the README, "MCP server in Claude Code and Claude Desktop": complete commands with this PC's
-paths (`C:\Users\Aron\brainchat`, data folder `C:\brainchat-scale`). Claude Code takes the server
+See the README, "MCP server in Claude Code and Claude Desktop": complete commands for a checkout at
+`$env:USERPROFILE\brainchat` and the data folder in your user's `CHATBRAIN_DATA`. Claude Code takes the server
 with `claude mcp add-json ... --scope user`, and Claude Desktop through `claude_desktop_config.json`.
 
 ## Tests

@@ -21,7 +21,7 @@ again replaces the job. -Remove deletes it.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1
-powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 -DataDir C:\brainchat-scale -DailyCalls 2000
+powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 -DataDir C:\brainchat-data -DailyCalls 2000
 powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 -Remove
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]

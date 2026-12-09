@@ -293,22 +293,25 @@ counts and status only, never chat text, speakers, channels or IDs. It has four 
 `brainchat_status`, `brainchat_doctor`, `brainchat_demo_run` and `brainchat_eval_run` (both runs
 use made-up chat). It also has one prompt, Weekly check. See `docs/mcp.md`.
 
+The commands below expect the checkout at `$env:USERPROFILE\brainchat` and `CHATBRAIN_DATA`
+set for your user to the data folder the server should report on.
+
 1. Check the setup, then install the `mcp` extra once, so the first start doesn't wait on a
    download:
 
    ```powershell
-   uv run --project C:\Users\Aron\brainchat chatbrain --data-dir C:\brainchat-scale doctor
+   uv run --project "$env:USERPROFILE\brainchat" chatbrain --data-dir "$env:CHATBRAIN_DATA" doctor
    ```
 
    ```powershell
-   uv run --project C:\Users\Aron\brainchat --extra mcp python -c "import mcp"
+   uv run --project "$env:USERPROFILE\brainchat" --extra mcp python -c "import mcp"
    ```
 
 2. Claude Code, for every project (`--scope user`). The command is `add-json` because the
    PowerShell `claude` shim drops a bare `--`:
 
    ```powershell
-   claude mcp add-json brainchat '{"type":"stdio","command":"C:\\Users\\Aron\\.local\\bin\\uv.exe","args":["run","--project","C:\\Users\\Aron\\brainchat","--extra","mcp","chatbrain","mcp"],"env":{"CHATBRAIN_DATA":"C:\\brainchat-scale"}}' --scope user
+   $json = [ordered]@{ type = "stdio"; command = (Get-Command uv -CommandType Application | Select-Object -First 1).Source; args = @("run", "--project", "$env:USERPROFILE\brainchat", "--extra", "mcp", "chatbrain", "mcp"); env = [ordered]@{ CHATBRAIN_DATA = $env:CHATBRAIN_DATA } } | ConvertTo-Json -Compress; claude mcp add-json brainchat $json --scope user
    ```
 
    ```powershell
@@ -318,12 +321,12 @@ use made-up chat). It also has one prompt, Weekly check. See `docs/mcp.md`.
    The second command should say it's connected. In a new Claude Code session, run the weekly
    check with `/mcp__brainchat__weekly_check`.
 
-3. Claude Desktop. This PC's Claude Desktop (the Microsoft Store build) reads
-   `C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`.
+3. Claude Desktop. The Microsoft Store build reads
+   `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`.
    The command below adds the `brainchat` entry and keeps everything else in the file:
 
    ```powershell
-   $cfg = "C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; if (-not $c.Contains("mcpServers")) { $c["mcpServers"] = [ordered]@{} }; $c["mcpServers"]["brainchat"] = [ordered]@{ command = "C:\Users\Aron\.local\bin\uv.exe"; args = @("run", "--project", "C:\Users\Aron\brainchat", "--extra", "mcp", "chatbrain", "mcp"); env = [ordered]@{ CHATBRAIN_DATA = "C:\brainchat-scale" } }; $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
+   $cfg = "$env:LOCALAPPDATA\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; if (-not $c.Contains("mcpServers")) { $c["mcpServers"] = [ordered]@{} }; $c["mcpServers"]["brainchat"] = [ordered]@{ command = (Get-Command uv -CommandType Application | Select-Object -First 1).Source; args = @("run", "--project", "$env:USERPROFILE\brainchat", "--extra", "mcp", "chatbrain", "mcp"); env = [ordered]@{ CHATBRAIN_DATA = $env:CHATBRAIN_DATA } }; $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
    ```
 
    Then quit Claude Desktop from its tray icon and open it again. Quitting also stops every
@@ -337,7 +340,7 @@ claude mcp remove brainchat --scope user
 ```
 
 ```powershell
-$cfg = "C:\Users\Aron\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; $c["mcpServers"].Remove("brainchat"); $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
+$cfg = "$env:LOCALAPPDATA\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json"; $c = Get-Content -Raw $cfg | ConvertFrom-Json -AsHashtable; $c["mcpServers"].Remove("brainchat"); $c | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM $cfg
 ```
 
 ## Layout

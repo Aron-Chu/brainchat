@@ -96,7 +96,7 @@ to private design notes that are not part of this repo.
    ```
    uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat]
    uv run chatbrain watch add --from-streampulse [--top 50]
-   uv run chatbrain watch run [--max-vods 30] [--fetch-workers 3] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
+   uv run chatbrain watch run [--max-vods 30] [--fetch-workers 1] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
    uv run chatbrain watch list
    powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 [-DataDir PATH] [-DailyCalls N] [-Remove]
    ```
@@ -110,9 +110,11 @@ to private design notes that are not part of this repo.
 
    Each run fetches again every stream last checked over 5 days ago (dropping what Twitch
    deleted since) and imports each stream that ended over 1 hour and under 14 days ago, up to
-   `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once,
-   ahead of the one being imported, and a long stream's chat downloads in up to 6 parts at
-   once. As each stream is imported it asks ModelGateway about that stream's `--top-moments`
+   `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once
+   (1 by default: Twitch caps how fast one machine reads chat, about 100,000 lines in 5
+   minutes, and answers a burst with empty pages), ahead of the one being imported. An empty
+   page before a stream's end is asked again after a wait, and a stream that still reads no
+   chat counts as failed and is fetched again next run, not marked done. As each stream is imported it asks ModelGateway about that stream's `--top-moments`
    strongest Moments (the most people posting). Then it asks about the rest, newest stream
    first, while calls last, keeping `--top-moments` calls per watched channel of the day's
    `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on. It

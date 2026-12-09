@@ -542,12 +542,18 @@ def _fetch_vod_comments(
     so that answer is checked by asking by offset from just after the last line; only an
     offset page with nothing new ends the fetch. A part that ends that way before ``end_s``
     raises ``VodExportError``, so the parts give way to one fetch from the start.
+
+    Twitch also pushes back on a burst of requests (8 Dec: six parts at once) with empty pages,
+    not an error, for about 10 seconds. So an empty page asked by offset more than
+    ``EMPTY_NEAR_END_S`` before the end is asked again after each of ``EMPTY_WAIT_S`` before it
+    counts as the end; without that, a whole VOD read as having no chat.
     """
     use_cursor = False
     cursor_disabled = False
     use_inline_query = False
     gql_retries = 0
     empty_offset_steps = 0
+    empty_waits = 0  # waits on empty pages before the end, in a row
     cursor: str | None = None
     offset_s = start_s
     last_offset_s = start_s
@@ -630,10 +636,16 @@ def _fetch_vod_comments(
                 use_cursor, cursor = False, None
                 offset_s = max(offset_s + 1, last_offset_s + 1)
                 continue
+            stop_s = end_s if end_s is not None else limit_s
+            if stop_s is not None and offset_s < stop_s - EMPTY_NEAR_END_S and empty_waits < len(EMPTY_WAIT_S):
+                sleep(EMPTY_WAIT_S[empty_waits])  # Twitch's push-back on a burst: empty pages for a few seconds
+                empty_waits += 1
+                continue
             if end_s is not None:
                 raise VodExportError("Twitch GQL comments stopped before the end of a part")
             break
 
+        empty_waits = 0
         page_cursor: str | None = None
         stop_by_time = False
         hit_cap = False
@@ -748,6 +760,8 @@ def fetch_vod_comments(
     return comments
 
 
+EMPTY_WAIT_S = (3, 6, 12)  # seconds waited before asking an empty page again (Twitch's push-back lasts ~10 s)
+EMPTY_NEAR_END_S = 120  # an empty page this close to the end (or a part's end) is the end
 FETCH_PARTS = 6  # a long VOD's chat is fetched in up to this many parts at once
 PART_MIN_S = 1800  # one part per 30 minutes of VOD
 
@@ -769,8 +783,8 @@ def _fetch_comments_in_parts(
 
     Each part has its own client and stops where the next one starts; lines are merged in
     time order with repeats dropped, so the result is what one fetch from the start returns.
-    If any part fails (Twitch can push back on requests at once), the whole VOD is fetched
-    again in one go with ``client``.
+    A part that fails (Twitch can push back on requests at once) is fetched again on its own
+    after the others; only if it fails again is the whole VOD fetched in one go with ``client``.
     """
     kw: dict[str, Any] = dict(
         max_seconds=max_seconds, duration_s=duration_s, max_comments=max_comments,
@@ -788,9 +802,16 @@ def _fetch_comments_in_parts(
         with new_client() as c:
             return _fetch_vod_comments(c, vod_id, start_s=edges[i] or 0, end_s=edges[i + 1], **kw)
 
-    try:
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            got = list(pool.map(part, range(n)))
+    def part_or_none(i: int) -> tuple[list[RawComment], bool] | None:
+        try:
+            return part(i)
+        except VodExportError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        tried = list(pool.map(part_or_none, range(n)))
+    try:  # a part that failed is fetched again on its own, once the others are done
+        got = [r if r is not None else part(i) for i, r in enumerate(tried)]
     except VodExportError:
         return _fetch_vod_comments(client, vod_id, **kw)
     seen: set[str] = set()

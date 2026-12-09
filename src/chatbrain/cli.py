@@ -563,7 +563,7 @@ def _parser() -> argparse.ArgumentParser:
         f" (send, results and link need {picks_replayforge.API_ENV})",
     )
     p.add_argument("action", choices=picks_commands.ACTIONS)
-    p.add_argument("target", nargs="*", metavar="ARG", help="for channel and flagged: a channel login, then on or off")
+    p.add_argument("target", nargs="*", metavar="ARG", help="for channel and flagged: one or more channel logins, then on or off")
     p.add_argument("--vod", metavar="ID", help="preview: only this VOD")
     p.add_argument("--now", type=_aware_datetime, metavar="ISO", help="clock for this run, with an explicit offset")
     p.set_defaults(command=_picks)
@@ -649,6 +649,21 @@ def _int_seed(value: str) -> int:
     if n < 0:
         raise argparse.ArgumentTypeError("must be a whole number >= 0")
     return n
+
+
+def _command(args: argparse.Namespace, *words: str) -> str:
+    """A complete ``uv run chatbrain`` command for a hint, with this run's ``--data-dir`` so it
+    reaches the same store; nothing in it is left for the reader to fill in."""
+    parts = ["uv", "run", "chatbrain"]
+    if d := getattr(args, "data_dir", None):
+        parts += ["--data-dir", f'"{d}"' if " " in d else d]
+    return " ".join([*parts, *words])
+
+
+def _picks_off_hint(args: argparse.Namespace, names: list[str]) -> str:
+    return (f"picks are off for {', '.join(names)}. Switch {'it' if len(names) == 1 else 'them'} on only if your"
+            f" ReplayForge workspace may clip {'it' if len(names) == 1 else 'them'}:"
+            f" {_command(args, 'picks', 'channel', *names, 'on')}")  # fmt: skip
 
 
 def _data_dir(override: str | None) -> Path:
@@ -1396,8 +1411,7 @@ def _after_stream(store: Store, data: Path, now: datetime, args: argparse.Namesp
     print("after-stream 3/3: picks")
     picks_outbox.ensure(store)
     if not any(ch.on for ch in picks_outbox.channels(store) if ch.name == channel):
-        print(f"after-stream: picks are off for {channel}. Switch it on once, only if your ReplayForge workspace"
-              f" may clip it: uv run chatbrain picks channel {channel} on")  # fmt: skip
+        print(f"after-stream: {_picks_off_hint(args, [channel])}")
         return 0
     if os.environ.get(picks_replayforge.API_ENV, "").strip():
         return picks_commands.run(store, data, now, step(["picks", "send"]))
@@ -1774,7 +1788,7 @@ def _watch(store: Store, data: Path, now: datetime, args: argparse.Namespace) ->
         return _watch_list(store, now, args)
     chans = watch.channels(store)
     if not chans:
-        print("watch: no channels; add one: uv run chatbrain watch add <channel>")
+        print(f"watch: no channels; add StreamPulse's top live ones: {_command(args, 'watch', 'add', '--from-streampulse')}")
         return 2
     with watch.run_lock(data / "watch.lock") as mine:
         if not mine:
@@ -1843,9 +1857,8 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
             watch.set_full_chat(store, name, args.full_chat)
             line += f"; its streams import {'every line' if args.full_chat else 'the text around Moments'}"
         print(line)
-        if name not in on:
-            print(f"watch: picks are off for {name}. Switch them on only if your ReplayForge workspace may clip it:"
-                  f" uv run chatbrain picks channel {name} on")  # fmt: skip
+    if off := [n for n in named if n not in on and not isinstance(found[n], vod_export.ChannelUnknown)]:
+        print(f"watch: {_picks_off_hint(args, off)}")
     if picked:
         added: list[str] = []
         had = unknown = unlooked = loads = 0
@@ -1868,9 +1881,8 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
         print(f"{line}; {loads} past broadcast(s) from the last 14 days load over the next runs")
         if added:
             print(f"watch: added {', '.join(added)}")
-            if any(c not in on for c in added):
-                print("watch: picks are off for the channels added. Switch one on only if your ReplayForge workspace"
-                      " may clip it: uv run chatbrain picks channel <channel> on")  # fmt: skip
+            if off := [c for c in added if c not in on]:
+                print(f"watch: {_picks_off_hint(args, off)}")
     return code
 
 
@@ -1886,7 +1898,7 @@ def _watch_remove(store: Store, names: list[str]) -> int:
 def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
     chans = watch.channels(store)
     if not chans:
-        print("watch: no channels; add one: uv run chatbrain watch add <channel>")
+        print(f"watch: no channels; add StreamPulse's top live ones: {_command(args, 'watch', 'add', '--from-streampulse')}")
         return 0
     on = {ch.name for ch in picks_outbox.channels(store) if ch.on}
     full = watch.full_chat_channels(store)
@@ -2117,7 +2129,8 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
 
     on = [c for c in chans if c in {ch.name for ch in picks_outbox.channels(store) if ch.on}]
     if not on:
-        print("picks: off for every watched channel; switch one on: uv run chatbrain picks channel <channel> on")
+        print(f"picks: off for every watched channel. Switch on only channels your ReplayForge workspace may clip,"
+              f" naming each, e.g.: {_command(args, 'picks', 'channel', chans[0], 'on')}")  # fmt: skip
     elif not os.environ.get(picks_replayforge.API_ENV, "").strip():
         print(f"picks: {picks_replayforge.API_ENV} is not set, so nothing was sent; uv run chatbrain picks preview"
               " shows them")  # fmt: skip

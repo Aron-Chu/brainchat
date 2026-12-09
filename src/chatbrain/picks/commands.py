@@ -143,21 +143,27 @@ def run(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> in
 
 
 def _channel(store: Store, now: datetime, extra: list[str], action: str) -> int:
-    if len(extra) != 2 or extra[1] not in ("on", "off") or not _CHANNEL.fullmatch(extra[0]):
-        print(f"picks {action}: give a lowercase channel login and on or off")
+    names, word = list(dict.fromkeys(extra[:-1])), (extra[-1] if extra else "")
+    if not names or word not in ("on", "off") or not all(_CHANNEL.fullmatch(n) for n in names):
+        print(f"picks {action}: give one or more lowercase channel logins, then on or off")
         return 2
+    on = word == "on"
+    for name in names:
+        if action == "flagged":
+            outbox.set_flagged(store, name, on, now)
+        else:
+            outbox.set_channel(store, name, on, now)
+    whose = "the channel's" if len(names) == 1 else f"{len(names)} channels'"
     if action == "flagged":
-        on = extra[1] == "on"
-        outbox.set_flagged(store, extra[0], on, now)
         word = "may be picks" if on else "are left out (the default)"
-        print(f"picks: the channel's raided and bot-heavy Moments {word}; VODs already planned keep their picks")
+        print(f"picks: {whose} raided and bot-heavy Moments {word}; VODs already planned keep their picks")
         return 0
-    outbox.set_channel(store, extra[0], extra[1] == "on", now)
-    if extra[1] == "off":
-        print("picks: channel off")
+    which = "channel" if len(names) == 1 else f"{len(names)} channels"
+    if not on:
+        print(f"picks: {which} off")
         return 0
-    print("picks: channel on (its picks refused by a gate may go again). Switch on only a channel your"
-          " ReplayForge workspace may clip: its first pick goes alone as the check, the rest once"
+    print(f"picks: {which} on (picks refused by a gate may go again). Switch on only a channel your"
+          " ReplayForge workspace may clip: each one's first pick goes alone as the check, the rest once"
           " ReplayForge accepts it")  # fmt: skip
     return 0
 

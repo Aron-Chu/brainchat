@@ -97,7 +97,8 @@ def test_channels_are_added_listed_and_removed(env, capsys):
     assert env("watch", "list") == 0
     assert "watch: no channels" in capsys.readouterr().out
     assert env("watch", "run") == 2
-    assert "watch: no channels; add one: uv run chatbrain watch add <channel>" in capsys.readouterr().out
+    assert (f"watch: no channels; add StreamPulse's top live ones: uv run chatbrain --data-dir {env.data}"
+            " watch add --from-streampulse") in capsys.readouterr().out
 
     assert env("watch", "add", "not-a-name!") == 2
     assert "not a Twitch channel name" in capsys.readouterr().out
@@ -108,7 +109,24 @@ def test_channels_are_added_listed_and_removed(env, capsys):
     out = capsys.readouterr().out
     assert "watch: fakechan01 added; 4 past broadcast(s) from the last 14 days load on the next run" in out
     assert "watch: fakechan02 added" in out
-    assert "picks are off for fakechan01" in out and "picks channel fakechan01 on" in out
+    # one complete command for every channel named, with this run's --data-dir; nothing to fill in
+    assert out.count("picks are off") == 1 and "<" not in out
+    assert (f"watch: picks are off for fakechan01, fakechan02. Switch them on only if your ReplayForge workspace"
+            f" may clip them: uv run chatbrain --data-dir {env.data} picks channel fakechan01 fakechan02 on") in out
+    assert env("picks", "channel", "fakechan01", "fakechan02", "on") == 0
+    assert "picks: 2 channels on" in capsys.readouterr().out
+    assert env("picks", "channels") == 0
+    assert "picks: 2 channel(s) on" in capsys.readouterr().out
+    assert env("watch", "add", "fakechan01", "fakechan02") == 0
+    assert "picks are off" not in capsys.readouterr().out
+    assert env("picks", "channel", "fakechan02", "off") == 0
+    assert "picks: channel off" in capsys.readouterr().out
+    assert env("picks", "channel", "fakechan02", "maybe") == 2
+    assert env("picks", "channel", "on") == 2
+    assert env("picks", "channel", "fakechan01", "Bad!", "on") == 2
+    capsys.readouterr()
+    assert env("picks", "channel", "fakechan01", "off") == 0
+    capsys.readouterr()
     assert env("watch", "add", "fakechan01") == 0
     assert "fakechan01 was already followed" in capsys.readouterr().out
 
@@ -393,7 +411,9 @@ def test_add_from_streampulse_follows_its_top_live_channels_by_viewers(env, monk
     assert "watch: StreamPulse lists 4 live channel(s); taking its top 3 by viewers" in out
     assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 14 days" in out
     assert "watch: added fakechan02, fakechan01, fakechan03" in out  # most viewers first, ties by name
-    assert "picks are off for the channels added" in out
+    assert (f"watch: picks are off for fakechan02, fakechan01, fakechan03. Switch them on only if your ReplayForge"
+            f" workspace may clip them: uv run chatbrain --data-dir {env.data} picks channel fakechan02 fakechan01"
+            " fakechan03 on") in out and "<" not in out
     (req,) = sp.requests
     assert req.method == "GET" and str(req.url) == "https://api.streampulse.stream/v1/public/hub"
     assert req.content == b"" and "authorization" not in req.headers and "cookie" not in req.headers

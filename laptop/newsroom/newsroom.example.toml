@@ -1,0 +1,21 @@
+# Newsroom poller config. Copy to ~/.config/streampulse-newsroom/newsroom.toml and edit.
+# The YouTube API key never goes here: it lives in the env file as YOUTUBE_API_KEY.
+
+api_base = "https://api.streampulse.stream"
+user_agent = "streampulse-newsroom/0.1"
+store = "~/.local/share/streampulse-newsroom/stories.sqlite"
+out_dir = "~/.local/share/streampulse-newsroom/out"
+youtube_daily_unit_cap = 6000      # of YouTube's 10,000
+youtube_poll_minutes = 60
+moments_poll_minutes = 5
+
+# Only the streamers listed here are checked. Made-up values below.
+[[channel]]
+streamer = "fakechan01"            # StreamPulse login
+youtube = ["UCxxxxxxxxxxxxxxxxxxxxxx", "@fakechan01clips"]   # channel IDs or @handles
+role = "creator"                   # creator | clips
+
+[[channel]]
+streamer = "fakechan02"
+youtube = ["@fakechan02vods"]
+role = "clips"

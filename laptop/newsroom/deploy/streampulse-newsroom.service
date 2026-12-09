@@ -1,0 +1,17 @@
+[Unit]
+Description=StreamPulse Newsroom poller (one pass)
+Documentation=file://%h/.local/share/streampulse-newsroom/app/newsroom/README.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/streampulse-newsroom/app
+# -I ignores PYTHONPATH and user site-packages; run_newsroom.py puts its own folder on sys.path.
+ExecStart=/usr/bin/python3 -I %h/.local/share/streampulse-newsroom/app/run_newsroom.py --config %h/.config/streampulse-newsroom/newsroom.toml run
+# The leading - lets it run without the file; YouTube is then skipped.
+EnvironmentFile=-%h/.config/streampulse-newsroom/env
+Nice=19
+CPUWeight=10
+IOSchedulingClass=idle
+MemoryMax=200M
+NoNewPrivileges=yes
+TimeoutStartSec=15min

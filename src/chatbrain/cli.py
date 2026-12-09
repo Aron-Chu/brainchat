@@ -1,12 +1,21 @@
 """The ``chatbrain`` command: ``import``, ``deletions``, ``window-list``, ``expire``,
 ``assign``, ``repeats``, ``pick-rare``, ``ls-setup``, ``ls-push``, ``ls-pull``, ``suggest``,
-``train``, ``page``, ``ask-eval``, ``demo``, ``account`` (sign-ins, off unless
+``train``, ``page``, ``ask-eval``, ``demo``, ``doctor``, ``mcp``, ``account`` (sign-ins, off unless
 ``CHATBRAIN_ACCOUNTS=1``; see ``chatbrain.accounts.commands``), ``picks`` (the
 ReplayForge pick bridge; see ``chatbrain.picks.commands``), ``after-stream`` (one ended
 stream: ``export-vod --import``, ``suggest`` on its Moments, then ``picks``), ``scale-run``
 (many ended streams: import, ask and a counts-only report of time, calls, failures and cost) and
 ``watch`` (channels BrainChat follows on its own: ``watch run`` does after-stream for each of
 their newly ended streams, hourly from ``scripts/schedule-watch.ps1``).
+
+``doctor`` prints yes or no for each setup check (``chatbrain.doctor``): the data-folder guard,
+BitLocker on its drive, File History off for it, the expiry task's last result, Ollama's version,
+``OLLAMA_NO_CLOUD`` and ``OLLAMA_DEBUG``, a ModelGateway key present (never the key), Label Studio
+reachable, and free disk space. It opens no store and reads nothing inside the data folder, so it
+runs no expiry; it exits 1 when any check says no.
+
+``mcp`` serves BrainChat's private MCP server over stdio (``brainchat_mcp``, docs/mcp.md): counts
+and status only. It needs the ``mcp`` extra: ``uv run --extra mcp chatbrain mcp``.
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -170,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
         return _gateway_models(now, args)
     if args.name == "key":
         return _key(args)
+    if args.name == "doctor":
+        return _doctor(args)
+    if args.name == "mcp":
+        return _mcp(args)
     if args.name == "account" and args.action == "kick-secret":
         from .accounts import commands as account_commands  # no store: like ``key``
 
@@ -542,6 +555,10 @@ def _parser() -> argparse.ArgumentParser:
         "--provider", default=providers.DEFAULT, choices=hosted,
         help=f"whose key: each has its own entry (default: {providers.DEFAULT})",
     )  # fmt: skip
+
+    p = sub.add_parser("doctor", help="yes or no for each setup check (counts and status only)")
+
+    p = sub.add_parser("mcp", help="serve the private MCP server over stdio (counts and status; needs the mcp extra)")
 
     p = sub.add_parser(
         "account", help="sign in with Twitch or Kick, or link StreamPulse (off unless CHATBRAIN_ACCOUNTS=1)"
@@ -2312,6 +2329,34 @@ def _account(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
 
     _run_expiry(store, data, now, args.ls)
     return account_commands.run(store, args.action, args.target, twitch=args.twitch)
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    """``chatbrain doctor``: yes or no per setup check, codes and numbers only. It opens no store."""
+    from . import doctor
+
+    env = os.environ if args.data_dir is None else {**os.environ, paths.ENV_VAR: args.data_dir}
+    checks = doctor.run(env)
+    for c in checks:
+        print(doctor.format_line(c))
+    return 1 if any(c.ok is False for c in checks) else 0
+
+
+def _mcp(args: argparse.Namespace) -> int:
+    """``chatbrain mcp``: the private MCP server over stdio, on ``--data-dir`` or ``CHATBRAIN_DATA``."""
+    try:
+        from brainchat_mcp import server
+    except ModuleNotFoundError as exc:
+        if exc.name is None or exc.name.split(".")[0] != "mcp":
+            raise
+        print(
+            "chatbrain mcp: the mcp extra is not installed. Start it with: uv run --extra mcp chatbrain mcp",
+            file=sys.stderr,
+        )
+        return 2
+    if args.data_dir is not None:
+        os.environ[paths.ENV_VAR] = args.data_dir
+    return server.main()
 
 
 def _key(args: argparse.Namespace) -> int:

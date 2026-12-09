@@ -705,8 +705,12 @@ def run(
     min_pass_rate: float = DEFAULT_MIN_PASS_RATE,
     report_path: Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    summary: dict[str, Any] | None = None,
 ) -> int:
-    """Run the agent prompt database on either a synthetic /3 VOD or an existing stored stream."""
+    """Run the agent prompt database on either a synthetic /3 VOD or an existing stored stream.
+
+    ``summary``, when given, is filled with the run's numbers and codes (never a prompt, an answer
+    or a case ID), for the private MCP server."""
     cases = load_bank(bank_path)
     is_gateway = isinstance(nr, gateway.GatewayNarrator)
     provider = nr.label if is_gateway else "Ollama"
@@ -714,10 +718,14 @@ def run(
         nr.check()
     except (ollama.OllamaError, gateway.GatewayError) as exc:
         out(f"{provider}: {exc}")
+        if summary is not None:
+            summary["problem"] = "unreachable"
         return 1
     st = nr.state(fresh=True)
     if not st.ok:
         out(f"{provider}: {classic_eval.PROBLEM.get(st.problem or '', st.problem)}")
+        if summary is not None:
+            summary["problem"] = st.problem or "unknown"
         return 1
 
     synthetic = store is None
@@ -889,6 +897,22 @@ def run(
     reply_rate = passed / reached if reached else 0.0
     gw_ok = n_gateway <= MAX_GATEWAY_SHARE * total
     met = reply_rate >= min_pass_rate and guard_ok and gw_ok
+    if summary is not None:
+        cats = {cat: (sum(1 for r in b if r.passed), len(b)) for cat, b in by_cat.items()}
+        summary.update(
+            total=total,
+            passed=passed,
+            reached=reached,
+            categories={cat: {"passed": p, "total": t} for cat, (p, t) in cats.items()},
+            failure_codes=dict(fail_counts),
+            median_ms=med_ms,
+            p95_ms=p95_ms,
+            max_ms=max_ms,
+            tool_calls=total_tools,
+            reasks=reasks,
+            guardrails_ok=guard_ok,
+            bar_met=bool(met),
+        )
     guard_note = "guardrails 100%" if guard_ok else "guardrails FAILED"
     if not n_gateway:
         gw_note = ""

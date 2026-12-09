@@ -7,7 +7,7 @@ Each run follows the channels in `chatbrain watch list`. It fetches again each s
 checked over 5 days ago, imports each newly ended stream, asks ModelGateway about its Moments,
 and sends picks for channels whose picks are on (`chatbrain picks channel <channel> on`) when
 CHATBRAIN_REPLAYFORGE_API is set. It prints counts only, and writes no log.
-`uv run chatbrain watch list` shows what each run did.
+`uv run chatbrain watch list` shows what each run did (give it the same --data-dir as -DataDir).
 
 The job runs hidden (conhost --headless), so it pops up no window, but its Last Run Result in
 Task Scheduler is always 0x0. Read `watch list` instead.
@@ -89,9 +89,15 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register 'uv run chatbrain watch run' ev
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
         -Principal $principal -Description 'BrainChat: follow the watched channels (chatbrain watch run).' -Force | Out-Null
     Write-Output "Registered '$TaskName': runs 'uv run chatbrain watch run' every $EveryMinutes minutes from $repo, hidden."
-    Write-Output "See what each run did: uv run chatbrain watch list"
+    if ($DataDir) {
+        # Reads the folder back from the task, so the command works as printed without printing the path.
+        $see = '$d = (Get-ScheduledTask -TaskName ''' + $TaskName + ''').Actions[0].Arguments -replace ''^.*--data-dir "([^"]*)".*$'', ''$1''; uv run --directory "' + $repo + '" chatbrain --data-dir $d watch list'
+    } else {
+        $see = 'uv run --directory "' + $repo + '" chatbrain watch list'
+    }
+    Write-Output "See what each run did: $see"
 }
 if (-not $rf) {
-    Write-Output 'Note: CHATBRAIN_REPLAYFORGE_API is not set for your user, so runs send no picks. To send them:'
-    Write-Output "  setx CHATBRAIN_REPLAYFORGE_API http://127.0.0.1:<ReplayForge port>, then run this script again."
+    Write-Output 'Note: CHATBRAIN_REPLAYFORGE_API is not set for your user, so runs send no picks. To send them, set it'
+    Write-Output '  with setx to your ReplayForge address (https://, or http:// on 127.0.0.1), then run this script again.'
 }

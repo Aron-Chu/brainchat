@@ -54,8 +54,10 @@ MAX_TOOL_CALLS = 4
 # One deadline for a whole ask while a person waits, every model call and tool in it: past it the
 # keyword answer stays, marked "keywords", with a step saying no model answered in time. It used to
 # be 25 s, after up to 20 s spent waiting for a benched model (live asks took 15-27 s, 9 Dec 2026).
-# An ask takes 2-3 model calls of 3-8 s each (measured 9 Dec 2026): 12 s let almost none finish.
-AGENT_TIMEOUT_S = 15.0
+# An ask about a picked range or Moment takes one model call; any other takes 2-3 in a row. From
+# 35 answered calls on 9 Dec 2026 (median 4.7 s, 90% within 7.3 s), 3 calls fit in 15 s 60% of the
+# time, in 18 s 90% and in 20 s 98%: 20 s gives a multi-step ask a fair chance and still bounds the wait.
+AGENT_TIMEOUT_S = 20.0
 # the last step of a run that ends with no usable answer, so the page says why the keyword answer shows
 NO_USABLE_ANSWER = "The model gave no usable answer"
 NO_ANSWER_IN_TIME = "No model answer within {s:.0f} s; the keyword answer stays"  # .format(s=AGENT_TIMEOUT_S)

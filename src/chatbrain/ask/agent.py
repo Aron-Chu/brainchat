@@ -232,11 +232,14 @@ AGENT_SYSTEM = "\n".join((
     "  that window, trust the chat evidence and note the discrepancy.",
     "- When the question names a channel, pass it as `channel`. If a tool says no stream is stored",
     "  for that channel, answer just that in one sentence; never answer from another channel's stream.",
-    "- When citing a Moment's time, include the stream offset (e.g. 32:05) and, when helpful, the",
-    "  card's local clock time (e.g. 17:15:40) so timestamps match what the user sees.",
-    "- Answer in ONE plain sentence. Add sentences, bullets, tables, or quoted chat lines only when",
-    "  the user asks for them (a list, a table, quotes, details, a breakdown). Cite stored windows",
-    "  inline as [1], [2] matching the 1-based order of window_ids in your JSON response.",
+    "- When citing a Moment's time, give one time: its stream offset (e.g. 32:05). Add the card's",
+    "  local clock time only when the user asks for clock times.",
+    "- Answer in ONE short, plain sentence: say what chat was doing and, if chat shows it, what about.",
+    "  By default leave out line counts, poster counts, emote tallies, lists of emotes, and quoted chat",
+    "  lines. Give a count, an emote, or chat's words only when the question asks for exactly that",
+    "  (how many, which emote, what were they saying, quotes, a list, a table, details, a breakdown),",
+    "  and then only what it asks. Cite stored windows inline as [1], [2] matching the 1-based order",
+    "  of window_ids in your JSON response.",
     "- Every number, timestamp, quote, and cited window_id in your answer must appear in this",
     "  turn's tool results or the user's question (use quotation marks only for verbatim chat",
     "  or viewer-clip text, not for newly suggested clip titles). BrainChat checks and rejects",
@@ -1342,7 +1345,7 @@ MAX_STRETCH_CHARS = 12000  # the whole block, as for the overview
 STRETCH_TOOL = "read_selected_stretch"  # how the step is named in tools_used
 STRETCH_NOTE = (
     "BrainChat already read the part of the stream this ask is about (above). If it answers the"
-    " question, reply now with action='answer': one plain sentence, citing the window_ids it lists."
+    " question, reply now with action='answer' (one short sentence, as the rules say), citing the window_ids it lists."
     " Call a tool only for what it doesn't show (another stream, a search across the whole stream,"
     " exact totals). Reply with one JSON action."
 )

@@ -681,7 +681,9 @@ def test_the_overview_and_prompt_no_longer_ask_for_a_coverage_hedge_on_every_ans
     assert "transcript" not in target["coverage_note"].lower() and target["speech_transcripts"] == "not loaded"
     assert "state that clearly" not in agent_mod.AGENT_SYSTEM
     assert "Say so only when the answer depends on what the streamer" in agent_mod.AGENT_SYSTEM
-    assert "- Answer in ONE plain sentence. Add sentences" in agent_mod.AGENT_SYSTEM
+    assert "- Answer in ONE short, plain sentence: say what chat was doing" in agent_mod.AGENT_SYSTEM
+    # counts, emotes and quoted lines only when asked (the owner's rule, 1 Dec 2026)
+    assert "By default leave out line counts, poster counts, emote tallies" in agent_mod.AGENT_SYSTEM
 
 
 _HEDGE = "Speech transcripts are not loaded, so I can't say what the streamer said."

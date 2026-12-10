@@ -56,6 +56,10 @@ OBSERVED_KEEP = 5  # recent results kept per model
 # out of a slice shorter than this says little about the model, so that timeout neither benches it
 # nor moves it back (live, 9 Dec 2026: such slices of 4 s pushed every healthy model to the back).
 OBSERVED_TIMEOUT_MIN_S = 8.0
+# A person's ask gives each model but the last at most this long, so a hung model holds a waiting
+# person for 8 s, not 12 (0.6 of 20). Of 35 answered calls measured on 9 Dec 2026 the longest took
+# 8.1 s and 90% came within 7.3 s; batch callers keep the longer slice.
+INTERACTIVE_SLICE_S = 8.0
 CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
 # A model whose reply says it read a sliver of the prompt answered something else (seen 9 Dec 2026:
 # three models sent a canned one-liner for every ask): bench it long enough for the run to move on.
@@ -1116,8 +1120,9 @@ class GatewayNarrator:
                     self._failovers += 1
             tried += 1
             # Reserve time for backup candidates when multiple candidates are available.
+            slice_s = INTERACTIVE_SLICE_S if interactive else max(8.0, limit * 0.6)
             attempt_timeout = (
-                min(remaining, max(8.0, limit * 0.6))
+                min(remaining, slice_s)
                 if (attempt_limit > 1 and tried < attempt_limit)
                 else remaining
             )

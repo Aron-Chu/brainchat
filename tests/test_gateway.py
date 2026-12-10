@@ -1146,7 +1146,7 @@ def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> N
         assert ranked[0] == "gpt-6.2-sol"  # not benched
         assert nr._interactive_order(ranked) == ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"]  # not demoted
 
-        # With a fair slice a timeout counts: gpt-6.1-sol (first now) times out in its 12 s, so it is
+        # With a fair slice a timeout counts: gpt-6.1-sol (first now) times out in its 8 s, so it is
         # benched for 15 s and goes behind gpt-6.2-sol, which answered next.
         behaviour.clear()
         behaviour.update({"gpt-6.1-sol": "timeout"})
@@ -1156,6 +1156,35 @@ def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> N
         ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
         assert "gpt-6.1-sol" not in ranked
         assert nr._interactive_order(ranked)[0] == "gpt-6.2-sol"
+    finally:
+        nr.close()
+
+
+def test_a_persons_ask_gives_each_model_but_the_last_8_s_and_batch_keeps_12() -> None:
+    slices: list[tuple[str, float]] = []
+    inner = _three_model_handler([], {"gpt-6.2-sol": "timeout", "gpt-6.1-sol": "timeout"})
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/chat/completions"):
+            slices.append((json.loads(req.content.decode("utf-8"))["model"], float(req.extensions["timeout"]["read"])))
+        return inner(req)
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
+        assert [m for m, _ in slices] == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
+        # a hung model holds a waiting person 8 s, not 12; the last try gets what is left
+        assert slices[0][1] == pytest.approx(gateway.INTERACTIVE_SLICE_S, abs=0.05)
+        assert slices[1][1] == pytest.approx(gateway.INTERACTIVE_SLICE_S, abs=0.05)
+        assert slices[2][1] > gateway.INTERACTIVE_SLICE_S  # these mocks time out at once
+    finally:
+        nr.close()
+
+    slices.clear()
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
+        assert slices[0][1] == pytest.approx(0.6 * gateway.DEFAULT_TIMEOUT_S, abs=0.05)  # batch: unchanged
     finally:
         nr.close()
 

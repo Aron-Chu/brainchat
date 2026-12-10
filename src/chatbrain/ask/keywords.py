@@ -490,7 +490,8 @@ def parse(
     if cant is not None:
         return Parsed(blank() | {"intent": "cant_answer", "reason": cant})
 
-    if window_id is None and previous is None:
+    if window_id is None:  # also in a conversation: a question about what chat said is a new question,
+        # never a narrowing of the one before (10 Dec 2026: a second one read as a count of Moments)
         tq = text_question(question, held)
         if tq is not None:
             return Parsed(_tidy(tq))

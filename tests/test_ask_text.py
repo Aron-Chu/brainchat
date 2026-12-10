@@ -340,3 +340,15 @@ def test_a_search_of_common_words_alone_searches_them(page, phrase, sentence):
     hits = _hits_of(a)
     assert hits["reach"] == {"channels": [], "time": "all", "stream_id": None, "from_s": None, "to_s": None}
     assert bool(hits["rows"]) == (phrase == "gg")
+
+
+def test_a_second_text_question_in_the_same_conversation_is_still_a_text_question(page):
+    # 10 Dec 2026: with an ask before it in the thread, "did chat say ..." was read as a count of Moments
+    thread, first = ask_mod.submit(page, "When was zorblax quint first mentioned in fakechan01?")
+    again, second = ask_mod.submit(page, "did chat say zorblax quint", thread_id=thread)
+    assert again == thread
+    a, b = ask_mod.one(page, first).answer, ask_mod.one(page, second).answer
+    assert a.query["intent"] == b.query["intent"] == "first_mention"
+    assert _hits_of(b)["total"] == _hits_of(a)["total"] > 0
+    _, third = ask_mod.submit(page, "the part where chat lost it over the boss fight", thread_id=thread)
+    assert ask_mod.one(page, third).answer.query["intent"] == "search_chat"

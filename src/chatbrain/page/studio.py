@@ -4,7 +4,8 @@ The built bundle sits in ``studio/`` beside this module and is committed, so ``c
 needs no Node. The design lab writes it (``npm run build:engine -- --out <this checkout>`` in
 brainchat-design-lab); ``studio/BUILD.json`` names the lab branch and commit that made it.
 
-- ``GET /studio/assets/<file>``: the bundle's hashed JS, CSS and fonts, as files;
+- ``GET /studio/assets/<file>``: the bundle's hashed JS, CSS and fonts, as files, gzipped for a
+  browser that accepts it (its JavaScript is about 1 MB, a quarter of that gzipped);
 - ``GET /studio/favicon.svg``: its icon;
 - ``GET /studio`` and any other ``GET /studio/<path>``: ``index.html``, so Studio's own router
   reads its link (``/studio/<stream>/<screen>…``) on load and on reload.
@@ -27,6 +28,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import app as app_mod
 
@@ -66,7 +68,8 @@ def add_routes(app: FastAPI, root: Path | None = None) -> None:
     root = Path(root) if root is not None else STUDIO_DIR
     headers = {"Content-Security-Policy": csp()}
     if (root / "assets").is_dir():  # a mount over a missing folder would fail every request (500)
-        app.mount(ASSETS.rstrip("/"), StaticFiles(directory=root / "assets"), name="studio-assets")
+        assets = GZipMiddleware(StaticFiles(directory=root / "assets"), minimum_size=1024)
+        app.mount(ASSETS.rstrip("/"), assets, name="studio-assets")
 
     @app.get(PREFIX, include_in_schema=False)
     @app.get(PREFIX + "/{rest:path}", include_in_schema=False)

@@ -8,7 +8,7 @@ import pytest
 
 from chatbrain import cli, fake, ingest, paths
 from chatbrain.export_format import WINDOW_LIST_FORMAT, iso, parse_dt, parse_export
-from chatbrain.store import Store
+from chatbrain.store import ACTIVITY_LIFETIME, MAX_TEXT_LIFETIME, Store
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,7 +66,7 @@ def test_import_window_list_deletions_expire(tmp_path, capsys):
     assert not (data / "inbox" / "check.json").exists()
     printed += out
 
-    code, out = _run(capsys, data, "expire", "--now", iso(now + timedelta(days=30)))
+    code, out = _run(capsys, data, "expire", "--now", iso(now + MAX_TEXT_LIFETIME + timedelta(days=16)))
     assert code == 0, out
     assert "6 window(s) expired" in out
     printed += out
@@ -148,7 +148,7 @@ def test_expire_prints_pending_label_studio_deletions(tmp_path, capsys):
         with store.lock, store.conn:
             store.conn.executemany("INSERT INTO ls_tasks (window_id, project_kind, task_id) VALUES (?, 'blind', ?)",
                                    [(wid, 1), (wid, 2)])
-    code, out = _run(capsys, data, "expire", "--now", iso(now + timedelta(days=30)))
+    code, out = _run(capsys, data, "expire", "--now", iso(now + MAX_TEXT_LIFETIME + timedelta(days=16)))
     assert code == 1, out  # text that should be gone is still in Label Studio: the scheduled run fails
     assert "Label Studio: 2 task deletion(s) pending" in out
 
@@ -318,7 +318,7 @@ def test_expire_flags_inbox_exports_that_still_hold_text(tmp_path, capsys):
     assert code == 1, out
     assert "inbox: 3 file(s) not imported may still hold chat text, 2 past its text expiry" in out
 
-    code, out = _run(capsys, data, "expire", "--now", iso(now + timedelta(days=30)))
+    code, out = _run(capsys, data, "expire", "--now", iso(now + MAX_TEXT_LIFETIME + timedelta(days=16)))
     assert code == 1, out
     assert "3 past its text expiry; import or delete them" in out
     assert sorted(p.name for p in inbox.iterdir()) == ["a-bad.json", "b-never.json", "c-garbled.json"]  # kept (B10)
@@ -326,7 +326,7 @@ def test_expire_flags_inbox_exports_that_still_hold_text(tmp_path, capsys):
 
     for name in ("a-bad.json", "b-never.json", "c-garbled.json"):
         (inbox / name).unlink()
-    code, out = _run(capsys, data, "expire", "--now", iso(now + timedelta(days=30)))
+    code, out = _run(capsys, data, "expire", "--now", iso(now + MAX_TEXT_LIFETIME + timedelta(days=16)))
     assert code == 0, out
     assert "inbox:" not in out
 
@@ -391,7 +391,7 @@ def test_import_prints_activity_counts_only(tmp_path, capsys):
     (inbox / "a.json").write_bytes(raw)
     (inbox / "b.json").write_bytes(fake.make_export(4, 1, 0, now, channels=1))  # one stream
     (inbox / "c.json").write_bytes(fake.make_export(5, 1, 0, now, channels=1, activity=False))  # /1
-    (inbox / "d.json").write_bytes(fake.make_export(6, 1, 0, now - timedelta(days=31), channels=1))  # counts expired
+    (inbox / "d.json").write_bytes(fake.make_export(6, 1, 0, now - ACTIVITY_LIFETIME - timedelta(days=1), channels=1))  # counts expired
 
     code, out = _run(capsys, data, "import")
     assert code == 0, out

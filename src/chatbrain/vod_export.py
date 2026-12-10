@@ -99,6 +99,7 @@ _RECENT_QUERY = (
     " videos(first: $first, type: ARCHIVE, sort: TIME) { edges { node { id createdAt lengthSeconds } } } } }"
 )
 RECENT_MAX = 50
+MAX_COMMENTS = 1_000_000  # chat lines read per VOD: every line (the largest seen is about 250,000); 200,000 before 9 Dec 2026
 _TRAILING_MENTION_RE = re.compile(r"@[A-Za-z0-9_]*$")
 _COMMENTS_QUERY_OFFSET = (
     "query($videoID: ID!, $contentOffsetSeconds: Int) {"
@@ -748,7 +749,7 @@ def fetch_vod_comments(
     vod_id: str,
     *,
     max_seconds: int | None = None,
-    max_comments: int = 200_000,
+    max_comments: int = MAX_COMMENTS,
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
@@ -779,7 +780,7 @@ def _fetch_comments_in_parts(
     *,
     max_seconds: int | None = None,
     duration_s: int | None = None,
-    max_comments: int = 200_000,
+    max_comments: int = MAX_COMMENTS,
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
@@ -1291,7 +1292,13 @@ def tile_ordinary(
     *,
     duration_s: int,
 ) -> list[int]:
-    """Tile all uncovered >= 120 s intervals in ``[0, duration_s)`` with non-overlapping 2-minute ordinary windows."""
+    """Tile every uncovered interval of ``[0, duration_s)`` that has chat with 2-minute ordinary windows.
+
+    Each gap between Moment windows is tiled from its start. What is left at its end, shorter
+    than 2 minutes, gets one more window ending where the gap ends (from 0 when the gap ends
+    before 120 s): it overlaps the window before it, whose lines are already claimed, so it
+    holds only the leftover's lines (9 Dec 2026; before, those lines were dropped).
+    """
     if duration_s < 120 or not comments:
         return []
     occupied = sorted((max(0, m - 30), min(duration_s, m + 90)) for m in moment_anchors_s)
@@ -1313,6 +1320,10 @@ def tile_ordinary(
             if any(sec in has_msg_in_min for sec in range(pos, pos + 120)):
                 anchors.append(pos + 30)
             pos += 120
+        if pos < g_end and any(sec in has_msg_in_min for sec in range(pos, g_end)):
+            anchor = max(0, g_end - 120) + 30
+            if anchor not in anchors:
+                anchors.append(anchor)
     return anchors
 
 
@@ -1413,7 +1424,8 @@ def _validate_vod_window(
     if ended_at > exported_at - MIN_MESSAGE_AGE:
         raise VodExportError("VOD ended less than 1 hour ago; wait until moderation has landed")
     if ended_at + MAX_TEXT_LIFETIME <= exported_at:
-        raise VodExportError("VOD ended more than 14 days ago; BrainChat expires chat text after 14 days")
+        days = MAX_TEXT_LIFETIME.days
+        raise VodExportError(f"VOD ended more than {days} days ago; BrainChat expires chat text after {days} days")
     return exported_at, duration_s, ended_at
 
 
@@ -1429,7 +1441,7 @@ def build_vod_export(
     language: str | None = None,
     third_party_emotes: int = 0,
     truncated: bool = False,
-    full_chat: bool = False,
+    full_chat: bool = True,
     clips: Sequence[Clip] | None = None,
 ) -> VodExportResult:
     """Build and strictly validate a ``chatbrain-export/4`` payload from VOD metadata & comments.
@@ -1532,7 +1544,7 @@ def export_vod(
     max_moments: int = 20,
     ordinary: int = 5,
     max_seconds: int | None = None,
-    max_comments: int = 200_000,
+    max_comments: int = MAX_COMMENTS,
     min_posters: int = 5,
     language: str | None = None,
     transport: httpx.BaseTransport | None = None,
@@ -1541,7 +1553,7 @@ def export_vod(
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
-    full_chat: bool = False,
+    full_chat: bool = True,
     viewer_clips: bool = True,
 ) -> VodExportResult:
     """Fetch a Twitch VOD (or load a local JSON dump) and return a validated export.

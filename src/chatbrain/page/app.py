@@ -91,7 +91,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import expiry, faces, ingest, paths
 from ..export_format import StreamActivity, iso, parse_dt
 from ..scheme import Question, Scheme, validate_answers, validate_cause_source
-from ..store import ActivityState, Store
+from ..store import ACTIVITY_LIFETIME, ActivityState, Store
 from . import activity as activity_mod
 from . import shown as shown_mod
 from .pictures import Pictures
@@ -127,7 +127,7 @@ NOT_SURE_COLOR = "var(--cb-border-strong)"
 # What the glance says in place of the line when a stream has no live counts (Q10's approved copy).
 NO_ACTIVITY = {
     "missing": "This stream's export has no activity counts.",
-    "expired": "Activity counts expired 30 days after this stream started.",
+    "expired": f"Activity counts expired {ACTIVITY_LIFETIME.days} days after this stream started.",
 }
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -1537,12 +1537,13 @@ def create_app(
 
 
 def _warm_world(app: FastAPI, page: Page) -> None:
-    """Build the kept World reply (``api.WorldCache``) at page start; a failure leaves it to the first request."""
+    """Build the World's index and newest stream (``api.WorldCache.warm``) at page start; a failure
+    leaves them to the first request."""
     cache = getattr(app.state, "world_cache", None)
     if cache is None:
         return
     try:
-        cache.get(page)
+        cache.warm(page)
     except Exception as e:  # the first request builds it instead
         print(f"page: building the World reply at start failed ({type(e).__name__})", file=sys.stderr)
 

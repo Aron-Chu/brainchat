@@ -91,6 +91,16 @@ def test_studio_assets_are_files_and_a_missing_one_is_404(world, bundle):
     assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
 
 
+def test_studio_assets_are_gzipped_for_a_browser_that_takes_it(world, bundle):
+    (bundle / "assets" / "big-abc.js").write_text("export const made_up = 1;\n" * 200, encoding="utf-8")
+    c = pagekit.client(world)
+    gz = c.get("/studio/assets/big-abc.js", headers={"accept-encoding": "gzip"})
+    plain = c.get("/studio/assets/big-abc.js", headers={"accept-encoding": "identity"})
+    assert gz.status_code == 200 and gz.headers.get("content-encoding") == "gzip"
+    assert "content-encoding" not in plain.headers and gz.text == plain.text
+    assert gz.headers["x-content-type-options"] == "nosniff"  # the page's headers still apply
+
+
 def test_studio_answers_only_to_its_own_host(world, bundle):
     c = pagekit.client(world)
     other = TestClient(c.app, base_url="http://evil.example")
@@ -152,3 +162,32 @@ def test_committed_bundle_loads_from_the_page(world):
     entry = next(r for r in refs if r.endswith(".js") and "/index-" in r)
     assert "Loading streams from BrainChat" in c.get(entry).text
     assert any("/api/v1/world" in f.read_text(encoding="utf-8") for f in (studio.STUDIO_DIR / "assets").glob("*.js"))
+
+
+def test_committed_bundle_leaves_out_the_labs_mock_ups():
+    # Draft, Clips and Find are the design lab's mock-ups (nothing is cut, made or searched): the
+    # engine build drops their screens and every control that opened them. Their source stays in the lab.
+    committed()
+    assets = studio.STUDIO_DIR / "assets"
+    for screen in ("DraftScreen", "ClipsScreen", "FindScreen"):
+        assert not list(assets.glob(f"{screen}-*")), screen
+    js = "".join(f.read_text(encoding="utf-8") for f in assets.glob("*.js"))
+    for test_id in ("nav-find", "nav-clips", "composer-attach", "moment-draft", "clip-answer",
+                    "answer-go-clips", "inspector-draft", "draft-rail", "connections-allow"):
+        assert not re.search(rf"[`\"']{test_id}[`\"']", js), test_id
+    # The first load reads the World's index; a stream's counts and Moments come when a screen needs them.
+    assert "/api/v1/world/index" in js and "/api/v1/world/streams" in js
+
+
+def test_committed_bundle_drops_the_labs_words_where_a_person_reads_them():
+    # Lines the lab writes about its own demo clips, scenarios, lab bar, design sources and test data
+    # are folded out of the engine build where a person would read them on a real stream.
+    committed()
+    js = "".join(f.read_text(encoding="utf-8") for f in (studio.STUDIO_DIR / "assets").glob("*.js"))
+    for words in ("The demo clip is switched off in this scenario.", "Fresh start in the lab bar clears it.",
+                  "Test data from the BrainChat lab.", "Has a demo clip", "no lab word for it",
+                  "Speech waits on authored transcripts in the lab", "Per-minute counts wait on real counts",
+                  "A Moment not in this scenario"):
+        assert words not in js, words
+    # What it says instead while a screen's streams load: the page's own loading line.
+    assert js.count("Loading streams from BrainChat on this PC") >= 2

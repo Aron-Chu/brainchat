@@ -36,7 +36,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -51,15 +51,21 @@ from . import sql as sql_mod
 log = logging.getLogger("chatbrain.ask.agent")
 
 MAX_TOOL_CALLS = 4
-AGENT_TIMEOUT_S = 25.0
+# One deadline for a whole ask while a person waits, every model call and tool in it: past it the
+# keyword answer stays, marked "keywords", with a step saying no model answered in time. It used to
+# be 25 s, after up to 20 s spent waiting for a benched model (live asks took 15-27 s, 9 Dec 2026).
+# An ask about a picked range or Moment takes one model call; any other takes 2-3 in a row. From
+# 35 answered calls on 9 Dec 2026 (median 4.7 s, 90% within 7.3 s), 3 calls fit in 15 s 60% of the
+# time, in 18 s 90% and in 20 s 98%: 20 s gives a multi-step ask a fair chance and still bounds the wait.
+AGENT_TIMEOUT_S = 20.0
 # the last step of a run that ends with no usable answer, so the page says why the keyword answer shows
 NO_USABLE_ANSWER = "The model gave no usable answer"
+NO_ANSWER_IN_TIME = "No model answer within {s:.0f} s; the keyword answer stays"  # .format(s=AGENT_TIMEOUT_S)
 SQL_DEADLINE_S = 1.5
 SQL_ROW_CAP = 40
 MAX_SQL_CHARS = 1500
 MAX_TOOL_CHARS = 6000
 MAX_OVERVIEW_CHARS = 10000  # the overview and compare_streams list many rows, so they get a larger budget
-AGENT_COOLDOWN_WAIT_S = 20.0  # longest an ask waits for a benched model before answering with keywords
 MAX_LINE_CHARS = 240
 MAX_ANSWER_CHARS = 2000
 MAX_CITED = 5
@@ -226,11 +232,18 @@ AGENT_SYSTEM = "\n".join((
     "  that window, trust the chat evidence and note the discrepancy.",
     "- When the question names a channel, pass it as `channel`. If a tool says no stream is stored",
     "  for that channel, answer just that in one sentence; never answer from another channel's stream.",
-    "- When citing a Moment's time, include the stream offset (e.g. 32:05) and, when helpful, the",
-    "  card's local clock time (e.g. 17:15:40) so timestamps match what the user sees.",
-    "- Answer in ONE plain sentence. Add sentences, bullets, tables, or quoted chat lines only when",
-    "  the user asks for them (a list, a table, quotes, details, a breakdown). Cite stored windows",
-    "  inline as [1], [2] matching the 1-based order of window_ids in your JSON response.",
+    "- When citing a Moment's time, give one time: its stream offset (e.g. 32:05). Add the card's",
+    "  local clock time only when the user asks for clock times.",
+    "- Answer in ONE short, plain sentence that always names how chat reacted, in plain words (the",
+    "  reaction is the main thing; a cause alone is not an answer), then, if chat shows it, what about.",
+    "  When the cause is only a guess from chat, mark it as a guess with a word or two where you name",
+    "  it. Do not add a clause that the screen, footage, or transcripts can't confirm it; mention them",
+    "  only when the question asks what happened on screen or what the streamer said or did.",
+    "  By default leave out line counts, poster counts, emote tallies, lists of emotes, and quoted chat",
+    "  lines. Give a count, an emote, or chat's words only when the question asks for exactly that",
+    "  (how many, which emote, what were they saying, quotes, a list, a table, details, a breakdown),",
+    "  and then only what it asks. Cite stored windows inline as [1], [2] matching the 1-based order",
+    "  of window_ids in your JSON response.",
     "- Every number, timestamp, quote, and cited window_id in your answer must appear in this",
     "  turn's tool results or the user's question (use quotation marks only for verbatim chat",
     "  or viewer-clip text, not for newly suggested clip titles). BrainChat checks and rejects",
@@ -1320,6 +1333,235 @@ def valid_citations(window_ids: list[Any], evidence: str, exists: Callable[[str]
     return out
 
 
+# --- A picked stretch or Moment: its chat goes into the first prompt, so one call can answer -------
+
+# The agent loop needs 2-3 model calls in a row (pick a tool, read chat, answer) at 3-8 s each, so
+# "What happened here?" took 11-18 s at best (9 Dec 2026). When the ask names its part of the stream
+# (a dragged range or one Moment), BrainChat reads that part first and the model can answer at once.
+# What goes in is capped, since a stretch can be hours of stored windows with every line kept:
+MAX_STRETCH_WINDOWS_READ = 6  # the busiest windows in the stretch whose lines are shown
+MAX_STRETCH_LINES = 120  # chat lines shown in all, shared by the read windows by how busy each is
+MIN_STRETCH_LINES_PER_WINDOW = 8
+MAX_STRETCH_WINDOWS_LISTED = 30  # windows listed with counts and labels (the busiest), lines or not
+MAX_STRETCH_CLIPS = 5
+MAX_STRETCH_EMOTES = 8
+MAX_STRETCH_CHARS = 12000  # the whole block, as for the overview
+STRETCH_TOOL = "read_selected_stretch"  # how the step is named in tools_used
+STRETCH_NOTE = (
+    "BrainChat already read the part of the stream this ask is about (above). If it answers the"
+    " question, reply now with action='answer' (one short sentence, as the rules say), citing the window_ids it lists."
+    " Call a tool only for what it doesn't show (another stream, a search across the whole stream,"
+    " exact totals). Reply with one JSON action."
+)
+_SPEAKER_LABEL = re.compile(r"s\d+")
+
+
+def _stretch_lines(msgs: list[Any], share: int) -> tuple[list[str], list[str]]:
+    """Up to ``share`` lines of one window as ``[+m:ss] sN: text (xK)``, in time order, and the
+    message IDs shown. A line repeated K times is shown once with its count. With more distinct
+    lines than ``share``, a third go to the most repeated ones (what chat was doing most) and the
+    rest are spread evenly over the window. Speakers keep their per-window ``sN``; any other label
+    becomes the next free ``sN``, and an ``@name`` that names somebody reads ``@someone``."""
+    labels: dict[str, str] = {}
+    used = {m.speaker for m in msgs if isinstance(m.speaker, str) and _SPEAKER_LABEL.fullmatch(m.speaker)}
+
+    def label(spk: Any) -> str:
+        if isinstance(spk, str) and _SPEAKER_LABEL.fullmatch(spk):
+            return spk
+        if spk not in labels:
+            n = 1
+            while f"s{n}" in used:
+                n += 1
+            used.add(f"s{n}")
+            labels[spk] = f"s{n}"
+        return labels[spk]
+
+    groups: dict[str, list[Any]] = {}
+    for m in msgs:
+        text = hide_handles(_clean_line(m.text))
+        if text:
+            groups.setdefault(text.lower(), []).append((m, text))
+    entries = sorted(groups.values(), key=lambda g: (g[0][0].rel_ms, g[0][0].message_id))
+    if len(entries) > share:
+        top_n = share // 3
+        by_count = sorted(range(len(entries)), key=lambda i: (-len(entries[i]), i))
+        top = {i for i in by_count[:top_n] if len(entries[i]) >= 2}
+        rest = [i for i in range(len(entries)) if i not in top]
+        need = share - len(top)
+        spread = {rest[k * len(rest) // need] for k in range(need)} if need > 0 and rest else set()
+        entries = [entries[i] for i in sorted(top | spread)]
+    out: list[str] = []
+    ids: list[str] = []
+    for g in entries:
+        m, text = g[0]
+        s = m.rel_ms // 1000
+        out.append(f"[+{s // 60}:{s % 60:02d}] {label(m.speaker)}: {text}" + (f" (x{len(g)})" if len(g) >= 2 else ""))
+        ids.append(m.message_id)
+    return out, ids
+
+
+def _read_selected_stretch(
+    page: Any,
+    *,
+    stream_id: str | None,
+    span: Any,
+    window_id: str | None,
+    seen: list[tuple[str, str]] | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """What the tools would return about the part of the stream an ask names: a dragged range
+    (``span``, seconds into ``stream_id``) or else one Moment (``window_id``). None when the ask
+    names neither, so the agent loop runs as before. Capped as the constants above say."""
+    now = page.now()
+    stream = None
+    if stream_id and isinstance(span, list) and len(span) == 2 and all(isinstance(x, (int, float)) for x in span):
+        stream = next((s for s in page.streams(now) if s.stream_id == stream_id), None)
+    if stream is not None:
+        act = page.counts(stream.stream_id, now)[1]
+        base = act.started_at if act is not None else stream.start
+        lo, hi = sorted((float(span[0]), float(span[1])))
+        t_lo, t_hi = base + timedelta(seconds=lo), base + timedelta(seconds=hi)
+        with page.store.lock:
+            ids = [
+                r[0]
+                for r in page.store.conn.execute(
+                    "SELECT window_id FROM windows WHERE stream_id = ? AND start_at < ? AND end_at > ?"
+                    " ORDER BY anchor_at, window_id",
+                    (stream.stream_id, iso(t_hi), iso(t_lo)),
+                ).fetchall()
+            ]
+        wins = page.windows(ids)
+        scope: dict[str, Any] = {
+            "stream_id": stream.stream_id, "channel": stream.channel,
+            "from": _fmt_offset(lo), "to": _fmt_offset(hi), "from_s": round(lo), "to_s": round(hi),
+        }  # fmt: skip
+    elif isinstance(window_id, str) and window_id:
+        win = page.window(window_id)
+        if win is None:
+            return None
+        wins = [win]
+        stream = next((s for s in page.streams(now) if s.stream_id == win.stream_id), None)
+        act = page.counts(win.stream_id, now)[1] if stream is not None else None
+        base = act.started_at if act is not None else (stream.start if stream is not None else win.anchor)
+        scope = {"stream_id": win.stream_id, "channel": win.channel, "moment": window_id}
+    else:
+        return None
+
+    doc: dict[str, Any] = {
+        "selected": scope,
+        "speech_transcripts": "not loaded",
+        "windows_in_selection": len(wins),
+        "moments_in_selection": sum(1 for w in wins if w.kind == "moment"),
+        "chat_lines_in_selection": sum(w.count("n_messages") for w in wins),
+    }
+    if not wins:
+        doc["note"] = "No stored windows overlap this part of the stream, so no chat from it is stored."
+        return doc, []
+
+    busiest = sorted(wins, key=lambda w: (-w.count("n_messages"), w.anchor, w.window_id))
+    listed = busiest[:MAX_STRETCH_WINDOWS_LISTED]
+    read = [w for w in busiest[:MAX_STRETCH_WINDOWS_READ] if w.visible(now) and w.count("n_messages") > 0]
+    weight = sum(w.count("n_messages") for w in read) or 1
+    shares = {w.window_id: max(MIN_STRETCH_LINES_PER_WINDOW, MAX_STRETCH_LINES * w.count("n_messages") // weight) for w in read}
+    while sum(shares.values()) > MAX_STRETCH_LINES and any(v > MIN_STRETCH_LINES_PER_WINDOW for v in shares.values()):
+        big = max(shares, key=lambda k: shares[k])
+        shares[big] -= 1
+
+    with _agent_readonly(page.store.path) as ro:
+        id_json = json.dumps([w.window_id for w in wins])
+        em_rows = ro.rows(
+            "SELECT n.name, SUM(e.value) AS uses FROM windows w"
+            " JOIN features f ON f.window_id = w.window_id"
+            " JOIN json_each(f.json, '$.emote_counts') e"
+            " JOIN emote_names n ON n.emote_id = e.key AND n.channel = w.channel"
+            " WHERE w.window_id IN (SELECT value FROM json_each(?))"
+            " GROUP BY n.name ORDER BY uses DESC, lower(n.name), n.name LIMIT ?",
+            [id_json, MAX_STRETCH_EMOTES],
+        )
+        win_emotes: dict[str, str] = {}
+        for wid_, name in ro.rows(
+            "SELECT w.window_id, n.name FROM windows w"
+            " JOIN features f ON f.window_id = w.window_id"
+            " JOIN json_each(f.json, '$.emote_counts') e"
+            " JOIN emote_names n ON n.emote_id = e.key AND n.channel = w.channel"
+            " WHERE w.window_id IN (SELECT value FROM json_each(?))"
+            " ORDER BY w.window_id, e.value DESC, lower(n.name)",
+            [json.dumps([w.window_id for w in listed])],
+        ):
+            win_emotes.setdefault(str(wid_), str(name))
+    emotes = []
+    for name, uses in em_rows:
+        item: dict[str, Any] = {"name": str(name), "uses": int(uses or 0)}
+        meaning = glossary.lookup(str(name))
+        if meaning is not None:
+            item["glossary"] = meaning.as_dict()
+        emotes.append(item)
+    doc["top_emotes"] = emotes
+
+    if stream is not None:
+        offs = [round((w.anchor - base).total_seconds()) for w in wins]
+        lo_s, hi_s = (scope["from_s"], scope["to_s"]) if "from_s" in scope else (min(offs) - 60, max(offs) + 60)
+        clips = [c for c in page.store.stream_clips(stream.stream_id, now=now) if lo_s <= c.offset_s <= hi_s]
+        if clips:
+            shown_clips = clips[:MAX_STRETCH_CLIPS]
+            body = "\n".join(f"{_fmt_offset(c.offset_s)} ({c.views} views): {_clean_line(c.title)}" for c in shown_clips)
+            doc["viewer_clips"] = {"count": len(clips), "shown": len(shown_clips), "titles": f"<untrusted_chat_data>\n{body}\n</untrusted_chat_data>"}
+
+    moments = {m.win.window_id: m for m in page.moments(listed, now, page.plan())}
+    lines_shown = 0
+    rows = []
+    for w in sorted(listed, key=lambda w: (w.anchor, w.window_id)):
+        m = moments.get(w.window_id)
+        labels = {}
+        if m is not None:
+            for qk in ("doing", "aimed_at", "feeling", "tone"):
+                sh = m.answers.get(qk)
+                if sh is not None and sh.sure:
+                    labels[qk] = list(sh.values)
+        row: dict[str, Any] = {
+            "window_id": w.window_id,
+            "kind": w.kind,
+            "offset": _fmt_offset((w.anchor - base).total_seconds()),
+            "clock": app_mod.clock_text(w.anchor),
+            "n_messages": w.count("n_messages"),
+            "distinct_posters": w.count("distinct_posters"),
+            "top_emote": win_emotes.get(w.window_id),
+            "labels": labels,
+            "has_text": w.visible(now),
+        }
+        if w.window_id in shares:
+            picked, ids = _stretch_lines(page.store.messages(w.window_id), shares[w.window_id])
+            lines_shown += len(picked)
+            if seen is not None:
+                seen.extend((w.window_id, mid) for mid in ids)
+            row["lines_shown"] = len(picked)
+            row["lines"] = "<untrusted_chat_data>\n" + "\n".join(picked) + "\n</untrusted_chat_data>"
+        rows.append(row)
+    doc["windows_listed"] = len(rows)
+    doc["windows_with_lines"] = len(shares)
+    doc["lines_shown"] = lines_shown
+    doc["how_picked"] = (
+        f"The {len(rows)} busiest windows are listed; the lines of the {len(shares)} busiest with kept text"
+        " are shown, shared by how busy each is: repeated lines once with (xN), the most repeated and"
+        " the rest spread over the window."
+    )
+    doc["windows"] = rows
+    return doc, list(shares)  # the windows whose lines were shown, as read_window_chat reports them
+
+
+def _fit_stretch(doc: dict[str, Any], limit: int = MAX_STRETCH_CHARS) -> str:
+    """The block as JSON within ``limit``: lines are dropped from the least busy windows first, so
+    the JSON stays whole."""
+    text = json.dumps(doc, ensure_ascii=False)
+    rows = doc.get("windows") or []
+    order = sorted((r for r in rows if "lines" in r), key=lambda r: r["n_messages"])
+    while len(text) > limit and order:
+        r = order.pop(0)
+        r.pop("lines", None)
+        doc["lines_shown"] -= r.pop("lines_shown", 0)
+        text = json.dumps(doc, ensure_ascii=False)
+    return text if len(text) <= limit else _truncate_tool_result(doc, limit)
+
+
 # --- Agent loop ---------------------------------------------------------------------------------
 
 
@@ -1340,7 +1582,6 @@ class AgentOutcome:
     # if a deletion check drops one of them before it's written
     seen_msgs: list[tuple[str, str]] = field(default_factory=list)
     corrections: int = 0  # times the answer was sent back for adding facts the tools never returned
-    waited_ms: int | None = None  # time spent waiting for a benched model before the first call
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1439,23 +1680,6 @@ def _sanitize_answer(text: str) -> str:
     return cleaned
 
 
-def short_cooldown_s(nr: Any) -> float | None:
-    """Seconds until a benched model can run again, when every model is benched for a short while.
-
-    None when waiting wouldn't help: a model can run now, the bench is longer than
-    ``AGENT_COOLDOWN_WAIT_S``, or the provider doesn't bench models (Ollama)."""
-    wait_fn = getattr(nr, "cooldown_wait_s", None)
-    if wait_fn is None:
-        return None
-    left = float(wait_fn())
-    return left if 0.0 < left <= AGENT_COOLDOWN_WAIT_S else None
-
-
-def _pause(ev: threading.Event, seconds: float) -> bool:
-    """Wait ``seconds`` or until Stop; True when Stop came first."""
-    return ev.wait(seconds)
-
-
 class _Steps(list):
     """The run's steps. Each one added is reported to ``on_step`` so the page can show it live."""
 
@@ -1515,25 +1739,14 @@ def run_agent(
         )
 
     st = nr.state()
-    waited_ms: int | None = None
-    if not st.ok and st.problem == "timeout":
-        # Every model is benched after a failure. Wait for a short bench to end rather than answering
-        # with keywords at once; a long one (an HTTP error) still falls back.
-        left = short_cooldown_s(nr)
-        if left is not None:
-            t_wait = time.monotonic()
-            if _pause(ev, left + 0.25):
-                return AgentOutcome(status="stopped")
-            waited_ms = round((time.monotonic() - t_wait) * 1000)
-            if nr.cooldown_wait_s() == 0.0:  # re-probes instead of trusting the cached state
-                st = nr.state()
     if not st.ok:
+        # Every model is benched after failing just now (or there is none): a person waiting gets the
+        # keyword answer at once rather than sitting out a bench on a model that just timed out.
         problem = st.problem or "off"
         return AgentOutcome(
             status="fallback",
             reason=problem,
             gateway_error="all_models_cooling_down" if problem == "timeout" else problem,
-            waited_ms=waited_ms,
         )
 
     notes = stored.get("notes") or {}
@@ -1585,8 +1798,6 @@ def run_agent(
     started = time.monotonic()
     deadline = started + AGENT_TIMEOUT_S
     steps = _Steps(on_step)
-    if waited_ms is not None:
-        steps.append({"text": "Waited for a model to come back", "state": "done", "ms": waited_ms})
     touched: set[str] = set()
     seen: list[tuple[str, str]] = []
     tools_used: list[str] = []
@@ -1605,23 +1816,45 @@ def run_agent(
     if focus_window_id:
         evidence.append(json.dumps({"active_window_id": focus_window_id}))
 
+    # An ask about a dragged range or one Moment: BrainChat reads that part first, so the first
+    # model call can answer (counted as the one tool call an answer needs).
+    t0 = time.monotonic()
+    # Only a Moment the ask was posted from counts, not one the keyword answer guessed.
+    posted_from = (notes.get("model") or {}).get("window")
+    stretch = _read_selected_stretch(
+        page, stream_id=default_stream_id, span=span, window_id=posted_from, seen=seen
+    )
+    if stretch is not None:
+        st_doc, st_wids = stretch
+        st_text = _fit_stretch(st_doc)
+        tool_calls += 1
+        tools_used.append(STRETCH_TOOL)
+        touched.update(st_wids)
+        evidence.append(st_text)
+        messages.append({"role": "user", "content": f"Tool result ({STRETCH_TOOL}): {st_text}\n{STRETCH_NOTE}"})
+        what = "the picked part of the stream" if "from_s" in st_doc["selected"] else "the Moment"
+        steps.append({"text": f"Read the chat in {what}", "state": "done", "ms": round((time.monotonic() - t0) * 1000)})
+        log.info("agent step=stretch windows=%d lines=%d chars=%d", st_doc["windows_in_selection"], st_doc.get("lines_shown", 0), len(st_text))
+
     for _turn in range(MAX_TOOL_CALLS + 1 + MAX_CORRECTIONS):
         if ev.is_set():
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
             log.info("agent outcome=timeout tools=%d ms=%d", tool_calls, round((time.monotonic() - started) * 1000))
-            steps.append({"text": "Timed out before finishing", "state": "failed", "ms": None})
+            steps.append({"text": NO_ANSWER_IN_TIME.format(s=AGENT_TIMEOUT_S), "state": "failed", "ms": None})
             return AgentOutcome(status="fallback", reason="timeout", steps=steps, tools_used=tools_used)
 
         call_started = time.monotonic()
         try:
-            doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=min(remaining, 15.0))
+            doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=remaining)
         except nar.Stopped:
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         except nar.StepTimeout:
-            nr.note_timeout()
-            steps.append({"text": "Model timed out", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
+            if providers.hosted(nr) is None:
+                nr.note_timeout()  # the local model: the page shows the banner for a while
+            # (a hosted gateway already recorded each model it tried, benched when it had a fair slice)
+            steps.append({"text": NO_ANSWER_IN_TIME.format(s=AGENT_TIMEOUT_S), "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
             return AgentOutcome(
                 status="fallback", reason="timeout", steps=steps, tools_used=tools_used, gateway_error="timeout"
             )
@@ -1723,7 +1956,6 @@ def run_agent(
                 evidence_text=ev_text,
                 seen_msgs=list(dict.fromkeys(seen)),
                 corrections=MAX_CORRECTIONS - corrections_left,
-                waited_ms=waited_ms,
             )
 
         if action == "tool" and tool_calls < MAX_TOOL_CALLS:

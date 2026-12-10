@@ -289,11 +289,12 @@ def test_parse_rejects_bad_shapes(mutate):
         parse_export(_raw(d))
 
 
-def test_parse_rejects_text_kept_past_14_days_after_export():
+def test_parse_rejects_text_kept_past_its_lifetime_after_export():
+    """Text may be kept 60 days after the export at most (owner, 9 Dec 2026; was 14)."""
     d = _export_dict()
-    d["windows"][0]["text_expires_at"] = _z(NOW + timedelta(days=14))
+    d["windows"][0]["text_expires_at"] = _z(NOW + timedelta(days=60))
     parse_export(_raw(d))
-    d["windows"][0]["text_expires_at"] = _z(NOW + timedelta(days=14, seconds=1))
+    d["windows"][0]["text_expires_at"] = _z(NOW + timedelta(days=60, seconds=1))
     with pytest.raises(ExportRejected):
         parse_export(_raw(d))
 

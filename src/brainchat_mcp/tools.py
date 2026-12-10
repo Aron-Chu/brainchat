@@ -1,4 +1,6 @@
-"""The private MCP server's four Tier 0 tools: counts, status, codes and numbers only (7 Dec 2026).
+"""The private MCP server's tools: four Tier 0 tools (counts, status, codes and numbers only, 7 Dec
+2026) and, since the owner's decision of 9 Dec 2026, ``brainchat_ask`` and ``brainchat_find``
+(``answers.py``: BrainChat's answer sentences, times and links, never chat lines or names).
 
 Each tool is a plain function ``run(env, args) -> dict`` with an argument model and an output model.
 Nothing here imports ``mcp``: the server (``server.py``) lists these tools with both models as JSON
@@ -9,9 +11,8 @@ false``), and every string has a ``pattern`` (a code, a version or a timestamp) 
 values. ``check`` validates each reply against its model before it is sent; a mismatch fails the
 whole call with ``output_refused``, and nothing is stripped and passed on.
 
-What is never offered: asking chat a question, searching or reading chat, running SQL, exporting,
-importing from a chosen path, and anything that deletes or trains. Per-Moment aggregates (Tier 1)
-wait for the owner's decision M1. ``eval_run`` uses no hosted provider.
+What is never offered: reading chat lines, running SQL, exporting, importing from a chosen path, and
+anything that deletes or trains. ``eval_run`` uses no hosted provider.
 
 The ``chatbrain`` code these tools call prints as it goes, sometimes with paths; that output is
 dropped (``_quiet``), never returned.
@@ -70,6 +71,10 @@ class Env:
     data: Path
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
     probes: doctor.Probes | None = None  # None: the real ones
+    provider: str = "none"  # who may write ask answers: "none" (the keyword path) or "modelgateway"
+    narrator: Any = None  # tests: the model to use instead of the provider's own
+    page: Any = field(default=None, repr=False)  # the engine's page, built on the first ask (answers.page_of)
+    shown: Any = field(default=None, repr=False)  # what the running ask sent the model (guard.Shown)
 
 
 class _Args(BaseModel):
@@ -103,6 +108,7 @@ class Tool:
     destructive: bool
     idempotent: bool
     open_world: bool
+    uses_model: bool = False  # open world too when the server was started with a hosted provider
 
 
 @contextlib.contextmanager
@@ -453,9 +459,9 @@ def eval_run(env: Env, args: EvalArgs) -> dict[str, Any]:
     }  # fmt: skip
 
 
-# --- the Tier 0 set -----------------------------------------------------------------------------------
+# --- the tool set -------------------------------------------------------------------------------------
 
-TOOLS: tuple[Tool, ...] = (
+TIER0: tuple[Tool, ...] = (
     Tool(
         "brainchat_status", "BrainChat status",
         "Counts and status of the BrainChat store: streams, windows with text and expired, messages, labels by"
@@ -483,6 +489,10 @@ TOOLS: tuple[Tool, ...] = (
         EvalArgs, Eval, eval_run, read_only=False, destructive=False, idempotent=False, open_world=False,
     ),
 )
+
+from . import answers  # noqa: E402  (builds on the models above)
+
+TOOLS: tuple[Tool, ...] = (*TIER0, *answers.TOOLS)
 BY_NAME = {t.name: t for t in TOOLS}
 
 

@@ -11,6 +11,7 @@ from chatbrain.export_format import (
     EXPORT_FORMAT,
     EXPORT_FORMAT_V2,
     EXPORT_FORMAT_V3,
+    MAX_TEXT_LIFETIME,
     WINDOW_LIST_FORMAT,
     Clip,
     DeletionCheck,
@@ -27,7 +28,7 @@ from chatbrain.export_format import (
     window_list,
 )
 from chatbrain.spread import Counts
-from chatbrain.store import Store
+from chatbrain.store import ACTIVITY_LIFETIME, Store
 
 NOW = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 START = NOW - timedelta(days=3)
@@ -56,14 +57,14 @@ def _win(window_id, texts=("KEKW", "LUL that was so bad"), *, expires=T, languag
     )
 
 
-def _write_export(path: Path, *windows: Window, exported_at=NOW) -> Path:
+def _write_export(path: Path, *windows: Window, exported_at=NOW, source="vod") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(dump_export(Export(EXPORT_FORMAT, exported_at, "vod", tuple(windows))))
+    path.write_bytes(dump_export(Export(EXPORT_FORMAT, exported_at, source, tuple(windows))))
     return path
 
 
-def _import(store, tmp_path, *windows, name="e.json", now=NOW, exported_at=NOW):
-    src = _write_export(tmp_path / "inbox" / name, *windows, exported_at=exported_at)
+def _import(store, tmp_path, *windows, name="e.json", now=NOW, exported_at=NOW, source="vod"):
+    src = _write_export(tmp_path / "inbox" / name, *windows, exported_at=exported_at, source=source)
     return ingest.import_export(store, src, tmp_path / "imported", now)
 
 
@@ -407,7 +408,8 @@ def test_freshness_gate(tmp_path):
     with pytest.raises(ingest.StaleDeletionCheck, match="no deletion check"):
         ingest.require_fresh_deletion_check(store, NOW)
     # The import covers w-1 as of its exported_at (B7), two days before the check below.
-    _import(store, tmp_path, _win("w-1", expires=NOW + timedelta(days=12)), exported_at=NOW - timedelta(days=2))
+    w = _win("w-1", expires=NOW + timedelta(days=12))
+    _import(store, tmp_path, w, exported_at=NOW - timedelta(days=2), source="live")
     ingest.require_fresh_deletion_check(store, NOW)
 
     checked = NOW
@@ -447,7 +449,7 @@ def test_freshness_gate_needs_every_window_with_text_listed(tmp_path):
     store = Store(tmp_path / "cb.db")
     expires = OLD_EXPORT + timedelta(days=14)
     _import(store, tmp_path, _win("w-1", expires=expires, start=OLD_START),
-            _win("w-2", expires=expires, start=OLD_START), exported_at=OLD_EXPORT)
+            _win("w-2", expires=expires, start=OLD_START), exported_at=OLD_EXPORT, source="live")
     ingest.apply_deletion_check(store, _check(NOW - timedelta(days=1), w_1=set(_ids(store, "w-1"))))
     with pytest.raises(ingest.StaleDeletionCheck) as refused:
         ingest.require_fresh_deletion_check(store, NOW)
@@ -470,12 +472,49 @@ def test_freshness_gate_needs_every_window_with_text_listed(tmp_path):
 def test_freshness_gate_ignores_windows_whose_text_expired(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import(store, tmp_path, _win("w-1", start=OLD_START),
-            _win("w-short", expires=NOW + timedelta(days=1), start=OLD_START), exported_at=OLD_EXPORT)
+            _win("w-short", expires=NOW + timedelta(days=1), start=OLD_START), exported_at=OLD_EXPORT, source="live")
     ingest.apply_deletion_check(store, _check(NOW, w_1=set(_ids(store, "w-1"))))
     with pytest.raises(ingest.StaleDeletionCheck, match="1 window"):
         ingest.require_fresh_deletion_check(store, NOW + timedelta(days=1))
     expiry.run(store, NOW + timedelta(days=1), tmp_path / "imported")
     ingest.require_fresh_deletion_check(store, NOW + timedelta(days=1))
+
+
+def test_a_vod_window_read_once_stays_covered_while_its_text_lives(tmp_path):
+    """Owner, 9 Dec 2026: broadcasts are read once, not again every 5 days, so a VOD window's one
+    read covers it until its text expires. A live window still needs a check from the last 7 days."""
+    store = Store(tmp_path / "cb.db")
+    _import(store, tmp_path, _win("w-1", expires=NOW + timedelta(days=50)))
+    for days in (0, 8, 30, 49):
+        ingest.require_fresh_deletion_check(store, NOW + timedelta(days=days))
+    # A live window beside it is held to the 7 days.
+    _import(store, tmp_path, _win("w-live", expires=NOW + timedelta(days=50)), name="live.json", source="live")
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=7))
+    with pytest.raises(ingest.StaleDeletionCheck, match="1 window"):
+        ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8))
+
+
+def test_the_labelling_path_still_needs_a_check_from_the_last_7_days(tmp_path):
+    """``deletions``, ``ls-push`` and ``train`` keep the rule as it was: a VOD window read once
+    passes them for 7 days, then needs a fresh read or an applied deletion check."""
+    store = Store(tmp_path / "cb.db")
+    _import(store, tmp_path, _win("w-1", expires=NOW + timedelta(days=50)))
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=7), labelling=True)
+    with pytest.raises(ingest.StaleDeletionCheck, match="1 window"):
+        ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8), labelling=True)
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8))  # watch, page and asks still pass
+
+
+def test_a_vod_window_never_read_is_still_refused(tmp_path):
+    """Coverage is still needed once: a VOD window whose import could not vouch for it is refused."""
+    store = Store(tmp_path / "cb.db")
+    expires = OLD_EXPORT + timedelta(days=14)
+    _import(store, tmp_path, _win("w-1", expires=expires, start=OLD_START), exported_at=OLD_EXPORT)
+    with store.transaction() as conn:
+        conn.execute("DELETE FROM checked_windows")
+    ingest.apply_deletion_check(store, _check(NOW))
+    with pytest.raises(ingest.StaleDeletionCheck, match="1 window"):
+        ingest.require_fresh_deletion_check(store, NOW)
 
 
 # --- an export counts as deletion-check coverage (B7) ------------------------------------------------
@@ -489,7 +528,7 @@ def _covered(store, window_id):
 
 def test_fresh_import_passes_the_gate_without_a_check(tmp_path):
     store = Store(tmp_path / "cb.db")
-    _import(store, tmp_path, _win("w-1", expires=LONG))
+    _import(store, tmp_path, _win("w-1", expires=LONG), source="live")
     ingest.require_fresh_deletion_check(store, NOW)
     ingest.require_fresh_deletion_check(store, NOW + timedelta(days=7))
     with pytest.raises(ingest.StaleDeletionCheck) as refused:
@@ -515,7 +554,8 @@ def test_import_coverage_keeps_the_newer_date(tmp_path):
     ingest.apply_deletion_check(store, _check(NOW + timedelta(days=1), w_1=set(_ids(store, "w-1"))))
     _import(store, tmp_path, w, name="again.json", now=NOW + timedelta(days=2))  # exported_at NOW: older
     assert _covered(store, "w-1") == iso(NOW + timedelta(days=1))
-    _import(store, tmp_path, w, name="third.json", now=NOW + timedelta(days=3), exported_at=NOW + timedelta(days=3))
+    third = NOW + timedelta(days=3)
+    _import(store, tmp_path, w, name="third.json", now=third, exported_at=third)
     assert _covered(store, "w-1") == iso(NOW + timedelta(days=3))
 
 
@@ -523,12 +563,12 @@ def test_duplicate_import_missing_a_message_gives_no_coverage(tmp_path):
     store = Store(tmp_path / "cb.db")
     expires = OLD_EXPORT + timedelta(days=14)
     full = _win("w-1", expires=expires, start=OLD_START)
-    _import(store, tmp_path, full, exported_at=OLD_EXPORT)
+    _import(store, tmp_path, full, exported_at=OLD_EXPORT, source="live")
     assert _covered(store, "w-1") == iso(OLD_EXPORT)
 
     # The server no longer has one of the stored messages: this export can't vouch for the window.
     short = _win("w-1", texts=("KEKW",), expires=expires, start=OLD_START)
-    r = _import(store, tmp_path, short, name="short.json")
+    r = _import(store, tmp_path, short, name="short.json", source="live")
     assert r.windows_duplicate == 1
     assert _covered(store, "w-1") == iso(OLD_EXPORT)
     assert _ids(store, "w-1") == ["w-1-m1", "w-1-m2"]  # an export never deletes; a deletion check does
@@ -537,7 +577,7 @@ def test_duplicate_import_missing_a_message_gives_no_coverage(tmp_path):
 
     # The same window with every stored message (and one more) does.
     more = _win("w-1", texts=("KEKW", "LUL that was so bad", "gg"), expires=expires, start=OLD_START)
-    _import(store, tmp_path, more, name="more.json")
+    _import(store, tmp_path, more, name="more.json", source="live")
     assert _covered(store, "w-1") == iso(NOW)
     ingest.require_fresh_deletion_check(store, NOW)
 
@@ -715,7 +755,7 @@ def test_import_stores_no_activity_without_a_window(tmp_path):
         _stream("fs-03"),  # no window in any file
         _stream("fs-04"),  # only a window that isn't English
         _stream("fs-05"),  # only a window whose text already expired
-        _stream("fs-06", started_at=NOW - timedelta(days=31)),  # no window, counts already expired
+        _stream("fs-06", started_at=NOW - (ACTIVITY_LIFETIME + timedelta(days=1))),  # no window, counts already expired
     )
     r = _import_v2(store, tmp_path, (_win("w-1"), fr, text_gone), streams)
     assert (r.windows_added, r.skipped_language, r.skipped_expired) == (1, 1, 1)
@@ -753,7 +793,7 @@ def test_import_logs_every_stream_while_its_source_stays(tmp_path, monkeypatch):
 
 def test_refused_export_stores_no_activity(tmp_path, monkeypatch):
     store = Store(tmp_path / "cb.db")
-    live, gone = _stream("fs-01"), _stream("fs-02", started_at=NOW - timedelta(days=31))  # gone: expired at import
+    live, gone = _stream("fs-01"), _stream("fs-02", started_at=NOW - (ACTIVITY_LIFETIME + timedelta(days=1)))  # gone: expired at import
     windows = (_win("w-1"), dataclasses.replace(_win("w-2"), stream_id="fs-02"))  # so both streams get a line
 
     # A file the parser refuses.
@@ -830,16 +870,16 @@ def test_v1_import_stores_none(tmp_path):
 
 
 def test_import_skips_and_counts_expired_activity(tmp_path):
-    started = NOW - timedelta(days=25)  # an export made on day 25 of the stream
+    started = NOW - (ACTIVITY_LIFETIME - timedelta(days=5))  # an export made 5 days before the counts expire
     a = _stream("fs-03", started_at=started)
     w3 = dataclasses.replace(_win("w-3", expires=NOW + timedelta(days=10)), stream_id="fs-03")  # text outlives day 30
     store = Store(tmp_path / "cb.db")
     r = _import_v2(store, tmp_path, (w3,), (a,))
     assert (r.streams_written, r.streams_expired_skipped) == (1, 0)
     expires = store.conn.execute("SELECT expires_at FROM stream_activity").fetchone()[0]
-    assert expires == iso(started + timedelta(days=30))  # 5 days left, never 30 from the export or import
+    assert expires == iso(started + ACTIVITY_LIFETIME)  # 5 days left, never counted from the export or import
 
-    day30 = started + timedelta(days=30)
+    day30 = started + ACTIVITY_LIFETIME
     r = _import_v2(store, tmp_path, (), (a,), name="again.json", now=day30, exported_at=day30)
     assert (r.streams_written, r.streams_expired_skipped) == (0, 1)
     assert _activity_rows(store) == {"stream_activity": 0, "stream_activity_expired": 1, "imported_streams": 0}
@@ -853,9 +893,9 @@ def test_import_skips_and_counts_expired_activity(tmp_path):
 
 
 def test_import_skip_records_expired_state(tmp_path, monkeypatch):
-    # E1: counts already past 30 days at import read as expired, never as "never imported".
+    # E1: counts already past ACTIVITY_LIFETIME at import read as expired, never as "never imported".
     store = Store(tmp_path / "cb.db")
-    started = NOW - timedelta(days=31)
+    started = NOW - (ACTIVITY_LIFETIME + timedelta(days=1))
     w = _win("w-1", start=started + timedelta(minutes=5))  # its text is still live
     src = _write_v2(tmp_path / "inbox" / "e2.json", (w,), (_stream("fs-01", started_at=started),))
     real_unlink = Path.unlink
@@ -908,7 +948,7 @@ KEKW6 = ("KEKW",) * 6
 def test_missing_counts_proxy_deadline_lowered_by_later_v2(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import(store, tmp_path, _win("w-1", KEKW6), name="a.json")  # a /1 file: no activity counts
-    proxy = START + timedelta(days=30)  # the stream's earliest window start + 30 days
+    proxy = START + ACTIVITY_LIFETIME  # the stream's earliest window start + ACTIVITY_LIFETIME
     assert _face_rows(store) == [("w-1", "fake-kekw", 6, 6, 6, iso(proxy))]
     assert set(store.moment_faces("fs-01", proxy - timedelta(microseconds=1))) == {"w-1"}
     assert store.moment_faces("fs-01", proxy) == {}
@@ -916,7 +956,7 @@ def test_missing_counts_proxy_deadline_lowered_by_later_v2(tmp_path):
     # An earlier window of the same stream pulls every face of the stream in.
     early = START - timedelta(hours=1)
     _import(store, tmp_path, _win("w-0", KEKW6[:5], start=early), name="b.json")
-    lowered = iso(early + timedelta(days=30))
+    lowered = iso(early + ACTIVITY_LIFETIME)
     assert [r[5] for r in _face_rows(store)] == [lowered, lowered]
 
     # A /2 whose counts would live longer never raises it ...
@@ -926,7 +966,7 @@ def test_missing_counts_proxy_deadline_lowered_by_later_v2(tmp_path):
     # ... and an earlier stream start lowers it to the counts' own deadline.
     earlier = _stream(started_at=START - timedelta(hours=3))
     _import_v2(store, tmp_path, (), (earlier,), name="d.json", exported_at=NOW - timedelta(hours=1))
-    counts_due = iso(START - timedelta(hours=3) + timedelta(days=30))
+    counts_due = iso(START - timedelta(hours=3) + ACTIVITY_LIFETIME)
     assert store.conn.execute("SELECT expires_at FROM stream_activity").fetchone()[0] == counts_due
     assert [r[5] for r in _face_rows(store)] == [counts_due, counts_due]
     # A Moment imported later shares the stream's one deadline.
@@ -938,7 +978,7 @@ def test_expired_v2_deletes_rows(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import(store, tmp_path, _win("w-1", KEKW6), name="a.json")
     assert len(_face_rows(store)) == 1
-    old = _stream(started_at=NOW - timedelta(days=31))
+    old = _stream(started_at=NOW - (ACTIVITY_LIFETIME + timedelta(days=1)))
     r = _import_v2(store, tmp_path, (), (old,), name="b.json")
     assert r.streams_expired_skipped == 1
     assert _face_rows(store) == []
@@ -956,7 +996,7 @@ def test_deletion_check_recomputes(tmp_path):
     busy = _win("w-1", ("KEKW", "KEKW", "KEKW", "LUL", "LUL that was so bad", "hi chat"))
     gone = _win("w-3", ("KEKW", "KEKW"), expires=NOW + timedelta(days=1))
     _import(store, tmp_path, busy, gone)
-    due = iso(START + timedelta(days=30))
+    due = iso(START + ACTIVITY_LIFETIME)
     assert _face_rows(store) == [("w-1", "fake-kekw", 3, 6, 3, due), ("w-3", "fake-kekw", 2, 2, 2, due)]
     expiry.run(store, NOW + timedelta(days=1), tmp_path / "imported")  # w-3's text expires
     at = NOW + timedelta(days=1)
@@ -990,12 +1030,12 @@ def _clip_rows(store) -> list[tuple]:
     return store.conn.execute("SELECT stream_id, offset_s, title, views, expires_at FROM stream_clips ORDER BY rowid").fetchall()
 
 
-def test_v3_import_stores_clips_until_14_days_after_the_stream(tmp_path):
+def test_v3_import_stores_clips_as_long_as_the_streams_text(tmp_path):
     store = Store(tmp_path / "cb.db")
     a = dataclasses.replace(_stream("fs-01"), clips=CLIPS)
     r = _import_v3(store, tmp_path, (_win("w-1"),), (a,))
     assert (r.windows_added, r.streams_written, r.clips_written) == (1, 1, 2)
-    due = a.ended_at + timedelta(days=14)  # chat text's limit, well before the counts' 30 days
+    due = a.ended_at + MAX_TEXT_LIFETIME  # chat text's limit, before the counts' ACTIVITY_LIFETIME
     assert _clip_rows(store) == [
         ("fs-01", 30, "fake clip one @user", 12, iso(due)),
         ("fs-01", 90, "fake clip two", 40, iso(due)),
@@ -1009,7 +1049,7 @@ def test_v3_import_stores_clips_until_14_days_after_the_stream(tmp_path):
     assert len(_clip_rows(store)) == 2
     expiry.run(store, due, tmp_path / "imported")
     assert _clip_rows(store) == []
-    assert store.stream_activity("fs-01", now=due) is not None  # the counts keep their own 30 days
+    assert store.stream_activity("fs-01", now=due) is not None  # the counts keep their own ACTIVITY_LIFETIME
 
 
 def test_only_the_newest_v3_replaces_a_streams_clips(tmp_path):
@@ -1036,17 +1076,17 @@ def test_clips_past_their_deadline_or_on_an_expired_stream_are_never_kept(tmp_pa
     store = Store(tmp_path / "cb.db")
     a = dataclasses.replace(_stream("fs-01"), clips=CLIPS)
     _import_v3(store, tmp_path, (_win("w-1"),), (a,))
-    # A newer /3 read after the 14 days: its counts are still live, its titles are not.
-    due = a.ended_at + timedelta(days=14)
+    # A newer /3 read after the text lifetime: its counts are still live, its titles are not.
+    due = a.ended_at + MAX_TEXT_LIFETIME
     r = _import_v3(store, tmp_path, (), (a,), name="late.json", exported_at=due, now=due)
     assert (r.streams_written, r.clips_written) == (1, 0)
     assert _clip_rows(store) == []
 
-    # Counts past 30 days mark the stream: its titles go with them, and none come back.
+    # Counts past ACTIVITY_LIFETIME mark the stream: its titles go with them, and none come back.
     other = Store(tmp_path / "other.db")
     _import_v3(other, tmp_path, (_win("w-1"),), (a,), name="x.json")
     assert len(_clip_rows(other)) == 2
-    old = dataclasses.replace(_stream("fs-01", started_at=NOW - timedelta(days=31)), clips=CLIPS)
+    old = dataclasses.replace(_stream("fs-01", started_at=NOW - (ACTIVITY_LIFETIME + timedelta(days=1))), clips=CLIPS)
     later = NOW + timedelta(minutes=1)
     r = _import_v3(other, tmp_path, (), (old,), name="y.json", exported_at=later, now=later)
     assert (r.streams_expired_skipped, r.clips_written) == (1, 0)

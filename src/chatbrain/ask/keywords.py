@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..scheme import Scheme
-from .query import KEY_QUESTION, KEYS, LIST_KEYS, VALUE_KEYS, Held, blank, tokens
+from .query import COUNT_MENTIONS, KEY_QUESTION, KEYS, LIST_KEYS, VALUE_KEYS, Held, blank, tokens
 
 WORDS_PATH = Path(__file__).resolve().parents[3] / "config" / "ask_words.json"
 WORDS_FORMAT = "chatbrain-ask-words/1"
@@ -171,6 +171,35 @@ def refusal(question: str) -> str | None:
         return "as_streamer"
     if _OUTBOUND.search(t):
         return "outbound"
+    return None
+
+
+# Questions BrainChat can't answer from chat, answered in one sentence instead of a nearby question:
+# what the streamer said (chat is all it reads), a request to write something, and a count of chat
+# lines (it counts Moments).
+_STREAMER_SAID = re.compile(
+    r"\b(?:streamer|broadcaster|host|he|she)\s+(?:(?:just|actually|first|ever|really|even)\s+)?"
+    r"(?:say|said|says|saying|talk|talked|talking|mention|mentioned|tell|told|announce|announced)\b"
+)
+_WRITE_ME = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+|please\s+)?(?:write|compose|draw|sing|generate|create|tell)\s+(?:me\s+|us\s+)?"
+    r"(?:a|an|some|another)\s+(?:poem|song|story|joke|jokes|essay|haiku|rap|limerick|tweet|picture|image)\b"
+)
+_LINE_COUNT = re.compile(
+    r"^how\s+many\s+(?:chat\s+)?(?:messages|msgs|lines|comments|chat\s+lines)\b"
+    r"(?!.*\b(?:moment|moments|that\s+one|this\s+one|joining)\b)"
+)
+
+
+def cant_read(question: str) -> str | None:
+    """The can't-answer reason for a question chat can't answer, or None (after ``refusal``)."""
+    t = " ".join(_norm(question).split())
+    if _STREAMER_SAID.search(t):
+        return "streamer_said"
+    if _WRITE_ME.search(t):
+        return "off_topic"
+    if _LINE_COUNT.search(t):
+        return "line_count"
     return None
 
 
@@ -359,6 +388,86 @@ def _mean_context_skip(m: Match, toks: list[str]) -> bool:
 _MEAN_QUESTION = re.compile(r"\b(?:what|whats)\b.*\bmean|\bmeaning of\b|\bstands? for\b")
 
 
+# --- questions the text index answers ---------------------------------------------------------------
+
+# "in fakechan25", "in this channel's chat", "on stream": where to look, after the subject.
+_WHERE = (
+    r"(?:\s+(?:in|on|from)\s+(?:(?:this|the|my|our)\s+(?:channel|chat|stream|streams|vods?)(?:['’]s)?"
+    r"|(?P<ch>[a-z0-9_]{1,25})(?:['’]s)?)(?:\s+(?:chat|stream|streams|vods?))?)?"
+)
+_SAID = r"(?:mentioned|said|brought\s+up|c[ao]me\s+up|talked\s+about|typed|posted)"
+_SAY = r"(?:mention|say|bring\s+up|talk\s+about|type|post|start\s+saying)"
+_SPEAKERS = r"(?:chat|anyone|anybody|someone|somebody|people|viewers)"
+_MENTION_RES = tuple(
+    re.compile(p + _WHERE + r"(?:\s+first)?$")
+    for p in (
+        rf"^(?:when|where)\s+(?:was|were|did|is)\s+(?P<s>.+?)\s+(?:first\s+)?{_SAID}(?:\s+first)?",
+        rf"^(?:when|where)\s+did\s+{_SPEAKERS}\s+(?:first\s+)?{_SAY}\s+(?P<s>.+?)",
+        rf"^(?:(?:show|tell)\s+(?:me\s+)?|find\s+)?(?:when|where)\s+{_SPEAKERS}\s+(?:first\s+)?{_SAID}\s+(?P<s>.+?)",
+        r"^(?:(?:find|search\s+for|search|look\s+for|show\s+(?:me\s+)?)\s+)?[\"“](?P<s>[^\"“”]+)[\"”]",  # a bare quote
+        rf"^(?:find\s+|show\s+(?:me\s+)?)?(?:the\s+|chat['’]s\s+)?first\s+(?:mention|time\s+{_SPEAKERS}\s+{_SAID})\s+(?:of\s+)?(?P<s>.+?)",
+        rf"^how\s+(?:many\s+times|often)\s+(?:was|were|did|has|have|is)\s+(?P<s>.+?)\s+(?:been\s+)?{_SAID}",
+        rf"^how\s+(?:many\s+times|often)\s+(?:did|has|have|does|do)\s+{_SPEAKERS}\s+(?:{_SAY}|{_SAID})\s+(?P<s>.+?)",
+        rf"^(?:did|has|have|does)\s+{_SPEAKERS}\s+(?:ever\s+)?(?:{_SAY}|{_SAID})\s+(?P<s>.+?)",
+        rf"^(?:was|were|has|have)\s+(?P<s>.+?)\s+(?:ever\s+)?(?:been\s+)?{_SAID}",
+    )
+)
+_SEARCH_RES = tuple(
+    re.compile(p + _WHERE + "$")
+    for p in (
+        r"^(?:find\s+|show\s+(?:me\s+)?|where\s+(?:is|was)\s+|when\s+was\s+|remember\s+)?(?:the\s+|that\s+)?"
+        r"(?:part|bit|moment|time|stretch|clip|section)\s+(?:where|when|that|in\s+which)\s+(?P<s>.+?)",
+        r"^when\s+did\s+chat\s+(?:lose\s+it|go\s+(?:crazy|wild|nuts|off)|freak\s+out|explode|blow\s+up|spam)"
+        r"\s+(?:over|about|at|for|when|because\s+of)\s+(?P<s>.+?)",
+    )
+)
+_SUBJECT_LEAD = re.compile(r"^(?:the\s+(?:word|words|phrase|name|term)\s+|the\s+)")
+
+
+def text_question(question: str, held: Held) -> dict[str, Any] | None:
+    """A first-mention or half-remembered question as its query, or None for any other question.
+
+    "When was buffering first mentioned in fakechan25?" and "how many times did chat say gg" become
+    ``first_mention`` with ``phrase`` = the words asked about; "the part where chat lost it over the
+    boss fight" becomes ``search_chat`` with ``phrase`` = what was remembered. Both read every kept
+    line (time ``all``); a held channel named after "in" narrows them. The phrase is a word-for-word
+    part of the question, so ``query.check`` keeps it.
+    """
+    n = " ".join(question.lower().split()).rstrip(" ?.!")
+    for intent, patterns in (("first_mention", _MENTION_RES), ("search_chat", _SEARCH_RES)):
+        for rx in patterns:
+            m = rx.match(n)
+            if m is None:
+                continue
+            subject = m.group("s").strip(" \"“”'‘’")
+            if intent == "first_mention":
+                subject = _SUBJECT_LEAD.sub("", subject).strip(" \"“”'‘’")
+            if not subject or len(subject) > 100 or not _WORD.search(subject):
+                continue
+            if intent == "search_chat" and not search_words(subject):
+                continue
+            q = blank() | {"intent": intent, "phrase": subject, "time": "all"}
+            if intent == "first_mention" and n.startswith(("how many times", "how often")):
+                q["sort"] = COUNT_MENTIONS  # the answer gives the count, not the first time
+            ch = m.group("ch")
+            if ch and ch in held.channels:
+                q["channel"] = [ch]
+            elif ch and ch not in ("chat", "stream", "vod", "vods", "twitch"):
+                continue  # "in the pizza place": part of the subject, not a channel
+            if intent == "search_chat":
+                flags = load().flags["on_stream"]
+                if any(re.search(rf"\b{re.escape(f)}\b", subject) for f in flags):
+                    q["reason"] = "on_stream"  # chat alone can't show it: the answer says so
+            return q
+    return None
+
+
+def search_words(text: str) -> list[str]:
+    from .sql import search_terms  # sql imports nothing from here
+
+    return search_terms(text, strict=True)  # a question of common words alone isn't read as a search
+
+
 def parse(
     question: str,
     scheme: Scheme,
@@ -376,6 +485,16 @@ def parse(
     if reason is not None:
         at, _, _ = _times(_norm(question), stream_time=stream_time)
         return Parsed(blank() | {"intent": "cant_answer", "reason": reason, "at": at}, refused=reason)
+
+    cant = cant_read(question)
+    if cant is not None:
+        return Parsed(blank() | {"intent": "cant_answer", "reason": cant})
+
+    if window_id is None:  # also in a conversation: a question about what chat said is a new question,
+        # never a narrowing of the one before (10 Dec 2026: a second one read as a count of Moments)
+        tq = text_question(question, held)
+        if tq is not None:
+            return Parsed(_tidy(tq))
 
     qm = _QUOTED.search(question)
     phrase = qm.group(1).strip() if qm else None

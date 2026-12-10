@@ -24,7 +24,7 @@ import re
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -47,6 +47,19 @@ PROBE_CALL_TIMEOUT_S = 12.0
 CATALOG_TTL_S = 60.0
 COOLDOWN_S = 60.0
 TIMEOUT_COOLDOWN_S = 15.0  # a timeout benches a model for this long at most
+# A person waiting on an ask: models are tried in the order this process has just seen them work
+# (see ``GatewayNarrator._interactive_order``). Results older than this are forgotten, since which
+# model is healthy changes hour to hour; a model then goes back to the provider's ranking.
+OBSERVED_TTL_S = 30 * 60.0
+OBSERVED_KEEP = 5  # recent results kept per model
+# In a person's ask a failover, or a late step, gets only what is left of the ask's deadline. Running
+# out of a slice shorter than this says little about the model, so that timeout neither benches it
+# nor moves it back (live, 9 Dec 2026: such slices of 4 s pushed every healthy model to the back).
+OBSERVED_TIMEOUT_MIN_S = 8.0
+# A person's ask gives each model but the last at most this long, so a hung model holds a waiting
+# person for 8 s, not 12 (0.6 of 20). Of 35 answered calls measured on 9 Dec 2026 the longest took
+# 8.1 s and 90% came within 7.3 s; batch callers keep the longer slice.
+INTERACTIVE_SLICE_S = 8.0
 CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
 # A model whose reply says it read a sliver of the prompt answered something else (seen 9 Dec 2026:
 # three models sent a canned one-liner for every ask): bench it long enough for the run to move on.
@@ -63,9 +76,12 @@ log = logging.getLogger("chatbrain.gateway")
 
 # Tier 1: empirically proven recent, fast, Pareto-optimal workhorses (normalized with "-" for ".").
 # Measured on the agent eval (5 Dec 2026): gpt-6.2-sol fastest, gpt-6.1-sol steadiest; this order
-# outranks price and the public latency figure among models equally healthy. Ranking looks only at
-# the live catalog, so an entry the provider no longer lists is ignored (claude-haiku-5-5 left
-# ModelGateway's catalog by 6 Dec 2026 and was dropped; it would still rank as tier 2 "recent").
+# outranks price and the public latency figure among models equally healthy. For a person's ask it
+# is only a first guess: what this process has just seen each model do comes first there
+# (``GatewayNarrator._interactive_order``), so a model that times out stops being tried first.
+# Ranking looks only at the live catalog, so an entry the provider no longer lists is ignored
+# (claude-haiku-5-5 left ModelGateway's catalog by 6 Dec 2026 and was dropped; it would still rank
+# as tier 2 "recent").
 _TIER1_ORDER: tuple[str, ...] = (
     "gpt-6-2-sol",
     "gpt-6-1-sol",
@@ -750,6 +766,8 @@ class GatewayNarrator:
         self._last_attempted: str | None = None
         self._stats: dict[str, _ModelStats] = {}
         self._failovers = 0
+        # per model, its last few results in this process: (when, answered, ms)
+        self._recent: dict[str, deque[tuple[float, bool, int]]] = {}
 
     @property
     def model(self) -> str:
@@ -913,15 +931,45 @@ class GatewayNarrator:
             st.ok += 1
             st.latencies_ms.append(ms)
             self._last_model = model_id
+            self._observe_locked(model_id, True, ms)
+
+    def _observe_locked(self, model_id: str, ok: bool, ms: int) -> None:
+        self._recent.setdefault(model_id, deque(maxlen=OBSERVED_KEEP)).append((self._clock(), ok, ms))
+
+    def _interactive_order(self, candidates: list[str]) -> list[str]:
+        """The order to try models in for a person waiting on an ask, from what this process has
+        seen in the last ``OBSERVED_TTL_S``: models whose last call answered come first, fastest
+        (median of their recent answers) first; then models not tried lately, in the provider's
+        ranking; last, models whose last call failed or timed out, the longest-ago failure first.
+        Batch callers (``suggest_window``) keep the provider's ranking."""
+        with self._lock:
+            now = self._clock()
+            keys: dict[str, tuple[int, float]] = {}
+            for mid in candidates:
+                seen = [r for r in self._recent.get(mid, ()) if now - r[0] <= OBSERVED_TTL_S]
+                if not seen:
+                    keys[mid] = (1, 0.0)
+                elif seen[-1][1]:
+                    oks = sorted(ms for _, ok, ms in seen if ok)
+                    keys[mid] = (0, float(oks[len(oks) // 2]))
+                else:
+                    keys[mid] = (2, seen[-1][0])
+        ranked = {mid: i for i, mid in enumerate(candidates)}
+        return sorted(candidates, key=lambda mid: (*keys[mid], ranked[mid]))
 
     def _timeout_cooldown_s(self) -> float:
         """A slow reply benches a model briefly; an error response benches it for the full cooldown."""
         return min(self._cooldown_s, TIMEOUT_COOLDOWN_S)
 
-    def _record_fail(self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None) -> None:
+    def _record_fail(
+        self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None, ms: int = 0,
+        observe: bool = True,
+    ) -> None:
         with self._lock:
             st = self._stats.setdefault(model_id, _ModelStats())
             st.failed[code] += 1
+            if observe and code not in CONTENT_FAILS:  # a bad reply says nothing about whether the model is up
+                self._observe_locked(model_id, False, ms)
             if cooldown:
                 dur = self._cooldown_s if cooldown_s is None else cooldown_s
                 self._cooldowns[model_id] = self._clock() + dur
@@ -1031,6 +1079,7 @@ class GatewayNarrator:
         json_mode: bool,
         stop: threading.Event | None,
         timeout_s: float | None,
+        interactive: bool = True,
     ) -> tuple[str, dict[str, Any] | None]:
         if not self._api_key:
             raise GatewayError(self.entry.no_key())
@@ -1047,6 +1096,8 @@ class GatewayNarrator:
             candidates = self._cooldown_fallback_candidates()
         if not candidates:
             raise GatewayError(f"No healthy recent {self.label} models are available")
+        if interactive and self._preferred is None:
+            candidates = self._interactive_order(candidates)
 
         attempt_limit = 1 if not self._allow_fallback else min(self._max_attempts, len(candidates))
         tried = 0
@@ -1069,8 +1120,9 @@ class GatewayNarrator:
                     self._failovers += 1
             tried += 1
             # Reserve time for backup candidates when multiple candidates are available.
+            slice_s = INTERACTIVE_SLICE_S if interactive else max(8.0, limit * 0.6)
             attempt_timeout = (
-                min(remaining, max(8.0, limit * 0.6))
+                min(remaining, slice_s)
                 if (attempt_limit > 1 and tried < attempt_limit)
                 else remaining
             )
@@ -1094,7 +1146,10 @@ class GatewayNarrator:
             except narrator.StepTimeout:
                 ms = round((self._clock() - started) * 1000)
                 all_auth_errors = False
-                self._record_fail(cand, "timeout", cooldown=True, cooldown_s=self._timeout_cooldown_s())
+                fair = not interactive or attempt_timeout >= OBSERVED_TIMEOUT_MIN_S
+                self._record_fail(
+                    cand, "timeout", cooldown=fair, cooldown_s=self._timeout_cooldown_s(), ms=ms, observe=fair
+                )
                 log.info("%s model=%s code=timeout ms=%d", step, cand, ms)
                 last_code = "timeout"
                 continue
@@ -1106,7 +1161,7 @@ class GatewayNarrator:
                     raise
                 all_timeouts = False
                 all_auth_errors = False
-                self._record_fail(cand, "unreachable", cooldown=True)
+                self._record_fail(cand, "unreachable", cooldown=True, ms=ms)
                 log.info("%s model=%s code=unreachable ms=%d", step, cand, ms)
                 last_code = "unreachable"
                 last_gateway_err = exc
@@ -1123,6 +1178,7 @@ class GatewayNarrator:
                     exc.code,
                     cooldown=exc.code not in CONTENT_FAILS,
                     cooldown_s=IGNORED_PROMPT_COOLDOWN_S if exc.code == "ignored_prompt" else None,
+                    ms=ms,
                 )
                 log.info("%s model=%s code=%s ms=%d", step, cand, exc.code, ms)
                 last_code = exc.code
@@ -1226,6 +1282,7 @@ class GatewayNarrator:
             json_mode=True,
             stop=None,
             timeout_s=timeout_s,
+            interactive=False,  # a batch: no person waits, so it keeps the provider's ranking
         )
         assert parsed is not None
         return parsed, self.model

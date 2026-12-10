@@ -12,7 +12,8 @@ the store is the only copy of text. A file that can't be deleted then is retried
 
 The same transaction counts each new Moment's top emote (glance F1, ``faces.top_emote``) into
 ``moment_emotes`` through ``Store.backfill_moment_emotes``, after the file's activity lines, so
-its deadline is the stream's counts' one, or with no counts its earliest window start + 30 days.
+its deadline is the stream's counts' one, or with no counts its earliest window start +
+``ACTIVITY_LIFETIME`` (62 days: the text's 60 plus the longest stream).
 A stream whose counts expired (or would expire by ``now``) gets none.
 
 A ``chatbrain-export/2`` file also carries one activity line per stream (Slice 1, Task 2;
@@ -58,10 +59,11 @@ finds the word models that saw a dropped message even after the window's text ex
 Windows the check doesn't list are left alone.
 
 Freshness gate (``require_fresh_deletion_check``): labeling, suggesting and training
-refuse unless every window with text was listed by a deletion check, or covered by an
-export, from within ``max_age`` (B6, B7), and the newest of those is at most ``max_age``
-old and no more than 5 minutes ahead of this PC's clock (T1). Refusals carry counts
-and dates only.
+refuse unless every live window with text was listed by a deletion check, or covered by
+an export, from within ``max_age`` (B6, B7), every VOD window with text was covered at
+least once (owner, 9 Dec 2026: broadcasts are read once, not again every 5 days), and the
+newest of those is at most ``max_age`` old (unless a covered VOD window has text) and no
+more than 5 minutes ahead of this PC's clock (T1). Refusals carry counts and dates only.
 
 Nothing here prints or returns chat text, and errors never carry window IDs.
 """
@@ -533,19 +535,29 @@ def _format_of(raw: bytes) -> str | None:
 # --- freshness gate -----------------------------------------------------------------------------------
 
 
-def require_fresh_deletion_check(store: Store, now: datetime, max_age: timedelta = MAX_CHECK_AGE) -> None:
+def require_fresh_deletion_check(
+    store: Store, now: datetime, max_age: timedelta = MAX_CHECK_AGE, *, labelling: bool = False
+) -> None:
     """Raise ``StaleDeletionCheck`` unless deletion checks are recent enough to label on.
 
     Checked in this order:
 
     1. no deletion check was applied and no import covered a window (B7);
     2. the newest check or export coverage is more than 5 minutes ahead of ``now`` (T1);
-    3. a window with text was last listed by a check, or covered by an export, more
-       than ``max_age`` before ``now`` (or never): the refusal gives the count only;
-    4. the newest check or coverage is more than ``max_age`` old (this matters when no
-       window has text).
+    3. a window with text was never listed by a check or covered by an export, or a live
+       window's was more than ``max_age`` before ``now``: the refusal gives the count only;
+    4. the newest check or coverage is more than ``max_age`` old, unless a VOD window with
+       text is covered (this matters when no window has text).
 
-    Exactly ``max_age`` old still passes.
+    A VOD window, once read, stays covered for as long as its text lives (owner, 9 Dec
+    2026): broadcasts are no longer read again every 5 days, so a line a moderator deletes
+    after that read stays until the text expires. Live windows still need a check from the
+    last ``max_age``. Exactly ``max_age`` old still passes.
+
+    ``labelling`` (``deletions``, ``ls-push``, ``train``: the labelling pipeline's deletion-check
+    files) keeps the rule as it was before 9 Dec 2026: every window with text, VOD or live, needs a
+    check from the last ``max_age``, so pushing or training after a week needs a fresh read
+    (``export-vod VOD --import``) or an applied deletion check.
     """
     now_s = iso(now)
     with store.lock:
@@ -564,15 +576,21 @@ def require_fresh_deletion_check(store: Store, now: datetime, max_age: timedelta
             )
         uncovered = store.conn.execute(
             "SELECT COUNT(*) FROM windows w LEFT JOIN checked_windows c ON c.window_id = w.window_id"
-            " WHERE w.text_state = 'present' AND (c.checked_at IS NULL OR c.checked_at < ?)",
-            (iso(now - max_age),),
+            " WHERE w.text_state = 'present'"
+            " AND (c.checked_at IS NULL OR ((? OR w.source <> 'vod') AND c.checked_at < ?))",
+            (int(labelling), iso(now - max_age)),
         ).fetchone()[0]
+        vod_covered = store.conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM windows w JOIN checked_windows c ON c.window_id = w.window_id"
+            " WHERE w.text_state = 'present' AND w.source = 'vod')"
+        ).fetchone()[0] and not labelling
     if uncovered:
         raise StaleDeletionCheck(
-            f"{uncovered} window(s) with text are not listed by a deletion check from the last {_days(max_age)};"
+            f"{uncovered} window(s) with text are not listed by a deletion check from the last {_days(max_age)}"
+            " (a VOD window: by any check or export);"
             " write a window list and apply the check that answers it"
         )
-    if now - newest > max_age:
+    if now - newest > max_age and not vod_covered:
         raise StaleDeletionCheck(f"the newest deletion check ({newest_s}) is more than {_days(max_age)} old")
 
 

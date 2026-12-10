@@ -1,11 +1,14 @@
-"""BrainChat's private MCP server: MCPServer (MCP Python SDK 2) over stdio, Tier 0 only (7 Dec 2026).
-See docs/mcp.md.
+"""BrainChat's private MCP server: MCPServer (MCP Python SDK 2) over stdio (7 Dec 2026). See docs/mcp.md.
 
 An MCP client is another hosted AI, and real chat may reach only ModelGateway, through BrainChat's own
-commands. So this server answers with counts, status codes, versions, numbers and timestamps only:
+commands. So the Tier 0 tools answer with counts, status codes, versions, numbers and timestamps only,
+and since the owner's decision of 9 Dec 2026 ``brainchat_ask`` and ``brainchat_find`` return
+BrainChat's answer sentences, times and links, never chat lines or names (``answers.py``). Started
+with ``--provider modelgateway``, asks may send chat to ModelGateway as the page does; by default
+nothing leaves the PC.
 
 - It refuses to start without a safe ``CHATBRAIN_DATA`` (``paths.resolve``).
-- It lists four tools, each with its input and output JSON Schema. ``call_tool`` is the one way in:
+- It lists six tools, each with its input and output JSON Schema. ``call_tool`` is the one way in:
   ``tools.call`` checks the arguments, runs the tool off the event loop (one at a time) and checks the
   reply against the tool's output model. Any failure reaches the client as a code alone, never an
   exception's text, which could echo an argument or name a path.
@@ -30,14 +33,16 @@ from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.stdio import stdio_server
 
-from chatbrain import doctor, paths
+from chatbrain import doctor, gateway, paths, providers
 
 from . import tools as t
 
 INSTRUCTIONS = (
-    "BrainChat's private server, Tier 0: counts, status codes, versions, numbers and timestamps about the"
-    " owner's BrainChat setup, plus runs on made-up chat. It never returns chat text, speakers, channels,"
-    " names, window IDs or paths, and it can't ask chat questions, search chat, run SQL, delete or train."
+    "BrainChat's private server. brainchat_ask and brainchat_find answer questions about the owner's stored"
+    " Twitch chat with BrainChat's answer sentence, counts, channels, times into a stream and links to that"
+    " second of the recording. The other tools give counts and status of the owner's BrainChat setup and"
+    " run BrainChat on made-up chat. No tool returns a chat line, a speaker label, a viewer name, a window"
+    " ID or a path, and none runs SQL, deletes or trains."
 )
 WEEKLY_CHECK = (
     "Run BrainChat's weekly check. Call brainchat_doctor, then brainchat_status, then brainchat_eval_run"
@@ -74,7 +79,7 @@ class BrainChatServer(MCPServer):
                     read_only_hint=tool.read_only,
                     destructive_hint=tool.destructive,
                     idempotent_hint=tool.idempotent,
-                    open_world_hint=tool.open_world,
+                    open_world_hint=tool.open_world or (tool.uses_model and self.env.provider != "none"),
                 ),
             )
             for tool in t.TOOLS
@@ -105,10 +110,10 @@ def weekly_check() -> str:
     return WEEKLY_CHECK
 
 
-def build(env: t.Env | None = None) -> BrainChatServer:
+def build(env: t.Env | None = None, *, provider: str = "none") -> BrainChatServer:
     """The server on ``env``, or on ``CHATBRAIN_DATA`` (``paths.UnsafeDataDir`` when that folder is
-    unset or unsafe)."""
-    return BrainChatServer(env if env is not None else t.Env(data=paths.resolve(os.environ)))
+    unset or unsafe). ``provider`` ("none" or a hosted provider's name) may write ask answers."""
+    return BrainChatServer(env if env is not None else t.Env(data=paths.resolve(os.environ), provider=provider))
 
 
 def _claim_stdio() -> tuple[io.BufferedReader, io.BufferedWriter]:
@@ -133,13 +138,19 @@ async def _serve(server: BrainChatServer, raw_in: io.BufferedReader, raw_out: io
         await low.run(read_stream, write_stream, low.create_initialization_options())
 
 
-def main() -> int:
-    """``chatbrain mcp``: serve over stdio until the client closes it."""
+def main(provider: str = "none") -> int:
+    """``chatbrain mcp``: serve over stdio until the client closes it. With a hosted ``provider``, asks
+    send chat to it as ``page --provider`` does; by default no model is attached."""
     try:
-        server = build()
+        server = build(provider=provider)
     except paths.UnsafeDataDir as exc:
         print(f"chatbrain mcp: refused to start: data folder {doctor._refusal(str(exc))}", file=sys.stderr)
         return 2
+    if provider != "none":
+        entry = providers.get(provider)
+        print(f"chatbrain mcp: brainchat_ask sends the question and the chat it reads to {entry.label}", file=sys.stderr)
+        if gateway.api_key(entry) is None:
+            print(f"chatbrain mcp: {entry.no_key()}; answers come from the keyword path", file=sys.stderr)
     raw_in, raw_out = _claim_stdio()
     anyio.run(_serve, server, raw_in, raw_out)
     return 0

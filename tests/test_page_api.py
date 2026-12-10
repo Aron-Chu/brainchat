@@ -182,18 +182,63 @@ def test_world_carries_the_channel_picture_once_known(world):
 def test_world_reply_is_kept_until_what_it_reads_changes(world, monkeypatch):
     from chatbrain.page import api as api_mod
 
-    built = []
-    real = api_mod.world
-    monkeypatch.setattr(api_mod, "world", lambda page: built.append(1) or real(page))
+    built = []  # each read of preview lines: the costly part of the World
+    real = api_mod._previews
+    monkeypatch.setattr(api_mod, "_previews", lambda page, wins: built.append(1) or real(page, wins))
     c = pagekit.client(world)
     first = c.get("/api/v1/world")
     assert c.get("/api/v1/world").content == first.content
     assert first.headers["content-type"].startswith("application/json")
     assert len(built) == 1  # a reload, or a second tab, gets the kept reply
+    assert c.get("/api/v1/world/streams", params={"ids": world.old}).json()["streams"][0]["moments"]
+    assert len(built) == 1  # a stream already built is cut from what is kept
     a = _with_emote_counts(pagekit.activity_line(world, world.new))
     assert pagekit.store_activity(world.store, a) == "written"
     assert c.get("/api/v1/world").json()["rev"] != first.json()["rev"]
     assert len(built) == 2  # newer counts: built again
+
+
+def test_opening_studio_reads_chat_lines_for_the_stream_shown_only(world, monkeypatch):
+    from chatbrain.page import api as api_mod
+
+    read = []  # each read of preview lines: the Moments it read them for
+    real = api_mod._previews
+    monkeypatch.setattr(api_mod, "_previews", lambda page, wins: read.append({w.window_id for w in wins}) or real(page, wins))
+    c = pagekit.client(world)
+    assert c.get("/api/v1/world/index").json()["streams"]
+    assert read == []  # the index reads no chat, however many Moments the store holds
+    got = c.get("/api/v1/world/streams", params={"ids": world.new}).json()["streams"][0]
+    shown = {m["window_id"] for m in got["moments"] if m["text"] == "shown"}
+    assert shown and read == [shown] and shown <= set(world.new_moments)  # that stream's Moments only
+    light = c.get("/api/v1/world/streams", params={"ids": world.old, "lines": "0"}).json()
+    assert light["lines"] is False and len(read) == 1  # without lines: nothing more read
+    assert all("lines" not in m for m in light["streams"][0]["moments"])
+    whole = c.get("/api/v1/world/streams", params={"ids": world.old}).json()
+    assert whole["lines"] is True
+    no_lines = [{k: v for k, v in m.items() if k != "lines"} for m in whole["streams"][0]["moments"]]
+    assert light["streams"][0] == {**whole["streams"][0], "moments": no_lines}
+    assert c.get("/api/v1/world/streams", params={"lines": "yes"}).status_code == 400
+
+
+def test_previews_route_sends_the_lines_of_the_moments_named(world):
+    full = pagekit.client(world).get("/api/v1/world").json()
+    by_id = {m["window_id"]: (s["stream_id"], m) for s in full["streams"] for m in s["moments"]}
+    c = pagekit.client(world)  # a page that has built nothing yet
+    wid = world.new_moments[0]
+    r = c.get("/api/v1/world/previews", params={"ids": f"{wid},nope,{wid}"})
+    assert r.status_code == 200
+    got = r.json()
+    sid, m = by_id[wid]
+    assert got["moments"] == [{"window_id": wid, "stream_id": sid, "text": m["text"], "lines": m["lines"]}]
+    assert m["lines"] and got["missing"] == ["nope"] and got["rev"] == full["rev"]
+    assert {e for ln in m["lines"] for e in ln["emotes"]} == set(got["emotes"])
+    assert c.get("/api/v1/world/previews").status_code == 400
+    too_many = ",".join(f"x{i}" for i in range(501))
+    assert c.get("/api/v1/world/previews", params={"ids": too_many}).status_code == 400
+    assert not keys(got) & set(NEVER)
+    later = pagekit.client(world, now=pagekit.NOW + timedelta(days=5))  # the old stream's text has expired
+    old = later.get("/api/v1/world/previews", params={"ids": world.old_moments[0]}).json()["moments"]
+    assert old == [{"window_id": world.old_moments[0], "stream_id": world.old, "text": "expired", "lines": []}]
 
 
 def test_world_without_counts_says_missing(world):
@@ -731,3 +776,64 @@ def test_ask_part_is_refused_when_it_isnt_a_part_of_the_stream(world, extra, nee
     r = ask(c, body)
     assert r.status_code == 400 and r.json()["error"].startswith("Not asked:")
     assert world.store.conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0
+
+
+def test_world_index_is_every_stream_without_its_counts_and_moments(world):
+    c = pagekit.client(world)
+    full = c.get("/api/v1/world").json()
+    r = c.get("/api/v1/world/index")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    idx = r.json()
+    assert idx["version"] == 1 and idx["rev"] == full["rev"] and idx["model"] == full["model"]
+    assert idx["accounts"] is False  # the sign-in routes are off unless CHATBRAIN_ACCOUNTS=1
+    assert "emotes" not in idx
+    assert [s["stream_id"] for s in idx["streams"]] == [s["stream_id"] for s in full["streams"]]
+    for s, whole in zip(idx["streams"], full["streams"]):
+        assert "people" not in s and "moments" not in s
+        assert s["moment_count"] == len(whole["moments"])
+        assert {k: v for k, v in whole.items() if k not in ("people", "moments")} == {
+            k: v for k, v in s.items() if k != "moment_count"
+        }
+    assert not keys(idx) & set(NEVER)
+
+
+def test_world_streams_sends_the_streams_asked_for_whole(world):
+    c = pagekit.client(world)
+    full = c.get("/api/v1/world").json()
+    by_id = {s["stream_id"]: s for s in full["streams"]}
+    r = c.get("/api/v1/world/streams", params={"ids": f"{world.old},nope"})
+    assert r.status_code == 200
+    got = r.json()
+    assert [s["stream_id"] for s in got["streams"]] == [world.old] and got["missing"] == ["nope"]
+    assert got["streams"][0] == by_id[world.old] and got["rev"] == full["rev"]
+    named = {e["id"] for m in got["streams"][0]["moments"] for e in m["emotes"]}
+    named |= {e for m in got["streams"][0]["moments"] for ln in m["lines"] for e in ln["emotes"]}
+    assert named <= set(got["emotes"]) <= set(full["emotes"])  # every emote it names, and no others
+    every = c.get("/api/v1/world/streams").json()
+    assert every["streams"] == full["streams"] and every["missing"] == []
+    too_many = ",".join(f"x{i}" for i in range(api_max_ids() + 1))
+    assert c.get("/api/v1/world/streams", params={"ids": too_many}).status_code == 400
+    assert not keys(got) & set(NEVER)
+
+
+def api_max_ids() -> int:
+    from chatbrain.page import api as api_mod
+
+    return api_mod.STREAM_IDS_MAX
+
+
+def test_world_routes_are_gzipped_for_a_client_that_takes_it(world):
+    c = pagekit.client(world)
+    gz = c.get("/api/v1/world", headers={"accept-encoding": "gzip"})
+    plain = c.get("/api/v1/world", headers={"accept-encoding": "identity"})
+    assert gz.headers.get("content-encoding") == "gzip" and "content-encoding" not in plain.headers
+    assert gz.json() == plain.json() and "Accept-Encoding" in gz.headers["vary"]
+    assert int(gz.headers["content-length"]) < len(plain.content)
+    s = c.get("/api/v1/world/streams", headers={"accept-encoding": "gzip"})
+    assert s.headers.get("content-encoding") == "gzip"
+
+
+def test_world_index_says_when_accounts_are_on(world):
+    c = pagekit.client(world)
+    c.app.state.accounts = object()  # what create_app keeps when CHATBRAIN_ACCOUNTS=1 built the sign-ins
+    assert c.get("/api/v1/world/index").json()["accounts"] is True

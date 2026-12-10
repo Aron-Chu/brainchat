@@ -681,7 +681,10 @@ def test_the_overview_and_prompt_no_longer_ask_for_a_coverage_hedge_on_every_ans
     assert "transcript" not in target["coverage_note"].lower() and target["speech_transcripts"] == "not loaded"
     assert "state that clearly" not in agent_mod.AGENT_SYSTEM
     assert "Say so only when the answer depends on what the streamer" in agent_mod.AGENT_SYSTEM
-    assert "- Answer in ONE plain sentence. Add sentences" in agent_mod.AGENT_SYSTEM
+    assert "- Answer in ONE short, plain sentence that always names how chat reacted" in agent_mod.AGENT_SYSTEM
+    assert "Do not add a clause that the screen, footage, or transcripts can't confirm it" in agent_mod.AGENT_SYSTEM
+    # counts, emotes and quoted lines only when asked (the owner's rule, 1 Dec 2026)
+    assert "By default leave out line counts, poster counts, emote tallies" in agent_mod.AGENT_SYSTEM
 
 
 _HEDGE = "Speech transcripts are not loaded, so I can't say what the streamer said."
@@ -1146,7 +1149,8 @@ def test_follow_up_may_cite_the_previous_turn_and_the_moment_it_was_asked_from(w
         _t2, id2, _loc2 = post_ask(c, "and how does this one compare?", thread_id=thread, window_id=asked_from)
         article = _run_model(c, id2)
         follow = bodies[n_first:]
-        assert len(follow) == 2  # the tool call, then the answer: no re-ask
+        # asked from a Moment: BrainChat read that Moment first, so one call answers, with no re-ask
+        assert len(follow) == 1
         assert not any(str(m.get("content", "")).startswith("Answer rejected") for b in follow for m in b["messages"])
         assert "Same Moment as before" in article
         agent_notes = _ask_row(world, id2)[1]["notes"]["agent"]
@@ -1157,42 +1161,275 @@ def test_follow_up_may_cite_the_previous_turn_and_the_moment_it_was_asked_from(w
         nr.close()
 
 
-def test_agent_waits_out_a_short_bench_and_answers_with_keywords_during_a_long_one(world, monkeypatch):
+def test_agent_does_not_wait_out_a_bench_it_answers_with_keywords_at_once(world, monkeypatch):
     wid = world.new_moments[0]
-    now_t = [1000.0]
-    nr, _bodies = _scripted_gateway(
+    nr, bodies = _scripted_gateway(
         lambda msgs: _read_then_answer({"messages": msgs}, wid, {
             "action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": [],
         }),
-        clock=lambda: now_t[0],
     )
-    paused: list[float] = []
-
-    def fake_pause(_ev, seconds):
-        paused.append(seconds)
-        now_t[0] += seconds
-        return False
-
-    monkeypatch.setattr(agent_mod, "_pause", fake_pause)
     try:
         c = _agent_client(world, nr)
         assert nr.state(fresh=True).ok
-        # a timeout benches the only model for 15 s: the ask waits it out instead of giving up
+        # a timeout benches the only model for 15 s: a person waiting gets the keyword answer now,
+        # not after sitting out the bench (it used to wait up to 20 s here)
         nr._record_fail("gpt-6.1-terra", "timeout", cooldown=True, cooldown_s=gateway.TIMEOUT_COOLDOWN_S)
-        assert agent_mod.short_cooldown_s(nr) == pytest.approx(gateway.TIMEOUT_COOLDOWN_S)
         _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
-        assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "agent"
+        assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "done"
         article = _run_model(c, ask_id)
-        assert paused == [pytest.approx(gateway.TIMEOUT_COOLDOWN_S + 0.25)]
-        assert "Grounded answer for" in article
-        assert "Waited for a model to come back" in article
+        assert bodies == []  # no model call
+        assert "Grounded answer for" not in article and "keywords" in article
+    finally:
+        nr.close()
 
-        # an error response benches it for a minute: no wait, the keyword answer stands at once
-        nr._record_fail("gpt-6.1-terra", "unreachable", cooldown=True)
-        assert agent_mod.short_cooldown_s(nr) is None
-        _t2, id2, _loc2 = post_ask(c, "what were the biggest moments last stream")
-        assert _ask_row(world, id2)[1]["notes"]["model"]["stage"] == "done"
-        assert len(paused) == 1
+
+# --- A person's ask (9 Dec): one deadline, and the model that just timed out isn't tried first -----
+
+
+def _two_model_gateway(script, slow: set[str], calls: list[str]):
+    """gpt-6.2-sol and gpt-6.1-sol, equally healthy (gpt-6.2-sol ranked first). A model in ``slow``
+    never answers: it holds each request for its whole timeout, then times out."""
+    import time as time_mod
+
+    ids = ["gpt-6.2-sol", "gpt-6.1-sol"]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            rows = [{"model_name": m, "request_count": 50, "success_rate": 99.0, "avg_latency_ms": 900.0,
+                     "avg_tps": 30.0, "recent_error_rates": [0.0, 0.0, 0.0]} for m in ids]  # fmt: skip
+            return httpx.Response(200, json={"data": {"windows": {"24h": {"models": rows}}}})
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": m, "supported_endpoint_types": ["openai", "chat"]} for m in ids]})
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append(body["model"])
+        if body["model"] in slow:
+            time_mod.sleep(float(req.extensions["timeout"]["read"]))
+            raise httpx.ReadTimeout("slow seller")
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(script(body["messages"]))}}]})
+
+    return gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+
+
+def test_an_ask_has_one_deadline_then_the_keyword_answer_stays_marked_as_such(world, monkeypatch):
+    import time as time_mod
+
+    monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(gateway, "OBSERVED_TIMEOUT_MIN_S", 1.0)  # 1.5 s is a fair slice at this scale
+    wid = world.new_moments[0]
+    calls: list[str] = []
+    answer = {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": []}
+    nr = _two_model_gateway(lambda msgs: _read_then_answer({"messages": msgs}, wid, answer), {"gpt-6.2-sol"}, calls)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        t0 = time_mod.monotonic()
+        article = _run_model(c, ask_id)
+        took = time_mod.monotonic() - t0
+        assert took < 1.5 + 1.0  # the deadline, not 25 s and not a 15 s per-call cap
+        assert calls == ["gpt-6.2-sol"]  # it held the whole budget: no time left for another try
+        agent_notes = _ask_row(world, ask_id)[1]["notes"]["agent"]
+        assert agent_notes["status"] == "fallback" and agent_notes["reason"] == "timeout"
+        assert "No model answer within 2 s; the keyword answer stays" in article
+        assert "keywords" in article and "Grounded answer for" not in article
+
+        # The next ask doesn't start with the model that just timed out: the other one answers.
+        calls.clear()
+        _t2, id2, _loc2 = post_ask(c, "Summarize the biggest moment again")
+        t0 = time_mod.monotonic()
+        article2 = _run_model(c, id2)
+        assert time_mod.monotonic() - t0 < 1.0
+        assert calls == ["gpt-6.1-sol", "gpt-6.1-sol"]  # the tool call, then the answer
+        assert "Grounded answer for" in article2
+    finally:
+        nr.close()
+
+
+def test_the_deadline_covers_the_whole_ask_not_each_model_call(world, monkeypatch):
+    import time as time_mod
+
+    monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    wid = world.new_moments[0]
+    calls: list[str] = []
+    slow: set[str] = set()
+
+    def script(msgs):
+        # the first call picks a tool at once; then every model goes quiet
+        slow.update({"gpt-6.2-sol", "gpt-6.1-sol"})
+        return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read chat lines"}
+
+    nr = _two_model_gateway(script, slow, calls)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        t0 = time_mod.monotonic()
+        article = _run_model(c, ask_id)
+        assert time_mod.monotonic() - t0 < 1.5 + 2.0  # the deadline plus page work, not 25 s
+        assert calls[0] == "gpt-6.2-sol" and len(calls) >= 2
+        assert "Read chat lines" in article  # the step that ran is shown
+        assert "No model answer within 2 s; the keyword answer stays" in article
+        assert _ask_row(world, ask_id)[1]["notes"]["agent"]["reason"] == "timeout"
+    finally:
+        nr.close()
+
+
+# --- A picked stretch or Moment (10 Dec): its chat is in the first prompt, so one call can answer ---
+
+_API = {**ORIGIN, "content-type": "application/json"}
+_LINE_SPEAKER = re.compile(r"\] (\S+): ")
+
+
+def _span_around_first_moment(c, stream_id: str) -> tuple[list[float], set[str]]:
+    """A part on 10 s edges around the stream's first Moment, and the windows it overlaps."""
+    import math
+
+    s = next(s for s in c.get("/api/v1/world").json()["streams"] if s["stream_id"] == stream_id)
+    m = s["moments"][0]
+    part = [math.floor(m["from_s"] / 10) * 10, math.ceil(m["to_s"] / 10) * 10]
+    return part, {x["window_id"] for x in s["moments"] if x["from_s"] <= part[1] and x["to_s"] >= part[0]}
+
+
+def _ask_api(c, body: dict) -> dict:
+    r = c.post("/api/v1/ask", content=json.dumps(body), headers=_API)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _stretch_doc(msgs) -> dict:
+    for m in msgs:
+        content = str(m.get("content", ""))
+        if content.startswith(f"Tool result ({agent_mod.STRETCH_TOOL}): "):
+            return json.loads(content.split(": ", 1)[1].rsplit("\n", 1)[0])
+    raise AssertionError("no stretch block in the prompt")
+
+
+def test_a_span_ask_is_answered_in_one_model_call(world):
+    def script(msgs):
+        doc = _stretch_doc(msgs)
+        wid = next(r["window_id"] for r in doc["windows"] if "lines" in r)
+        return {"action": "answer", "answer": "Chat laughed at the play [1].", "window_ids": [wid], "follow_ups": []}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        part, inside = _span_around_first_moment(c, world.new)
+        a = _ask_api(c, {"q": "What happened here?", "stream_id": world.new, "from_s": part[0], "to_s": part[1]})
+        assert len(bodies) == 1  # no tool-picking call: the stretch was in the first prompt
+        assert a["intent"] == "agent" and a.get("how") != "keywords"
+        doc = _stretch_doc(bodies[0]["messages"])
+        assert doc["selected"]["from_s"] == part[0] and doc["selected"]["to_s"] == part[1]
+        assert {r["window_id"] for r in doc["windows"]} == inside
+        assert agent_mod.STRETCH_NOTE in bodies[0]["messages"][-1]["content"]
+    finally:
+        nr.close()
+
+
+def test_a_span_ask_falls_back_to_the_loop_when_the_first_reply_is_not_a_usable_answer(world):
+    def script(msgs):
+        doc = _stretch_doc(msgs)
+        wid = next(r["window_id"] for r in doc["windows"] if "lines" in r)
+        n = _tool_results(msgs)
+        rejected = any(str(m.get("content", "")).startswith("Answer rejected") for m in msgs)
+        if n == 1 and not rejected:
+            # first: a number the stretch never showed, so the answer is sent back
+            return {"action": "answer", "answer": "4321 people laughed [1].", "window_ids": [wid], "follow_ups": []}
+        if n == 1:
+            # then: a tool, as the loop allows
+            return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read more"}
+        return {"action": "answer", "answer": "Chat laughed at the play [1].", "window_ids": [wid], "follow_ups": []}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        part, _inside = _span_around_first_moment(c, world.new)
+        a = _ask_api(c, {"q": "What happened here?", "stream_id": world.new, "from_s": part[0], "to_s": part[1]})
+        assert len(bodies) == 3  # the rejected answer, a tool, the answer
+        assert "Answer rejected: number 4321" in bodies[1]["messages"][-1]["content"]
+        assert a["intent"] == "agent" and a.get("how") != "keywords"
+    finally:
+        nr.close()
+
+
+def test_an_ask_with_no_span_or_moment_keeps_the_loop(world):
+    wid = world.new_moments[0]
+    nr, bodies = _scripted_gateway(
+        lambda msgs: _read_then_answer({"messages": msgs}, wid, {
+            "action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": [],
+        }),
+    )
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        _run_model(c, ask_id)
+        assert len(bodies) == 2
+        assert not any(agent_mod.STRETCH_TOOL in str(m.get("content", "")) for b in bodies for m in b["messages"])
+    finally:
+        nr.close()
+
+
+def _flood(world, wid: str, n: int) -> None:
+    """``n`` more lines in window ``wid``: a few chants repeated, many one-off lines, a speaker
+    stored under a name and ``@name`` mentions (BrainChat's own data never has them; the check
+    is that none could reach a model)."""
+    rows = []
+    for i in range(n):
+        if i % 3 == 0:
+            text = "KEKW KEKW KEKW"
+        elif i % 7 == 0:
+            text = "@RealViewer99 look at this"
+        else:
+            text = f"line number {i} about the play"
+        spk = "RealViewer99" if i % 11 == 0 else f"s{i % 40 + 1}"
+        rows.append((wid, f"{wid}-flood{i:05d}", (i * 37) % 120_000, spk, text, "[]"))
+    with world.store.lock:
+        world.store.conn.executemany(
+            "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json) VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        world.store.conn.commit()
+
+
+def test_the_stretch_block_is_capped_on_a_very_long_stretch(world, monkeypatch):
+    c = pagekit.client(world)
+    page = c.app.state.page
+    for wid in world.new_moments[:3]:
+        _flood(world, wid, 5000)
+    whole = [0, 10**6]  # the whole stream: every window in it
+    doc, wids = agent_mod._read_selected_stretch(page, stream_id=world.new, span=whole, window_id=None)
+    assert doc["windows_in_selection"] == len([w for w in world.windows.values() if w.stream_id == world.new])
+    assert 0 < doc["lines_shown"] <= agent_mod.MAX_STRETCH_LINES
+    assert doc["windows_with_lines"] <= agent_mod.MAX_STRETCH_WINDOWS_READ and set(wids) <= {r["window_id"] for r in doc["windows"]}
+    assert len(agent_mod._fit_stretch(doc)) <= agent_mod.MAX_STRETCH_CHARS
+    flooded = next(r for r in doc["windows"] if r["window_id"] == world.new_moments[0])
+    assert "KEKW KEKW KEKW (x" in flooded.get("lines", "")  # a chant shows once, with its count
+
+    # smaller caps hold the same way
+    monkeypatch.setattr(agent_mod, "MAX_STRETCH_WINDOWS_LISTED", 4)
+    monkeypatch.setattr(agent_mod, "MAX_STRETCH_WINDOWS_READ", 2)
+    monkeypatch.setattr(agent_mod, "MAX_STRETCH_LINES", 30)
+    doc, _ = agent_mod._read_selected_stretch(page, stream_id=world.new, span=whole, window_id=None)
+    assert doc["windows_listed"] == 4 and doc["windows_with_lines"] == 2 and doc["lines_shown"] <= 30
+    assert len(agent_mod._fit_stretch(doc, limit=3000)) <= 3000
+
+
+def test_no_name_and_no_speaker_label_but_s_n_reaches_the_prompt(world):
+    def script(msgs):
+        doc = _stretch_doc(msgs)
+        wid = next(r["window_id"] for r in doc["windows"] if "lines" in r)
+        return {"action": "answer", "answer": "Chat laughed at the play [1].", "window_ids": [wid], "follow_ups": []}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        part, _inside = _span_around_first_moment(c, world.new)
+        for wid in _inside:
+            _flood(world, wid, 300)
+        _ask_api(c, {"q": "What happened here?", "stream_id": world.new, "from_s": part[0], "to_s": part[1]})
+        prompt = "\n".join(str(m.get("content", "")) for b in bodies for m in b["messages"])
+        assert "RealViewer99" not in prompt
+        doc = _stretch_doc(bodies[0]["messages"])
+        speakers = {s for r in doc["windows"] for s in _LINE_SPEAKER.findall(r.get("lines", ""))}
+        assert speakers and all(re.fullmatch(r"s\d+", s) for s in speakers)
+        assert "@someone look at this" in prompt
     finally:
         nr.close()
 

@@ -19,7 +19,7 @@ from chatbrain.export_format import (
     dump_export,
     iso,
 )
-from chatbrain.store import Store
+from chatbrain.store import ACTIVITY_LIFETIME, Store
 
 NOW = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 START = NOW - timedelta(days=3)
@@ -118,6 +118,78 @@ def test_expired_text_gone_from_db_file(tmp_path):
     assert [p.name for p in tmp_path.glob("cb.db*")] == ["cb.db"]  # no journal left behind
 
 
+def _vocab(store) -> set[str]:
+    """Every word the text index holds, read through an fts5vocab view on a side connection."""
+    import sqlite3
+
+    side = sqlite3.connect(store.path)
+    try:
+        side.execute("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, 'messages_fts', 'row')")
+        return {r[0] for r in side.execute("SELECT term FROM temp.v")}
+    finally:
+        side.close()
+
+
+def test_expired_text_gone_from_the_text_index(tmp_path):
+    """The full-text index (``messages_fts`` and its shadow tables) forgets expired text too.
+
+    The index stores words with their shared start cut off, so the raw check looks for each word's
+    last 7 letters. At this size secure_delete alone already clears them; at about 100,000 deleted
+    words and more it left a few (a page's dividing word in the index, stale cells in rewritten
+    pages: measured 9 Dec 2026), which expiry's compaction (FTS ``optimize`` and VACUUM) removes.
+    """
+    import random
+
+    rng = random.Random(41)
+
+    def word() -> str:
+        return "".join(rng.choice("bcdfghjklmnpqrstvwxz") for _ in range(10))
+
+    gone = [[word() for _ in range(80)] for _ in range(30)]
+    kept = [[word() for _ in range(80)] for _ in range(3)]
+    store = Store(tmp_path / "cb.db")
+    _import(store, tmp_path,
+            *(_win(f"w-gone{i:02d}", texts=tuple(ws)) for i, ws in enumerate(gone)),
+            *(_win(f"w-kept{i:02d}", texts=tuple(ws), expires=T + timedelta(days=1)) for i, ws in enumerate(kept)))
+    gone_words = {w for ws in gone for w in ws}
+    kept_words = {w for ws in kept for w in ws}
+    assert gone_words <= _vocab(store) and kept_words <= _vocab(store)
+    hits = store.conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?", (gone[0][0],))
+    assert hits.fetchone()[0] == 1
+    blob = _db_bytes(tmp_path)
+    assert all(w[-7:].encode() in blob for w in gone_words)  # so the check below can fail
+
+    r = expiry.run(store, now=T, imported_dir=tmp_path / "imported")
+    assert (r.windows_expired, r.messages_deleted, r.compacted) == (30, 2400, True)
+    vocab = _vocab(store)
+    assert not gone_words & vocab
+    assert kept_words <= vocab
+    hits = store.conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?", (gone[0][0],))
+    assert hits.fetchone()[0] == 0
+    store.close()
+    blob = _db_bytes(tmp_path)
+    left = [w for w in gone_words if w[-7:].encode() in blob]
+    assert left == []
+    assert all(w.encode() in blob for w in kept_words)  # kept text stays, whole
+    assert [p.name for p in tmp_path.glob("cb.db*")] == ["cb.db"]
+
+
+def test_expiry_compacts_only_after_a_delete(tmp_path):
+    """VACUUM and the index merge run when something was deleted, not on every expiry run."""
+    store = Store(tmp_path / "cb.db")
+    _import(store, tmp_path, _win("w-1"), _win("w-2", expires=T + timedelta(days=1)))
+    calls = []
+    real = store.vacuum
+    store.vacuum = lambda: (calls.append(1), real())[1]
+    assert expiry.run(store, NOW, tmp_path / "imported").compacted is False
+    assert expiry.run(store, NOW + timedelta(hours=1), tmp_path / "imported").compacted is False
+    assert calls == []
+    assert expiry.run(store, T, tmp_path / "imported").compacted is True  # w-1's text went
+    assert calls == [1]
+    assert expiry.run(store, T, tmp_path / "imported").compacted is False
+    assert calls == [1]
+
+
 def test_expiry_keeps_labels_features_predictions(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import(store, tmp_path, _win("w-1"))
@@ -174,7 +246,10 @@ def test_expiry_deletes_stray_text_under_an_expired_window(tmp_path):
     _import(store, tmp_path, _win("w-1"))
     expiry.run(store, T, tmp_path / "imported")
     with store.lock, store.conn:  # a row that should not exist, say from an interrupted run
-        store.conn.execute("INSERT INTO messages VALUES ('w-1', 'm-stray', 0, 's1', 'quokka-anvil-90', '[]')")
+        store.conn.execute(
+            "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json)"
+            " VALUES ('w-1', 'm-stray', 0, 's1', 'quokka-anvil-90', '[]')"
+        )
     r = expiry.run(store, T, tmp_path / "imported")
     assert (r.windows_expired, r.messages_deleted) == (0, 1)
     store.close()
@@ -471,7 +546,7 @@ def test_expiry_result_defaults_to_nothing_pending():
 # --- per-stream activity (Slice 1, Task 2; Q10) -----------------------------------------------------
 
 S1 = START - timedelta(minutes=10)  # fs-01's made-up stream start
-A_DUE = S1 + timedelta(days=30)  # its activity counts expire here (UTC started_at + 30 days)
+A_DUE = S1 + ACTIVITY_LIFETIME  # its activity counts expire here (UTC started_at + 62 days since 9 Dec 2026)
 TITLE = "Made-up stream heron-31"
 COUNTS = b"40001,40002,40003"  # how the stored counts start (compact JSON)
 
@@ -513,7 +588,7 @@ def _activity_table(store) -> list[tuple]:
     return store.conn.execute("SELECT * FROM stream_activity ORDER BY stream_id").fetchall()
 
 
-def test_activity_survives_text_expiry_before_30_days(tmp_path):
+def test_activity_survives_text_expiry_before_its_lifetime(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import_v2(store, tmp_path, (_win("w-1"),), (_stream(),))
     before = _activity_table(store)
@@ -530,7 +605,7 @@ def test_activity_survives_text_expiry_before_30_days(tmp_path):
     assert _markers(store) == []
 
 
-def test_activity_expires_exactly_30_days_after_stream_start(tmp_path):
+def test_activity_expires_exactly_its_lifetime_after_stream_start(tmp_path):
     store = Store(tmp_path / "cb.db")
     _import_v2(store, tmp_path, (_win("w-1"),), (_stream(),))
     assert TITLE.encode() in _db_bytes(tmp_path) and COUNTS in _db_bytes(tmp_path)  # so the checks below can fail
@@ -540,7 +615,7 @@ def test_activity_expires_exactly_30_days_after_stream_start(tmp_path):
     assert store.activity_state("fs-01", now=just_before) == "active"
     assert _count(store, "stream_activity") == 1
 
-    # now == started_at + 30 days is expired, even given in another offset.
+    # now == started_at + ACTIVITY_LIFETIME is expired, even given in another offset.
     expiry.run(store, A_DUE.astimezone(timezone(timedelta(hours=-7))), tmp_path / "imported")
     assert _count(store, "stream_activity") == 0
     assert _markers(store) == ["fs-01"]  # w-1 still names the stream
@@ -557,7 +632,7 @@ def test_activity_expires_exactly_30_days_after_stream_start(tmp_path):
 
 def test_marker_goes_when_no_window_needs_it(tmp_path):
     store = Store(tmp_path / "cb.db")
-    old = NOW - timedelta(days=31)
+    old = NOW - ACTIVITY_LIFETIME - timedelta(days=1)
     r = _import_v2(
         store, tmp_path, (_win_at("w-1", old + timedelta(minutes=5)),), (_stream("fs-01", started_at=old),
                                                                           _stream("fs-55", started_at=old))
@@ -657,7 +732,7 @@ def test_imported_streams_go_with_their_source(tmp_path, monkeypatch):
     assert _count(store, "imported_streams") == 0
 
     # A streams-only source the import could not delete is logged until expiry deletes it. fs-01's
-    # line (w-1 names it) is swept at 30 days; fs-88 has no window, so it never gets a line.
+    # line (w-1 names it) is swept at ACTIVITY_LIFETIME; fs-88 has no window, so it never gets a line.
     b = _v2_file(inbox / "b.json", (), (_stream(), _stream("fs-88", title="Made-up stream osprey-52")))
     with monkeypatch.context() as m:
         _fail_unlink(m, b)
@@ -670,7 +745,7 @@ def test_imported_streams_go_with_their_source(tmp_path, monkeypatch):
     with monkeypatch.context() as m:
         _fail_unlink(m, c)
         assert not ingest.import_export(store, c, tmp_path / "imported", NOW).source_deleted
-        r = expiry.run(store, A_DUE, tmp_path / "imported")  # every stream's counts are past 30 days here
+        r = expiry.run(store, A_DUE, tmp_path / "imported")  # every stream's counts are past ACTIVITY_LIFETIME here
     assert r.files_deleted == 1
     assert not b.exists() and c.exists()
     assert rows(b) == []
@@ -716,7 +791,7 @@ def test_tally_survives_text_expiry(tmp_path):
     assert store.backfill_moment_emotes(T) == 0  # and nothing tries to rebuild it
 
 
-def test_tally_dies_with_counts_at_30d(tmp_path):
+def test_tally_dies_with_counts_at_their_lifetime(tmp_path):
     store = Store(tmp_path / "cb.db")
     w2 = dataclasses.replace(_win("w-2", FACE_TEXTS), stream_id="fs-02")
     _import_v2(store, tmp_path, (_win("w-1", FACE_TEXTS), w2), (_stream(),))
@@ -727,7 +802,7 @@ def test_tally_dies_with_counts_at_30d(tmp_path):
     assert set(store.moment_faces("fs-01", just_before)) == {"w-1"}
     assert _faces_count(store) == 1
 
-    # now == started_at + 30 days is expired: the read hides the face before any sweep...
+    # now == started_at + ACTIVITY_LIFETIME is expired: the read hides the face before any sweep...
     assert store.moment_faces("fs-01", A_DUE) == {}
     assert _faces_count(store) == 1
     # ...and the sweep deletes the row; the marker stays.
@@ -738,7 +813,7 @@ def test_tally_dies_with_counts_at_30d(tmp_path):
 
     # A marked stream's rows go too, whatever their own deadline says.
     fs02_deadline = store.conn.execute("SELECT expires_at FROM moment_emotes WHERE stream_id = 'fs-02'").fetchone()[0]
-    assert fs02_deadline > iso(A_DUE)  # no counts for fs-02: its window start + 30 days
+    assert fs02_deadline > iso(A_DUE)  # no counts for fs-02: its window start + ACTIVITY_LIFETIME
     with store.transaction() as conn:
         conn.execute("INSERT INTO stream_activity_expired (stream_id) VALUES ('fs-02')")
     assert store.moment_faces("fs-02", NOW) == {}
@@ -749,7 +824,7 @@ def test_tally_dies_with_counts_at_30d(tmp_path):
 
 
 def test_emote_counts_expire_with_their_stream_line(tmp_path):
-    # Format /4: a stream's emote counts live in its activity line and go when it does (30 days).
+    # Format /4: a stream's emote counts live in its activity line and go when it does (ACTIVITY_LIFETIME).
     store = Store(tmp_path / "cb.db")
     a = _stream()
     people = tuple(None if c is None else 3 for c in a.chatters)

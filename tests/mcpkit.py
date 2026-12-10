@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -94,13 +95,23 @@ def marked_world(data: Path, *, seed: int = 7, moments: int = 60, ordinary: int 
     return markers
 
 
-def leaks(reply: object, markers: set[str]) -> list[str]:
+def leaks(reply: object, markers: set[str], allowed: Iterable[str] = ()) -> list[str]:
     """What in ``reply`` (any JSON-able value or text) looks like chat: markers, speaker tags, ``@``,
-    channels and IDs (``NAMES``)."""
+    channels and IDs (``NAMES``). ``allowed`` strings are taken out first: the answer tools may name
+    channels and stream IDs (owner's decision, 9 Dec 2026), and a made-up stream ID ends ``-s<N>``."""
     text = reply if isinstance(reply, str) else json.dumps(reply, sort_keys=True)
+    for a in sorted(allowed, key=len, reverse=True):
+        text = text.replace(a, "")
     found = [m for m in markers if m in text]
     found += SPEAKER.findall(text)
     found += NAMES.findall(text)
     if "@" in text:
         found.append("@")
     return found
+
+
+def places(data: Path) -> set[str]:
+    """Every channel and stream ID in the world at ``data``: what the answer tools may name."""
+    with Store(data / cli.DB_NAME) as store, store.lock:
+        rows = store.conn.execute("SELECT DISTINCT channel, stream_id FROM windows").fetchall()
+    return {x for row in rows for x in row}

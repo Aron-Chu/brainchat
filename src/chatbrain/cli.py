@@ -14,8 +14,10 @@ BitLocker on its drive, File History off for it, the expiry task's last result, 
 reachable, and free disk space. It opens no store and reads nothing inside the data folder, so it
 runs no expiry; it exits 1 when any check says no.
 
-``mcp`` serves BrainChat's private MCP server over stdio (``brainchat_mcp``, docs/mcp.md): counts
-and status only. It needs the ``mcp`` extra: ``uv run --extra mcp chatbrain mcp``.
+``mcp`` serves BrainChat's private MCP server over stdio (``brainchat_mcp``, docs/mcp.md): counts and
+status, and BrainChat's answers to questions (never chat lines or names). ``--provider modelgateway``
+lets asks use ModelGateway as ``page`` does; by default nothing leaves the PC. It needs the ``mcp``
+extra: ``uv run --extra mcp chatbrain mcp``.
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
 ``CHATBRAIN_DATA`` for one run and is checked by ``paths.data_dir`` the same way
@@ -561,7 +563,13 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="yes or no for each setup check (counts and status only)")
 
-    p = sub.add_parser("mcp", help="serve the private MCP server over stdio (counts and status; needs the mcp extra)")
+    p = sub.add_parser(
+        "mcp", help="serve the private MCP server over stdio (counts, status and answers; needs the mcp extra)"
+    )
+    p.add_argument(
+        "--provider", default="none", choices=("none", *hosted),
+        help=f"who may write ask answers: none (the keyword path; nothing leaves this PC; default) or {hosted_or}",
+    )  # fmt: skip
 
     p = sub.add_parser(
         "account", help="sign in with Twitch or Kick, or link StreamPulse (off unless CHATBRAIN_ACCOUNTS=1)"
@@ -2360,7 +2368,7 @@ def _mcp(args: argparse.Namespace) -> int:
         return 2
     if args.data_dir is not None:
         os.environ[paths.ENV_VAR] = args.data_dir
-    return server.main()
+    return server.main(provider=args.provider)
 
 
 def _key(args: argparse.Namespace) -> int:

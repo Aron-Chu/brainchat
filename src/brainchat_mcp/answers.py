@@ -1,0 +1,368 @@
+"""brainchat_ask and brainchat_find: BrainChat's answers for another AI app (owner's decision, 9 Dec 2026).
+
+Asked "Should other AI apps be able to ask BrainChat questions through its connector?", the owner
+chose "Yes, answers only". So these two tools return BrainChat's answer sentence, counts, and for
+each Moment its channel, stream, time into the stream and a link to that second of the recording;
+never a chat line, a speaker label, a viewer name, a window ID or a path.
+
+Both run the engine the page runs (``chatbrain.ask``), the way Studio's ``POST /api/v1/ask`` does:
+``brainchat_ask`` stores and runs one ask with ``ask.submit`` and reads it back with ``ask.one`` at
+stream times, so its sentence is the page's. ``brainchat_find`` builds the query from fields
+instead of words (``query.from_tokens``, as a chip edit does) and runs it with ``ask.run``, so a
+phrase's first mention is read as "earliest", never as "biggest".
+
+What leaves is narrowed three times:
+
+1. Only the answer's sentence and fields built here leave; the evidence lines, cards, chips,
+   follow-ups and steps the page shows are dropped.
+2. ``guard.problem`` reads the sentence against every kept chat line. A model-written sentence that
+   fails is withheld and the keyword answer to the same stored ask is given instead
+   (``withheld`` says why); a keyword sentence that fails becomes a refusal.
+3. The output schema (``tools.check``) refuses an ``@``, a backslash, a line break or an ``s``
+   followed by a digit anywhere in the sentence, and every other string has a fixed shape.
+
+When the engine can't answer (a refusal, a question it can't read, no Moment at the time asked,
+on-stream causes), the tool says so in one sentence with ``answered`` false and gives no Moments:
+it never answers a nearby question instead.
+
+ModelGateway is used only when the server was started with ``--provider modelgateway``; then the ask
+runs the page's agent exactly as ``page --provider modelgateway`` does, and its sentence goes
+through the guard. By default no model is attached and nothing leaves the PC.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from typing import Annotated, Any, Literal
+
+from pydantic import Field, StringConstraints
+
+from chatbrain import cli, providers
+from chatbrain import scheme as scheme_module
+from chatbrain.page import api as api_mod
+from chatbrain.page import app as app_mod
+from chatbrain.store import Store
+
+from . import guard
+from .tools import Code, Count, Env, Out, Tool, ToolFailed, _Args
+
+QUESTION_MAX = 300
+TIMES_MAX = 10
+STREAM_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+CHANNEL_PATTERN = r"^[A-Za-z0-9_]{1,40}$"
+CLOCK_PATTERN = r"^[0-9]{1,3}:[0-5][0-9](?::[0-5][0-9])?$"
+LINK_PATTERN = r"^https://www\.twitch\.tv/videos/[0-9]{1,20}\?t=[0-9]{1,3}h[0-9]{1,2}m[0-9]{1,2}s$"
+# No "@" (written \x40, so the listed schema holds no "@" either), backslash or line break, and no
+# "s"/"S" followed by a digit (a speaker label's shape).
+ANSWER_PATTERN = r"^(?:[^sS\x40\\\r\n]|[sS]+(?:[^sS0-9\x40\\\r\n]|$))*$"
+
+StreamId = Annotated[str, StringConstraints(pattern=STREAM_ID_PATTERN)]
+Channel = Annotated[str, StringConstraints(pattern=CHANNEL_PATTERN)]
+Clock = Annotated[str, StringConstraints(pattern=CLOCK_PATTERN)]
+Link = Annotated[str, StringConstraints(pattern=LINK_PATTERN)]
+Sentence = Annotated[str, StringConstraints(pattern=ANSWER_PATTERN, min_length=1, max_length=2000)]
+
+_VOD = re.compile(r"twvod-([0-9]{1,20})")
+_TIME_WORDS = re.compile(r"\b[0-9]{1,2}:[0-5][0-9]\b")
+_FIRST_SENTENCE = re.compile(r"(.+?[.!?])(?=\s|$)")
+
+TIME_NEEDS_RANGE = (
+    "BrainChat reads a time in the question only for a channel's newest stream; for this stream,"
+    " send from_s and to_s around that time."
+)
+WOULD_REPEAT_CHAT = "BrainChat's answer would repeat chat, so it isn't shared here."
+NOT_UNDERSTOOD = "BrainChat didn't understand every word of that question, so it gives no answer rather than answer another one."
+NO_EMOTE = "BrainChat has no emote by that name."
+
+
+# --- the reply ---------------------------------------------------------------------------------------
+
+
+class Place(Out):
+    """One Moment (or window) of the answer: where it is, never what chat said there."""
+
+    channel: Channel
+    stream_id: StreamId
+    at_s: Count  # seconds into the stream
+    time: Clock  # the same, as the sentence writes it
+    link: Link | None  # that second of the Twitch recording; None for a stream that isn't a Twitch VOD
+
+
+class Answer(Out):
+    answered: bool
+    answer: Sentence  # BrainChat's sentence, or one sentence saying why it can't answer
+    refused: Code | None = None  # why it can't answer, when it can't
+    written_by: Literal["keywords", "modelgateway"]
+    withheld: Code | None = None  # the model's sentence failed the guard, so the keyword answer is given
+    matches: Count | None = None
+    looked_at: Count | None = None
+    unit: Literal["Moment", "window"] | None = None
+    times: list[Place] = Field(default_factory=list)
+
+
+class AskArgs(_Args):
+    question: str = Field(min_length=1, max_length=QUESTION_MAX, description="the question, in plain words")
+    stream_id: str | None = Field(
+        default=None, pattern=STREAM_ID_PATTERN,
+        description="a stream_id from an earlier reply: keep the question to that stream",
+    )  # fmt: skip
+    from_s: float | None = Field(default=None, ge=0, description="with stream_id and to_s: ask about this part only, seconds into the stream")
+    to_s: float | None = Field(default=None, gt=0, description="the end of that part, seconds into the stream")
+
+
+class FindArgs(_Args):
+    phrase: str | None = Field(default=None, min_length=1, max_length=100, description="words chat said, matched in kept chat")
+    emote: str | None = Field(default=None, min_length=1, max_length=100, description="an emote's name")
+    order: Literal["first", "last", "biggest"] = Field(default="first", description="which Moments come first")
+    limit: int = Field(default=5, ge=1, le=TIMES_MAX)
+    channel: str | None = Field(default=None, pattern=CHANNEL_PATTERN, description="only this channel")
+    stream_id: str | None = Field(default=None, pattern=STREAM_ID_PATTERN, description="only this stream")
+
+
+# --- the page the engine runs on ---------------------------------------------------------------------
+
+
+def page_of(env: Env) -> app_mod.Page:
+    """The page over the data folder, built once per server: the store stays open, and the agent's
+    rate limit counts every ask. No expiry or backfill runs here (the page and the scheduled task do
+    those); no channel pictures are fetched."""
+    if env.page is not None:
+        return env.page
+    db = env.data / cli.DB_NAME
+    if not db.is_file():
+        raise ToolFailed("no_store")
+    nr = env.narrator
+    if nr is None and env.provider != "none":
+        nr = cli._hosted_narrator(providers.get(env.provider), argparse.Namespace(model=None, no_fallback=False))
+    env.page = app_mod.Page(
+        Store(db), scheme_module.load(), env.data / "models", imported_dir=env.data / "imported",
+        clock=env.clock, review_ids=app_mod.load_review_emotes(app_mod.REVIEW_EMOTES), narrator=nr,
+        show_suggestions=True, ask_mode="agent" if nr is not None else "classic",
+    )  # fmt: skip
+    return env.page
+
+
+def _stream(page: app_mod.Page, stream_id: str | None) -> Any:
+    if stream_id is None:
+        return None
+    found = next((s for s in page.streams(page.now()) if s.stream_id == stream_id), None)
+    if found is None:
+        raise ToolFailed("no_such_stream")
+    return found
+
+
+def _length(page: app_mod.Page, found: Any) -> float:
+    base = api_mod.stream_base(page, found.stream_id, page.now()) or found.start
+    return (found.end - base).total_seconds()
+
+
+def _newest(page: app_mod.Page, channel: str) -> str | None:
+    """The channel's stream an ask reads by default (``sql.last_stream``: newest last window's end)."""
+    with page.store.lock:
+        row = page.store.conn.execute(
+            "SELECT stream_id FROM windows WHERE channel = ? GROUP BY stream_id ORDER BY MAX(end_at) DESC, stream_id"
+            " LIMIT 1",
+            (channel,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def link(stream_id: str, at_s: int) -> str | None:
+    """That second of the stream's Twitch recording, for a stream exported from a Twitch VOD."""
+    m = _VOD.fullmatch(stream_id)
+    if m is None:
+        return None
+    return f"https://www.twitch.tv/videos/{m.group(1)}?t={at_s // 3600}h{at_s % 3600 // 60}m{at_s % 60}s"
+
+
+def _places(page: app_mod.Page, ids: list[str]) -> list[dict[str, Any]]:
+    now = page.now()
+    wins = {w.window_id: w for w in page.windows(ids[:TIMES_MAX])}
+    bases: dict[str, Any] = {}
+    out = []
+    for wid in ids[:TIMES_MAX]:
+        w = wins.get(wid)
+        if w is None:
+            continue
+        if w.stream_id not in bases:
+            bases[w.stream_id] = api_mod.stream_base(page, w.stream_id, now)
+        base = bases[w.stream_id]
+        at_s = max(0, round((w.anchor - base).total_seconds())) if base is not None else 0
+        out.append({
+            "channel": w.channel, "stream_id": w.stream_id, "at_s": at_s,
+            "time": api_mod.offset_text(at_s), "link": link(w.stream_id, at_s),
+        })  # fmt: skip
+    return out
+
+
+def _first_sentence(text: str) -> str:
+    m = _FIRST_SENTENCE.match(text.strip())
+    return m.group(1) if m else text.strip()
+
+
+def _refusal(code: str, sentence: str, **extra: Any) -> dict[str, Any]:
+    return {"answered": False, "answer": sentence, "refused": code, "written_by": "keywords", **extra}
+
+
+# --- reading an engine answer ------------------------------------------------------------------------
+
+
+def _keyword_reply(
+    page: app_mod.Page, a: Any, *, stored_refusal: str | None, question: str, not_understood: bool = False
+) -> dict[str, Any]:
+    """The reply for a keyword answer (``answer.Answer``): its sentence and places, or one sentence
+    saying why it can't answer. ``not_understood``: the keyword path dropped words of the question
+    (the page strikes them as chips), so its answer may be to another question."""
+    from chatbrain.ask import answer as answer_mod
+
+    q = a.query
+    line = a.line_text
+    if stored_refusal or a.refused:
+        return _refusal(stored_refusal or a.refused, _first_sentence(line))
+    if q.get("intent") == "cant_answer":
+        return _refusal(q.get("reason") or "unreadable", _first_sentence(line))
+    if not_understood:
+        return _refusal("words_not_understood", NOT_UNDERSTOOD)
+    if a.closest:
+        return _refusal("no_moment_there", f"No Moment at {q['at']}." if q.get("at") else "No Moment at that time.")
+    if a.line == [answer_mod.SLOW]:
+        return _refusal("too_slow", _first_sentence(line))
+    if guard.problem(line, question=question, store=page.store, model_written=False) is not None:
+        return _refusal("would_repeat_chat", WOULD_REPEAT_CHAT)
+    return {
+        "answered": True, "answer": line, "written_by": "keywords", "matches": a.total, "looked_at": a.scope_n,
+        "unit": a.noun if a.noun in ("Moment", "window") else None, "times": _places(page, list(a.ids)),
+    }  # fmt: skip
+
+
+def _stored(page: app_mod.Page, ask_id: int) -> dict[str, Any]:
+    row = page.store.ask(ask_id, page.now())
+    return json.loads(row["query_json"]) if row else {}
+
+
+def _read(page: app_mod.Page, ask_id: int, question: str) -> dict[str, Any]:
+    """The stored ask, re-run now at stream times as Studio reads it, narrowed to what may leave."""
+    from chatbrain import ask as ask_mod
+    from chatbrain.ask import agent as agent_mod
+
+    clock = api_mod._stream_clock(page)
+    x = ask_mod.one(page, ask_id, clock=clock)
+    stored = _stored(page, ask_id) or {"query": x.answer.query}
+    notes = stored.get("notes") or {}
+    not_understood = bool(notes.get("didnt_understand"))
+    if x.agent_refused:  # a fixed sentence, never the model's own refusal text
+        reason = (notes.get("agent") or {}).get("reason")
+        text = agent_mod.REFUSAL_MESSAGES.get(reason, agent_mod.REFUSAL_MESSAGES["off_topic"])
+        return _refusal(reason if reason in agent_mod.REFUSAL_MESSAGES else "off_topic", _first_sentence(text))
+    stored_refusal = x.echo[len("[refused: ") : -1] if x.refused else None
+    if not x.answer_parts:
+        return _keyword_reply(
+            page, x.answer, stored_refusal=stored_refusal, question=question, not_understood=not_understood
+        )
+    # the agent's sentence: given only if it passes the guard
+    text = x.answer.line_text.replace("@someone", "someone")
+    entry = providers.hosted(page.narrator)
+    why = guard.problem(text, question=question, store=page.store, model_written=True)
+    if why is None:
+        return {
+            "answered": True, "answer": text, "written_by": entry.name if entry is not None else "modelgateway",
+            "times": _places(page, list(x.answer.ids)),
+        }  # fmt: skip
+    a = ask_mod.run(page, stored["query"], window_id=stored.get("window_id"), notes=notes, clock=clock)
+    reply = _keyword_reply(page, a, stored_refusal=stored_refusal, question=question, not_understood=not_understood)
+    return reply | {"withheld": why}
+
+
+# --- the two tools -----------------------------------------------------------------------------------
+
+
+def ask(env: Env, args: AskArgs) -> dict[str, Any]:
+    from chatbrain import ask as ask_mod
+
+    page = page_of(env)
+    found = _stream(page, args.stream_id)
+    span: tuple[float, float] | None = None
+    if (args.from_s is None) != (args.to_s is None):
+        raise ToolFailed("range_needs_both_ends")
+    if args.from_s is not None:
+        if found is None:
+            raise ToolFailed("range_needs_stream_id")
+        length = _length(page, found)
+        if not args.from_s < args.to_s or args.from_s >= length or args.to_s > length + 10:
+            raise ToolFailed("range_outside_stream")
+        span = (float(args.from_s), float(min(args.to_s, length)))
+    elif found is not None and found.stream_id != _newest(page, found.channel):
+        # an ask with a stream_id alone reads the channel's newest stream (Studio's way); for an older
+        # one the whole stream is the range, which drops a time in the words, so a time can't be read
+        if _TIME_WORDS.search(args.question):
+            return _refusal("time_needs_range", TIME_NEEDS_RANGE)
+        span = (0.0, _length(page, found))
+    try:
+        _thread, ask_id = ask_mod.submit(
+            page, args.question, channel=found.channel if found else None,
+            stream_id=found.stream_id if found else None, stream_time=True, span=span,
+        )  # fmt: skip
+    except app_mod.Refused:
+        raise ToolFailed("not_asked") from None
+    api_mod._finish_model_steps(page, ask_id)  # the model's step, when one is attached (Studio's own call)
+    return _read(page, ask_id, args.question)
+
+
+_ORDER = {"first": "oldest", "last": "newest", "biggest": "posters"}
+
+
+def find(env: Env, args: FindArgs) -> dict[str, Any]:
+    from chatbrain import ask as ask_mod
+    from chatbrain.ask import query as q_mod
+
+    if args.phrase is None and args.emote is None:
+        raise ToolFailed("give_phrase_or_emote")
+    page = page_of(env)
+    found = _stream(page, args.stream_id)
+    held = q_mod.held(page.store)
+    toks = ["intent:find_moments", "time:all", f"sort:{_ORDER[args.order]}", f"limit:{args.limit}"]
+    if args.phrase is not None:
+        toks.append(f"phrase:{' '.join(args.phrase.split())}")
+    if args.emote is not None:
+        name = held.emote_name(args.emote.strip())
+        if name is None:
+            return _refusal("unknown_emote", NO_EMOTE)
+        toks.append(f"emote:{name}")
+    notes: dict[str, Any] = {"stream_time": True}
+    if found is not None:
+        toks.append(f"channel:{found.channel}")
+        notes |= {"stream_id": found.stream_id, "span": [0.0, _length(page, found)]}
+    elif args.channel is not None:
+        if args.channel not in held.channels:
+            return _refusal("unknown_channel", "BrainChat has no chat from that channel.")
+        toks.append(f"channel:{args.channel}")
+    checked = q_mod.from_tokens(toks, page.scheme, held)
+    if checked.ignored or checked.query["intent"] != "find_moments":
+        return _refusal("unreadable", "BrainChat couldn't turn that into a search.")
+    a = ask_mod.run(page, checked.query, notes=notes, clock=api_mod._stream_clock(page))
+    return _keyword_reply(page, a, stored_refusal=None, question=f"{args.phrase or ''} {args.emote or ''}")
+
+
+TOOLS: tuple[Tool, ...] = (
+    Tool(
+        "brainchat_ask", "Ask BrainChat",
+        "Ask BrainChat about the owner's stored Twitch chat in plain words: the biggest Moment of a stream,"
+        " what chat did at a time into a stream (H:MM:SS), the most used emote in a stretch, how chat felt,"
+        " counts over days or channels. Returns BrainChat's answer sentence, or one sentence saying why it"
+        " can't answer, plus counts and each Moment's channel, stream_id, time into the stream and a link to"
+        " that second of the Twitch recording. Never returns chat lines, speaker labels, viewer names or"
+        " window IDs. For when a phrase or emote was first said, use brainchat_find.",
+        AskArgs, Answer, ask, read_only=False, destructive=False, idempotent=False, open_world=False,
+        uses_model=True,
+    ),  # fmt: skip
+    Tool(
+        "brainchat_find", "Find a phrase or emote in BrainChat",
+        "Find the Moments whose kept chat holds a phrase or an emote, first, last or biggest first:"
+        " answers 'when was X first said' and 'find the moment where chat said X'. Returns BrainChat's"
+        " sentence, the match count and each Moment's channel, stream_id, time into the stream and link."
+        " Never returns the chat lines themselves, speaker labels or names. Never calls a model.",
+        FindArgs, Answer, find, read_only=True, destructive=False, idempotent=True, open_world=False,
+    ),  # fmt: skip
+)

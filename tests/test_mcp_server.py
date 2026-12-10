@@ -17,7 +17,7 @@ import sys
 import anyio
 import httpx
 import pytest
-from mcpkit import NOW, leaks, marked_world
+from mcpkit import NOW, leaks, marked_world, places
 
 pytest.importorskip("mcp")
 
@@ -29,7 +29,8 @@ from brainchat_mcp.tools import Env  # noqa: E402
 from chatbrain import cli, paths  # noqa: E402
 from chatbrain.doctor import Probes, WindowsState  # noqa: E402
 
-TIER0 = {t.name for t in tools.TOOLS}
+ANSWERS = {"brainchat_ask", "brainchat_find"}
+ALL = {t.name for t in tools.TOOLS}  # Tier 0 and the two answer tools
 # Start the real server as ``chatbrain mcp``, with Credential Manager reads off as conftest has them.
 LAUNCH = (
     "from chatbrain import keystore; keystore.read_secret = lambda *a, **k: None; "
@@ -67,7 +68,9 @@ def calls(marker: str) -> list[tuple[str, dict]]:
         ("brainchat_eval_run", {"limit": 0}),
         ("brainchat_demo_run", {"seed": 2}), ("brainchat_demo_run", {"seed": -1}),
         ("brainchat_demo_run", {"seed": 2, "with_ollama": bad}),
-        ("brainchat_ask", {"question": bad}), ("brainchat_search_chat", {"q": bad}),
+        ("brainchat_ask", {"question": bad}), ("brainchat_ask", {"question": "what was the biggest moment"}),
+        ("brainchat_ask", {"question": "hi", "stream_id": bad}), ("brainchat_find", {"phrase": bad}),
+        ("brainchat_find", {"emote": bad}), ("brainchat_find", {}), ("brainchat_search_chat", {"q": bad}),
         ("brainchat_read_window_chat", {"window_id": bad}), ("brainchat_run_sql", {"sql": "SELECT text FROM messages"}),
         ("brainchat_export", {}), ("brainchat_train_run", {"rung": 0, "seed": 1}), (bad, {}),
     ]  # fmt: skip
@@ -117,11 +120,13 @@ def test_no_reply_leaks_chat(world):
         return replies
 
     replies = run_session(env, body)
+    named = places(env.data)
     for name, reply in replies:
-        assert leaks(reply, markers) == [], name
+        # the answer tools name channels and stream_ids, as the owner allowed; nothing else may show
+        assert leaks(reply, markers, allowed=named if name in ANSWERS else ()) == [], name
         assert str(env.data) not in json.dumps(reply), name
     by_call = list(zip(plan, [r for _, r in replies[3:]], strict=True))
-    assert {name for (name, _), r in by_call if not r["isError"]} == TIER0  # every tool ran at least once
+    assert {name for (name, _), r in by_call if not r["isError"]} == ALL  # every tool ran at least once
     for (name, _args), r in by_call:
         if r["isError"]:
             assert tools._CODE.fullmatch(r["content"][0]["text"]), (name, r["content"][0]["text"])
@@ -129,7 +134,7 @@ def test_no_reply_leaks_chat(world):
             assert r["structuredContent"] == json.loads(r["content"][0]["text"])
             tools.check(tools.BY_NAME[name], r["structuredContent"])
     codes = {r["content"][0]["text"] for _, r in by_call if r["isError"]}
-    assert {"invalid_arguments", "unknown_tool", "agent_mode_needs_ollama"} <= codes
+    assert {"invalid_arguments", "unknown_tool", "agent_mode_needs_ollama", "give_phrase_or_emote"} <= codes
     ollama_runs = [r["structuredContent"] for (n, a), r in by_call if a.get("provider") == "ollama" and not r["isError"]]
     assert [(r["exit_code"], r["problem"]) for r in ollama_runs] == [(1, "unreachable")] * 2
 
@@ -156,7 +161,7 @@ def test_the_listed_tools_carry_schemas_and_annotations(world):
         return (await client.list_tools()).tools, (await client.list_prompts()).prompts
 
     listed, prompts = run_session(env, body)
-    assert {t.name for t in listed} == TIER0
+    assert {t.name for t in listed} == ALL
     for t in listed:
         spec = tools.BY_NAME[t.name]
         a = t.annotations
@@ -199,7 +204,7 @@ def test_stdio_smoke_lists_the_tools_and_survives_printing(world, mode):
                 return listed, prompts, status, demo
 
     listed, prompts, status, demo = anyio.run(main)
-    assert {t.name for t in listed.tools} == TIER0
+    assert {t.name for t in listed.tools} == ALL
     assert [p.name for p in prompts.prompts] == ["weekly_check"]
     assert not status.is_error and status.structured_content["store"] == "present"
     assert not demo.is_error and demo.structured_content["ok"] is True

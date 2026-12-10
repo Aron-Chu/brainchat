@@ -11,7 +11,7 @@ import pytest
 from chatbrain import fake, ingest
 from chatbrain.export_format import parse_export
 from chatbrain.page import app as app_mod
-from chatbrain.store import Store
+from chatbrain.store import ACTIVITY_LIFETIME, Store
 from pagekit import (
     NOW, RUNG0_ID, SCHEME, activity_line, build_world, clear_activity, client, label, predict, store_activity,
     stub_model, text,
@@ -19,7 +19,7 @@ from pagekit import (
 
 STATIC = Path(app_mod.__file__).parent / "static"
 NO_COUNTS = "This stream's export has no activity counts."
-EXPIRED_COUNTS = "Activity counts expired 30 days after this stream started."
+EXPIRED_COUNTS = f"Activity counts expired {ACTIVITY_LIFETIME.days} days after this stream started."
 
 
 @pytest.fixture
@@ -151,7 +151,7 @@ def test_glance_counts_expired_first_three(world):
     m = world.new_moments
     n = len(m)
     a = _peaked(world, {m[3]: 81})
-    due = a.started_at + timedelta(days=30)  # the counts expire 30 days after the stream started
+    due = a.started_at + ACTIVITY_LIFETIME  # the counts expire ACTIVITY_LIFETIME after the stream started
     assert due > NOW
     now = [due - timedelta(microseconds=1)]
     c = client(world, clock=lambda: now[0])
@@ -627,10 +627,10 @@ def test_panel_counts_off_shows_q10(world):
     assert _slot(later) == NO_COUNTS and "Labels and counts remain." not in later
     assert re.search(r'<p class="sd-exp">Chat text expired \w{3} \d{1,2}\.</p>', later)
 
-    # expired: the old stream's counts reach their 30 days, before and after the sweep
+    # expired: the old stream's counts reach their ACTIVITY_LIFETIME, before and after the sweep
     a = activity_line(world, world.old, peaks={old: 30})
     assert store_activity(world.store, a) == "written"
-    due = a.started_at + timedelta(days=30)
+    due = a.started_at + ACTIVITY_LIFETIME
     now = [due - timedelta(minutes=1)]
     c = client(world, clock=lambda: now[0])
     assert _slot(c.get(f"/m/{old}?panel=1").text).startswith("30 people chatting in the busiest 10 s")

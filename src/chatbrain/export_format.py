@@ -52,7 +52,7 @@ WINDOW_BEFORE = timedelta(seconds=30)
 WINDOW_LENGTH = timedelta(seconds=120)
 WINDOW_MS = 120_000
 MIN_MESSAGE_AGE = timedelta(hours=1)
-MAX_TEXT_LIFETIME = timedelta(days=14)
+MAX_TEXT_LIFETIME = timedelta(days=60)  # chat text lives this long after its stream ended (owner, 9 Dec 2026; was 14)
 ACTIVITY_BIN = timedelta(seconds=10)
 ACTIVITY_BIN_S = 10
 MAX_ACTIVITY_BINS = 17_280  # 48 h of 10 s bins
@@ -485,7 +485,7 @@ def _window(raw: Any, exported_at: datetime, where: str) -> Window:
     if text_expires_at <= end_at:
         raise ExportRejected(f"{where}.text_expires_at: must be after end_at")
     if text_expires_at > exported_at + MAX_TEXT_LIFETIME:
-        raise ExportRejected(f"{where}.text_expires_at: more than 14 days after exported_at")
+        raise ExportRejected(f"{where}.text_expires_at: more than {MAX_TEXT_LIFETIME.days} days after exported_at")
 
     newest_allowed = exported_at - MIN_MESSAGE_AGE
     messages: list[Message] = []

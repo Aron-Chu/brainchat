@@ -9,7 +9,7 @@ Either way ``check`` re-checks every key and value in Python and fails closed:
 - every value comes from the label scheme, the store (channels held, emote names held) or a
   fixed list here; anything else is dropped as an "ignored: …" chip;
 - ``limit`` is clamped to 1–20 and ``min_posters`` to 1–10000;
-- per-intent rules: ``emote_meaning`` needs exactly one emote, ``count`` by channel needs two
+- per-intent rules: ``first_mention`` and ``search_chat`` need a ``phrase``, ``emote_meaning`` needs exactly one emote, ``count`` by channel needs two
   channels, ``top_moments`` sorts only by a count, ``trend`` groups by day or stream;
 - a query it can't use becomes ``cant_answer`` with no reason and three runnable suggestions.
   There is no retry.
@@ -38,8 +38,9 @@ KEYS = (
 )  # fmt: skip
 INTENTS = (
     "find_moments", "top_moments", "moment_detail", "explain_answer", "count", "trend", "emote_meaning",
-    "top_emotes", "cant_answer",
+    "top_emotes", "first_mention", "search_chat", "cant_answer",
 )  # fmt: skip
+TEXT_INTENTS = ("first_mention", "search_chat")  # answered from the text index; they need ``phrase``
 FOLLOW_UPS = ("new", "refine", "about_result")
 QUESTION_KEY = {"doing": "doing", "aimed_at": "aimed", "feeling": "feels", "tone": "tone"}  # scheme -> query
 KEY_QUESTION = {v: k for k, v in QUESTION_KEY.items()}
@@ -54,6 +55,7 @@ BY = ("value", "channel", "stream", "period", "day")
 TREND_BY = ("day", "stream")
 REASONS = (
     "identity", "traits", "single_message", "as_streamer", "outbound", "off_topic", "on_stream", "unresolved_ref",
+    "streamer_said", "line_count",
 )  # fmt: skip
 LIMIT_DEFAULT, LIMIT_MIN, LIMIT_MAX = 5, 1, 20
 POSTERS_MAX = 10000
@@ -346,6 +348,8 @@ def check(
             ign.append("time:last_stream")
             q["time"] = "14d"
     if intent == "cant_answer" and q["reason"] is None:
+        return _unusable(h, ign, codes)
+    if intent in TEXT_INTENTS and not q["phrase"]:
         return _unusable(h, ign, codes)
     return out
 

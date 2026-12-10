@@ -154,17 +154,17 @@ def _win(window_id, texts=None, *, expires=EXPIRES, start=START) -> Window:
     )
 
 
-def _import(store, folder: Path, *windows, now=NOW, exported_at=NOW) -> None:
+def _import(store, folder: Path, *windows, now=NOW, exported_at=NOW, source="vod") -> None:
     src = folder / "inbox" / "e.json"
     src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_bytes(dump_export(Export(EXPORT_FORMAT, exported_at, "vod", tuple(windows))))
+    src.write_bytes(dump_export(Export(EXPORT_FORMAT, exported_at, source, tuple(windows))))
     ingest.import_export(store, src, folder / "imported", now)
 
 
-def _store(tmp_path, *windows, exported_at=NOW) -> Store:
+def _store(tmp_path, *windows, exported_at=NOW, source="vod") -> Store:
     tmp_path.mkdir(parents=True, exist_ok=True)
     store = Store(tmp_path / "cb.db")
-    _import(store, tmp_path, *windows, now=exported_at, exported_at=exported_at)
+    _import(store, tmp_path, *windows, now=exported_at, exported_at=exported_at, source=source)
     return store
 
 
@@ -611,12 +611,20 @@ def test_version_endpoint_failures_refuse():
 def test_stale_deletion_check_blocks_run(tmp_path):
     old = NOW - timedelta(days=8)
     w = _win("fake1-w1100", start=old - timedelta(days=1), expires=NOW + timedelta(days=1))
-    store = _store(tmp_path, w, exported_at=old)  # export coverage is 8 days old, no check since
+    store = _store(tmp_path, w, exported_at=old, source="live")  # export coverage is 8 days old, no check since
     _assign(store, "suggested", w.window_id)
     fo = FakeOllama()
     with pytest.raises(ingest.StaleDeletionCheck):
         _run(store, fo)
     assert fo.requests == [] and _rows(store) == []  # refused before Ollama is even asked its version
+
+
+def test_a_vod_read_once_is_not_stale_after_7_days(tmp_path):
+    """Owner, 9 Dec 2026: broadcasts are read once, so a VOD window read 8 days ago still passes the gate."""
+    old = NOW - timedelta(days=8)
+    w = _win("fake1-w1100", start=old - timedelta(days=1), expires=NOW + timedelta(days=1))
+    store = _store(tmp_path, w, exported_at=old)
+    ingest.require_fresh_deletion_check(store, NOW)
 
 
 # --- totals ---------------------------------------------------------------------------------------------
@@ -637,7 +645,7 @@ def _cli(capsys, data: Path, *args: str) -> tuple[int, str]:
     return code, out.out + out.err
 
 
-def _cli_store(tmp_path, *, exported_days_ago: float = 0) -> tuple[Path, list[str]]:
+def _cli_store(tmp_path, *, exported_days_ago: float = 0, source: str = "vod") -> tuple[Path, list[str]]:
     data = tmp_path / "data"
     paths.data_dir({paths.ENV_VAR: str(data)})
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -646,7 +654,7 @@ def _cli_store(tmp_path, *, exported_days_ago: float = 0) -> tuple[Path, list[st
     ids = ["fake1-w1300", "fake1-w1301", "fake1-w1302"]
     windows = [_win(i, start=start, expires=exported + timedelta(days=14)) for i in ids]
     with Store(data / cli.DB_NAME) as store:
-        _import(store, tmp_path, *windows, now=now, exported_at=exported)
+        _import(store, tmp_path, *windows, now=now, exported_at=exported, source=source)
         _assign(store, "suggested", *ids[:2])
         _assign(store, "blind", ids[2])
     return data, ids
@@ -672,7 +680,7 @@ def test_suggest_command_prints_counts_only(tmp_path, capsys, monkeypatch):
 
 
 def test_suggest_command_refusals(tmp_path, capsys, monkeypatch):
-    data, _ = _cli_store(tmp_path, exported_days_ago=8)
+    data, _ = _cli_store(tmp_path, exported_days_ago=8, source="live")
     fo = FakeOllama()
     monkeypatch.setattr(cli, "_ollama_client", fo.client)
     code, out = _cli(capsys, data, "suggest", "--limit", "5")

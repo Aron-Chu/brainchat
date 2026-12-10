@@ -13,6 +13,7 @@ from chatbrain import fake, paths
 from chatbrain.export_format import StreamActivity, dump_export, parse_export
 from chatbrain.page import activity as activity_mod
 from chatbrain.page import app as app_mod
+from chatbrain.store import ACTIVITY_LIFETIME
 from pagekit import (
     NOW, RUNG0_ID, RUNG1_ID, SCHEME, activity_line, build_world, clear_activity, client, counts, label,
     label_rows, predict, report, store_activity, stub_model, text,
@@ -401,7 +402,7 @@ def test_no_text_past_expiry(world):
 # --- the glance (Task 3) ------------------------------------------------------------------------------
 
 NO_COUNTS = "This stream's export has no activity counts."
-EXPIRED_COUNTS = "Activity counts expired 30 days after this stream started."
+EXPIRED_COUNTS = f"Activity counts expired {ACTIVITY_LIFETIME.days} days after this stream started."
 
 
 def _lane(page: str) -> list[SimpleNamespace]:
@@ -513,7 +514,7 @@ def test_home_with_expired_activity_uses_q10_copy(tmp_path):
     world = build_world(tmp_path / "q10")
     clear_activity(world.store)
     src = next(s for s in world.export.streams if s.stream_id == world.new)
-    early = src.started_at - (NOW - timedelta(days=29, hours=12))  # the counts expire at NOW + 12 h
+    early = src.started_at - (NOW - ACTIVITY_LIFETIME + timedelta(hours=12))  # the counts expire at NOW + 12 h
     a = activity_line(world, world.new, peaks={world.new_moments[0]: 81}, shift=early)
     assert store_activity(world.store, a) == "written"
     now = [NOW]
@@ -533,11 +534,11 @@ def test_home_with_expired_activity_uses_q10_copy(tmp_path):
     _assert_expired_glance(c.get(f"/?stream={world.new}").text, world)
     world.store.close()
 
-    # 3. an import that met counts already past their 30 days records the expired state (E1)
+    # 3. an import that met counts already past their ACTIVITY_LIFETIME records the expired state (E1)
     raw = fake.make_export(3, 12, 16, NOW, channels=1)
     export = parse_export(raw)
     new = max(export.streams, key=lambda s: s.ended_at).stream_id
-    late = timedelta(days=30)
+    late = ACTIVITY_LIFETIME
     streams = tuple(
         dataclasses.replace(s, started_at=s.started_at - late, ended_at=s.ended_at - late) if s.stream_id == new else s
         for s in export.streams
@@ -557,8 +558,8 @@ def test_usual_excludes_expired_siblings(world):
     new = activity_line(world, world.new, peaks={m[0]: 81})
     assert store_activity(world.store, new) == "written"
     # the old stream: three times as many bins of 50, so counting it would move the median to 50;
-    # its counts started 29.5 days before NOW, so they expire at NOW + 12 h
-    start = NOW - timedelta(days=29, hours=12)
+    # its counts started ACTIVITY_LIFETIME - 12 h before NOW, so they expire at NOW + 12 h
+    start = NOW - ACTIVITY_LIFETIME + timedelta(hours=12)
     bins = 3 * len(new.chatters)
     old = StreamActivity(
         stream_id=world.old, channel=new.channel, started_at=start, ended_at=start + timedelta(seconds=10 * bins),
@@ -732,7 +733,7 @@ def test_peek_expired_stream_shows_no_peak(world):
     clear_activity(world.store)
     a = activity_line(world, world.new, peaks={m[0]: 81})
     assert store_activity(world.store, a) == "written"
-    deadline = a.started_at + timedelta(days=30)
+    deadline = a.started_at + ACTIVITY_LIFETIME
     before = deadline - timedelta(minutes=1)
     now = [before]
     c = client(world, clock=lambda: now[0])

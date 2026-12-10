@@ -206,9 +206,9 @@ def test_export_refuses_too_new_and_too_old_vods() -> None:
     with pytest.raises(vod_export.VodExportError, match="1 hour"):
         vod_export.export_vod("999000111", now=now, transport=t_new, emote_transport=_empty_emote_transport())
 
-    # Ended 15 days ago (> 14d text lifetime)
-    t_old = _mock_twitch_transport(started_at=now - timedelta(days=15, hours=1), duration_s=600, edges=edges)
-    with pytest.raises(vod_export.VodExportError, match="14 days"):
+    # Ended 61 days ago (> 60d text lifetime)
+    t_old = _mock_twitch_transport(started_at=now - timedelta(days=61, hours=1), duration_s=600, edges=edges)
+    with pytest.raises(vod_export.VodExportError, match="60 days"):
         vod_export.export_vod("999000111", now=now, transport=t_old, emote_transport=_empty_emote_transport())
 
 
@@ -640,7 +640,7 @@ def test_gql_retries_transient_errors_and_flags_comment_cap() -> None:
         ("shape_comments_nodes", "unexpected response shape"),
         ("shape_comments_page2", "unexpected response shape"),
         ("too_new", "less than 1 hour ago"),
-        ("too_old", "more than 14 days ago"),
+        ("too_old", "more than 60 days ago"),
         ("halfway_drop", "request failed"),
         ("halfway_stalled_cursor", "stopped halfway"),
     ],
@@ -660,8 +660,8 @@ def test_export_vod_live_fetch_failures_print_one_plain_line_no_chat_no_partial_
         started_at = now - timedelta(minutes=40)
         duration_s = 1200  # ended 20 min ago (< 1 h)
     elif case == "too_old":
-        started_at = now - timedelta(days=16)
-        duration_s = 1200  # ended > 14 days ago
+        started_at = now - timedelta(days=62)
+        duration_s = 1200  # ended > 60 days ago
     else:
         started_at = now - timedelta(hours=3)
         duration_s = 1200
@@ -1086,8 +1086,11 @@ def test_export_vod_of_a_long_vod_writes_what_one_fetch_writes(monkeypatch: pyte
     assert export() == in_parts and starts == [0]
 
 
-def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
-    """full_chat=True tiles all active 2-minute intervals outside Moments with zero overlap or identity leaks."""
+def test_export_vod_full_chat_keeps_every_line_once() -> None:
+    """full_chat=True tiles all chat outside Moments: every line in exactly one window, no identity leaks.
+
+    Windows may overlap since 9 Dec 2026 (a gap's last window ends where the gap ends); a line
+    belongs to the first window that covers it, so none is in two."""
     now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
     started = now - timedelta(hours=3)
     meta = vod_export.VodMeta(
@@ -1110,10 +1113,9 @@ def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
     res = vod_export.build_vod_export(meta, comments, now=now, max_moments=2, full_chat=True)
     exp = export_format.parse_export(res.payload)
     assert res.moments >= 1 and res.ordinary >= 4
-    # Verify strictly non-overlapping windows and zero duplicate message IDs
-    spans = sorted((w.start_at, w.end_at) for w in exp.windows)
-    for (_s1, e1), (s2, _e2) in zip(spans, spans[1:]):
-        assert e1 <= s2
+    # every line is kept, each in one window only (sent_at tells the made-up lines apart)
+    sent = sorted(w.start_at + timedelta(milliseconds=m.rel_ms) for w in exp.windows for m in w.messages)
+    assert sent == sorted(started + timedelta(milliseconds=c.offset_ms) for c in comments)
     # Each window numbers its own messages m01, m02, ...: no Twitch comment ID reaches the file
     for w in exp.windows:
         width = len(str(len(w.messages)))
@@ -1457,7 +1459,7 @@ def test_overlapping_windows_share_no_message_and_number_their_own(monkeypatch: 
     monkeypatch.setattr(vod_export, "detect_moments", lambda *a, **k: [185, 215])
     monkeypatch.setattr(vod_export, "pick_ordinary", lambda *a, **k: [245])
 
-    res = vod_export.build_vod_export(meta, comments, now=now)
+    res = vod_export.build_vod_export(meta, comments, now=now, full_chat=False)  # only the Moments and the one ordinary window
     exp = export_format.parse_export(res.payload)
     a, b, c = exp.windows
     assert (a.anchor_kind, b.anchor_kind, c.anchor_kind) == ("moment", "moment", "ordinary")

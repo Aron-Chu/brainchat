@@ -11,7 +11,7 @@ import pytest
 
 from chatbrain import fake
 from chatbrain.page import app as app_mod
-from chatbrain.store import Store
+from chatbrain.store import ACTIVITY_LIFETIME, Store
 from pagekit import (
     NOW, RUNG0_ID, activity_line, build_world, clear_activity, client, label, predict, store_activity, stub_model,
     text,
@@ -23,7 +23,7 @@ ORIGIN = {"origin": f"http://{app_mod.HOST}:{app_mod.PORT}"}
 # the copy table, verbatim
 CAPTION = "Height: people chatting per 10 s"
 NO_COUNTS = "This stream's export has no activity counts."
-EXPIRED_COUNTS = "Activity counts expired 30 days after this stream started."
+EXPIRED_COUNTS = f"Activity counts expired {ACTIVITY_LIFETIME.days} days after this stream started."
 NOT_SURE = "Not sure what chat was doing"
 NOT_SURE_LINE = "BrainChat isn't sure here, so it makes no guess."
 WHEN = "When chat reacted. The screen moment is usually 3–8 s earlier."
@@ -260,8 +260,8 @@ def test_accept_text_and_counts_expired(world):
     n = len(old)
     later = NOW + timedelta(days=5)
     src = next(s for s in world.export.streams if s.stream_id == world.old)
-    due = later + timedelta(hours=1)  # the counts' 30 days end an hour after the text has gone
-    _settle(world, {old[0]: 30}, stream=world.old, shift=src.started_at + timedelta(days=30) - due)
+    due = later + timedelta(hours=1)  # the counts' ACTIVITY_LIFETIME ends an hour after the text has gone
+    _settle(world, {old[0]: 30}, stream=world.old, shift=src.started_at + ACTIVITY_LIFETIME - due)
     now = [later]
     c = client(world, clock=lambda: now[0])
     day = app_mod.day(world.store.window(old[0]).text_expires_at)
@@ -279,7 +279,7 @@ def test_accept_text_and_counts_expired(world):
         assert f'<p class="sd-exp">Chat text expired {day}.</p>' in _said(panel)
         assert "Labels and counts remain." not in panel
 
-    now[0] = due  # before the sweep: the counts are past their 30 days, the row is still stored
+    now[0] = due  # before the sweep: the counts are past their ACTIVITY_LIFETIME, the row is still stored
     assert world.store.conn.execute("SELECT COUNT(*) FROM stream_activity WHERE stream_id = ?", (world.old,)).fetchone()[0] == 1
     gone(c)
     after = client(world, now=due + timedelta(hours=1))  # page start sweeps the counts
@@ -292,9 +292,9 @@ def test_accept_counts_expired_before_and_after_the_sweep(world):
     n = len(m)
     src = next(s for s in world.export.streams if s.stream_id == world.new)
     due = NOW + timedelta(hours=1)  # the text is kept well past it
-    shift = src.started_at + timedelta(days=30) - due
+    shift = src.started_at + ACTIVITY_LIFETIME - due
     a = _settle(world, {m[3]: 81}, shift=shift)
-    assert a.started_at + timedelta(days=30) == due
+    assert a.started_at + ACTIVITY_LIFETIME == due
     truth = fake.truth(world.raw)
     stub_model(world.store, world.models, RUNG0_ID, 0)
     for w in m:

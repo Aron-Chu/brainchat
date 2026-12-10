@@ -86,7 +86,7 @@ These formats cross the line:
 | `start_at` | time | exactly `anchor_at − 30 s` |
 | `end_at` | time | exactly `start_at + 120 s` (so `anchor_at + 90 s`) |
 | `language` | string | the stream's language code, like `en`. The PC imports only `en` and counts the rest as skipped |
-| `text_expires_at` | time | when the PC must delete this window's text: the stream's end + 14 days (`vod`), or the earliest `synced_at` in the window + 14 days (`live`). Must be after `end_at` and no later than `exported_at + 14 days` |
+| `text_expires_at` | time | when the PC must delete this window's text: the stream's end + 60 days (`vod`; 14 before the owner's decision of 9 Dec 2026), or what the server sets for `live` (the earliest `synced_at` in the window + its own lifetime). Must be after `end_at` and no later than `exported_at + 60 days` (14 before 9 Dec 2026) |
 | `messages` | array | the window's messages; may be empty. No `message_id` twice in one window |
 
 Ordinary windows are a random minute from the same streams as the Moments, at
@@ -228,7 +228,7 @@ never failing it. `--no-clips` skips the lookup and writes `/2`. An offline expo
 On import, only a `/3` or `/4` that is the newest export of its stream (the same rule as its
 activity counts) replaces the stream's stored clip titles; a `/2` leaves them alone,
 so an offline re-export never wipes them. Titles are viewer text, so they keep chat
-text's limit: they expire 14 days after `ended_at`, or with the stream's counts if
+text's limit: they expire 60 days after `ended_at` (14 before 9 Dec 2026), or with the stream's counts if
 those go first, and a stream whose counts expired keeps none.
 
 ## Emote counts per 10 s (format /4)
@@ -264,7 +264,8 @@ lookup too). `--no-clips` and an offline export (`--from-json`) still write `/2`
 neither clips nor emote counts: a `/4` with no clips would wipe the stream's stored clips.
 
 On import, a `/4` that is the newest export of its stream stores its emote counts with the
-activity counts, and they expire with them (30 days after the stream's start). A newer
+activity counts, and they expire with them (62 days after the stream's start since 9 Dec 2026,
+so a stream stays usable as long as its text; 30 before). A newer
 `/2` or `/3` keeps the stored emote counts only while its `chatters` are the same, since
 they were checked against those; otherwise they go.
 
@@ -355,7 +356,7 @@ The PC refuses the whole file when:
 4. a time is not RFC 3339 with an explicit offset (a naive time);
 5. `source`, `anchor_kind`, `channel`, `language` or an ID breaks its rule;
 6. `end_at − start_at` is not exactly 120 s, or `anchor_at − start_at` is not exactly 30 s;
-7. `text_expires_at` is not after `end_at`, or is more than 14 days after `exported_at`;
+7. `text_expires_at` is not after `end_at`, or is more than 60 days after `exported_at` (14 before 9 Dec 2026);
 8. a `speaker` is not `s<N>`;
 9. a mention is not `@s<N>` for a speaker with a message in the window, or `@user`;
 10. `rel_ms` is not an integer in `[0, 120000)`;

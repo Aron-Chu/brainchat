@@ -56,7 +56,7 @@ to private design notes that are not part of this repo.
 3. Put export files and deletion-check files in `<data>/inbox/`, then:
 
    ```
-   uv run chatbrain export-vod <VOD_ID_OR_URL> [--out PATH | --import] [--no-third-party-emotes]
+   uv run chatbrain export-vod <VOD_ID_OR_URL> [--out PATH | --import] [--no-full-chat] [--no-third-party-emotes]
    uv run chatbrain export-vod --from-json <VOD.json> [--out PATH | --import]
    uv run chatbrain import        # imports every export in the inbox, then deletes it
    uv run chatbrain window-list   # writes <data>/window-list.json for the server's check script
@@ -75,7 +75,13 @@ to private design notes that are not part of this repo.
    writing. A `/4` file also carries the VOD's viewer clip titles (title, offset and view
    count only, every `@mention` as `@user`), which Ask's stream overview shows, and its
    emote counts per 10 s (how many people used an emote, and the emote most of them used),
-   which Studio's stream graph draws. A `/2` file carries neither. Every command runs expiry
+   which Studio's stream graph draws. A `/2` file carries neither. Since 9 Dec 2026 it keeps
+   every line by default (the stretches between Moments as ordinary 2-minute windows), so Ask
+   can find a word anywhere in kept chat; `--no-full-chat` keeps only the text around
+   Moments. Chat text lives 60 days after its stream ended (the owner's decision, 9 Dec
+   2026; it was 14), and `export-vod` refuses a VOD that ended longer ago than that. A VOD
+   is read once; `export-vod VOD --import` again reads it again by hand and drops the lines
+   Twitch no longer has. Every command runs expiry
    first and prints counts and status only. `--data-dir PATH` overrides `CHATBRAIN_DATA`
    for one run; `expire --now ISO` sets the clock for checks on made-up data.
 
@@ -94,7 +100,7 @@ to private design notes that are not part of this repo.
    `watch run` by hand or hourly:
 
    ```
-   uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat]
+   uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat] [--history | --no-history]
    uv run chatbrain watch add --from-streampulse [--top 50]
    uv run chatbrain watch run [--max-vods 30] [--fetch-workers 1] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
    uv run chatbrain watch list
@@ -104,12 +110,16 @@ to private design notes that are not part of this repo.
    `--from-streampulse` adds the live channels with the most viewers on StreamPulse right
    now (one read of its public hub: names and viewer counts only). Run it again later to add
    that moment's top channels. Chat never comes from StreamPulse: every channel's chat comes
-   from Twitch's VOD replay. `--full-chat` imports a channel's streams with every line, not
-   only the text around Moments; `--no-full-chat` switches it back, and the extra text goes
-   at each stream's next re-check.
+   from Twitch's VOD replay. A channel's streams are imported with every line (the default
+   since 9 Dec 2026); `--no-full-chat` switches a channel to only the text around Moments
+   for streams imported from then on, and `--full-chat` switches it back. `--history` makes
+   runs look back 60 days (as long as chat text is kept) for that channel's broadcasts not
+   read yet, instead of 14; it is off by default, because the first run after it loads every
+   line of each of those broadcasts and asks about their Moments. `--no-history` switches it
+   back. `watch list` shows both settings per channel.
 
-   Each run fetches again every stream last checked over 5 days ago (dropping what Twitch
-   deleted since) and imports each stream that ended over 1 hour and under 14 days ago, up to
+   Each run imports each stream that ended over 1 hour and under 14 days ago (60 for a
+   channel with `--history`), up to
    `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once
    (1 by default: Twitch caps how fast one machine reads chat, about 100,000 lines in 5
    minutes, and answers a burst with empty pages), ahead of the one being imported. An empty
@@ -117,7 +127,11 @@ to private design notes that are not part of this repo.
    chat counts as failed and is fetched again next run, not marked done. As each stream is imported it asks ModelGateway about that stream's `--top-moments`
    strongest Moments (the most people posting). Then it asks about the rest, newest stream
    first, while calls last, keeping `--top-moments` calls per watched channel of the day's
-   `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on. It
+   `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on.
+   It looks at each channel's newest 50 past broadcasts (one request per channel), so a
+   history channel with more than 50 in 60 days has its oldest ones out of reach. A stream is read once (the owner's decision,
+   9 Dec 2026): runs no longer fetch streams again every 5 days, so a line a moderator
+   deletes after that read stays until the text expires. It
    prints counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
    `watch list` shows each run's result.
 
@@ -216,9 +230,10 @@ to private design notes that are not part of this repo.
    the Moment shows "N people chatting at the peak · X× the usual pace". The line draws,
    then the chips rise; with reduced motion everything shows at once. An export without
    counts (such as `/1`) shows "This stream's export has no activity counts." Activity
-   counts expire 30 days after the stream started (UTC): the expiry run deletes the counts
-   and keeps a marker, so the line stays gone and shows "Activity counts expired 30 days
-   after this stream started." Without counts, the rows show posters joining instead.
+   counts expire 62 days after the stream started (UTC; 30 before 9 Dec 2026), so a stream
+   stays usable as long as its text: the expiry run deletes the counts and keeps a marker,
+   so the line stays gone and shows that the activity counts expired. Without counts, the
+   rows show posters joining instead.
 
    Keys: J / K open the next and previous Moment; the arrow keys move between rows (one
    tab stop); Enter opens a row; F fixes the first answer; Esc closes Fix, then the

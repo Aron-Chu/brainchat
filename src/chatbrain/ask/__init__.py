@@ -108,7 +108,7 @@ def ask_expires(page: Any, ids: list[str], created: Any, now: Any | None = None,
             out = min(out, w.expires)
     phrase = (query or {}).get("phrase")
     if phrase:
-        out = min(out, _phrase_expires(page, phrase, now, out))
+        out = min(out, _phrase_expires(page, phrase, now, out, (query or {}).get("intent")))
     return out
 
 
@@ -119,15 +119,21 @@ _PHRASE_EXPIRES = (
 _TEXT_EXPIRES = "SELECT MIN(text_expires_at) FROM windows WHERE text_state = 'present' AND text_expires_at > ?"
 
 
-def _phrase_expires(page: Any, phrase: str, now: Any, default: Any) -> Any:
+def _phrase_expires(page: Any, phrase: str, now: Any, default: Any, intent: str | None = None) -> Any:
     """The earliest text expiry among windows whose kept text holds ``phrase`` (``default`` if none).
 
-    Read like an answer (B14). If that read is too slow or refused, the earliest text expiry of any
+    A text answer (``first_mention``, ``search_chat``) finds its lines through the text index, so the
+    same index finds the windows here; any other phrase is read as a substring. Read like an answer (B14). If that read is too slow or refused, the earliest text expiry of any
     window with text is used instead: sooner, never later, than the phrase's own."""
     now_s = iso(now)
     with sql_mod.readonly(page.store.path) as ro:
         try:
-            row = ro.one(_PHRASE_EXPIRES, [now_s, sql_mod.like_pattern(phrase)])
+            match = sql_mod.text_match(intent, phrase) if intent in q_mod.TEXT_INTENTS else None
+            if match is not None:
+                found = sql_mod.matched_text_expires(ro, match, now)
+                row = (found,)
+            else:
+                row = ro.one(_PHRASE_EXPIRES, [now_s, sql_mod.like_pattern(phrase)])
         except (sql_mod.TooSlow, sql_mod.Denied):
             try:
                 row = ro.one(_TEXT_EXPIRES, [now_s])

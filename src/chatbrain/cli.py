@@ -426,8 +426,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--full-chat",
-        action="store_true",
-        help="tile all active 2-minute intervals outside Moments as ordinary windows for full-stream chat search",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep every line: tile the 2-minute stretches outside Moments as ordinary windows (the default"
+        " since 9 Dec 2026); --no-full-chat keeps only the text around Moments",
     )
     p.add_argument(
         "--no-clips",
@@ -487,7 +489,8 @@ def _parser() -> argparse.ArgumentParser:
         " Moments and sends picks (hourly from scripts/schedule-watch.ps1)",
     )
     wsub = p.add_subparsers(dest="action", required=True, metavar="ACTION")
-    w = wsub.add_parser("add", help="follow these channels (their streams from the last 14 days load on the next runs)")
+    w = wsub.add_parser("add", help=f"follow these channels (their streams from the last {watch.LOOK_BACK.days} days,"
+                        f" or {MAX_TEXT_LIFETIME.days} with --history, load on the next runs)")
     w.add_argument("channels", nargs="*", metavar="CHANNEL")
     w.add_argument(
         "--from-streampulse", action="store_true",
@@ -500,8 +503,15 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     w.add_argument(
         "--full-chat", action=argparse.BooleanOptionalAction, default=None,
-        help="import these channels' streams with every line, not only the text around Moments;"
-        " --no-full-chat switches it off (the extra text goes at each stream's next re-check)",
+        help="import these channels' streams with every line (the default since 9 Dec 2026);"
+        " --no-full-chat keeps only the text around Moments for streams imported from then on",
+    )  # fmt: skip
+    w.add_argument(
+        "--history", action=argparse.BooleanOptionalAction, default=None,
+        help=f"look back {MAX_TEXT_LIFETIME.days} days (as long as chat text is kept) for these channels'"
+        f" broadcasts not read yet, instead of {watch.LOOK_BACK.days}; --no-history goes back to"
+        f" {watch.LOOK_BACK.days}. Off by default: the first run after it loads every line of each of"
+        " those broadcasts and asks about their Moments",
     )  # fmt: skip
     w = wsub.add_parser("remove", help="stop following these channels (their imported chat stays until it expires)")
     w.add_argument("channels", nargs="+", metavar="CHANNEL")
@@ -906,7 +916,7 @@ def _deletions(store: Store, data: Path, now: datetime, args: argparse.Namespace
     for line in r.refused:
         print(f"refused, left in place: {line}")
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
         print("deletion check: fresh")
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
@@ -1002,7 +1012,7 @@ def _ls_push(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         if _ls_blocked(_run_expiry(store, data, now, args.ls, show_held=False)):
             return 1
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
         return 1
@@ -1132,7 +1142,7 @@ def _train(store: Store, data: Path, now: datetime, args: argparse.Namespace) ->
         print(f"applied deletion checks: {len(changed)} window(s) changed")
         _run_expiry(store, data, now, args.ls, show_held=False)  # deletes word-model files and Label Studio tasks they reach (C5)
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
         return 1
@@ -1289,7 +1299,8 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
     print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
-        print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
+        print(f"export-vod: WARNING comment cap reached: {res.comments_read:,} line(s) read, the stream's later chat"
+              " was not read (export-vod's cap, vod_export.MAX_COMMENTS)")  # fmt: skip
     return 0
 
 
@@ -1306,7 +1317,7 @@ def _fetch_vod(now: datetime, args: argparse.Namespace) -> vod_export.VodExportR
         transport=_twitch_transport(),
         third_party_emotes=(False if args.no_third_party_emotes else None),
         emote_transport=_emote_transport(),
-        full_chat=bool(getattr(args, "full_chat", False)),
+        full_chat=bool(getattr(args, "full_chat", True)),
         viewer_clips=not getattr(args, "no_clips", False),
     )
 
@@ -1351,7 +1362,8 @@ def _export_vod(
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
     print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
-        print(f"export-vod: WARNING comment cap reached ({res.comments_read}); later stream activity may be incomplete")
+        print(f"export-vod: WARNING comment cap reached: {res.comments_read:,} line(s) read, the stream's later chat"
+              " was not read (export-vod's cap, vod_export.MAX_COMMENTS)")  # fmt: skip
     if report is not None:
         report.update(channel=res.channel, comments=res.comments_read, truncated=res.truncated, moments=res.moments)
     if args.do_import:
@@ -1543,7 +1555,7 @@ def _scale_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         if rep["skipped"]:
             notes.append(f"{rep['skipped']} skipped (language or expiry)")
         if rep["truncated"]:
-            notes.append("comment cap reached")
+            notes.append(f"comment cap reached at {int(rep['comments']):,} line(s), later chat not read")  # type: ignore[call-overload]
         note = f"; {', '.join(notes)}" if notes else ""
         print(f"{head} ({rep['channel']}): {int(rep['comments']):,} comments in {_dur(took)},"  # type: ignore[call-overload]
               f" {rep['moments']} Moment(s), {rep['added']} window(s) added{note}")  # fmt: skip
@@ -1717,9 +1729,9 @@ def _calls(gw: gateway.GatewayNarrator) -> int:
     return sum(m["ok"] + sum(m["failed"].values()) for m in gw.stats_summary()["models"].values())
 
 
-def _export_ns(args: argparse.Namespace, vod_id: str, full_chat: bool = False) -> argparse.Namespace:
-    """The namespace of ``export-vod VOD --import [--full-chat]``."""
-    ns = _parser().parse_args(["export-vod", vod_id, "--import", *(["--full-chat"] if full_chat else [])])
+def _export_ns(args: argparse.Namespace, vod_id: str, full_chat: bool = True) -> argparse.Namespace:
+    """The namespace of ``export-vod VOD --import --full-chat`` (or ``--no-full-chat``)."""
+    ns = _parser().parse_args(["export-vod", vod_id, "--import", "--full-chat" if full_chat else "--no-full-chat"])
     ns.ls = args.ls
     return ns
 
@@ -1729,7 +1741,7 @@ Ahead = tuple[argparse.Namespace, Fetched, float]  # _prefetch's item: namespace
 
 def _quiet_import(
     store: Store, data: Path, now: datetime, args: argparse.Namespace, vod_id: str, *,
-    full_chat: bool = False, ahead: Ahead | None = None,
+    full_chat: bool = True, ahead: Ahead | None = None,
 ) -> tuple[int, dict[str, object], float, str]:  # fmt: skip
     """``export-vod VOD --import`` with its lines held back; ``ahead`` is ``_prefetch``'s item.
 
@@ -1782,7 +1794,8 @@ def _prefetch(args: argparse.Namespace, now: datetime, items: list[tuple[str, bo
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-WATCH_RECENT = 20  # past broadcasts looked up per channel and run: more than 14 days of daily streams
+WATCH_RECENT = 50  # past broadcasts looked up per channel and run, in one request (Twitch's most per page):
+# a history channel's 60 days for up to 50 broadcasts in that time; a busier channel's older ones are out of reach
 WATCH_MAX_VODS = 30  # --max-vods's default
 WATCH_FETCH_WORKERS = 1  # --fetch-workers's default: Twitch caps chat reads per machine, so more draws push-back
 WATCH_FETCH_WORKERS_MAX = 8
@@ -1791,7 +1804,6 @@ WATCH_FROM_STREAMPULSE_TOP = 50  # watch add --from-streampulse --top's default
 WATCH_LOOKUP_WORKERS = 4  # watch add: channels looked up on Twitch at once
 WATCH_MAX_CALLS = 300  # --max-calls's default for one run
 WATCH_DAILY_CALLS = 1000  # --daily-calls's default, over every run in 24 hours
-WATCH_RECHECK_AFTER = timedelta(days=5)  # fetch a stream again before the freshness gate's 7 days end
 
 
 def _watch(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
@@ -1831,6 +1843,9 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
     if args.full_chat is not None and not names:
         print("watch: --full-chat is for channels you name, not for StreamPulse's list")
         return 2
+    if args.history is not None and not names:
+        print("watch: --history is for channels you name, not for StreamPulse's list")
+        return 2
     named = list(dict.fromkeys(names))
     code = 0
     picked: list[str] = []  # StreamPulse's top channels, less those named
@@ -1854,10 +1869,12 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
         except vod_export.VodExportError as exc:
             return exc
 
-    def to_load(listed: list[vod_export.ChannelVod]) -> int:
+    def to_load(listed: list[vod_export.ChannelVod], back: timedelta) -> int:
+        known = watch.vods(store)  # a stream read before is not read again (owner, 9 Dec 2026)
         return sum(
             1 for v in listed
-            if v.ended_at is not None and now - MAX_TEXT_LIFETIME < v.ended_at <= now - MIN_MESSAGE_AGE
+            if v.ended_at is not None and now - back < v.ended_at <= now - MIN_MESSAGE_AGE
+            and (v.vod_id not in known or known[v.vod_id].state == "failed")
         )  # fmt: skip
 
     with ThreadPoolExecutor(max_workers=WATCH_LOOKUP_WORKERS, thread_name_prefix="watch-lookup") as pool:
@@ -1872,9 +1889,14 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
         if isinstance(listed, vod_export.VodExportError):
             print(f"watch: could not look {name} up on Twitch ({listed}); adding it anyway")
         new = watch.add_channel(store, name, now)
+        if args.history is not None:
+            watch.set_history(store, name, args.history)
+        back = watch.look_back(name, watch.history_channels(store))
         line = f"watch: {name} {'added' if new else 'was already followed'}"
         if isinstance(listed, list):
-            line += f"; {to_load(listed)} past broadcast(s) from the last 14 days load on the next run"
+            line += f"; {to_load(listed, back)} past broadcast(s) from the last {back.days} days load on the next run"
+        if args.history is not None:
+            line += f"; history {'on' if args.history else 'off'}: runs look back {back.days} days"
         if args.full_chat is not None:
             watch.set_full_chat(store, name, args.full_chat)
             line += f"; its streams import {'every line' if args.full_chat else 'the text around Moments'}"
@@ -1894,13 +1916,13 @@ def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Nam
                 had += 1
                 continue
             added.append(name)
-            loads += to_load(listed) if isinstance(listed, list) else 0
+            loads += to_load(listed, watch.LOOK_BACK) if isinstance(listed, list) else 0
         line = f"watch: from StreamPulse, {len(added)} added, {had} already followed"
         if unknown:
             line += f", {unknown} not on Twitch (not added)"
         if unlooked:
             line += f", {unlooked} not looked up on Twitch (added anyway)"
-        print(f"{line}; {loads} past broadcast(s) from the last 14 days load over the next runs")
+        print(f"{line}; {loads} past broadcast(s) from the last {watch.LOOK_BACK.days} days load over the next runs")
         if added:
             print(f"watch: added {', '.join(added)}")
             if off := [c for c in added if c not in on]:
@@ -1924,6 +1946,7 @@ def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
         return 0
     on = {ch.name for ch in picks_outbox.channels(store) if ch.on}
     full = watch.full_chat_channels(store)
+    history = watch.history_channels(store)
     by: dict[str, Counter[str]] = {c: Counter() for c in chans}
     for row in watch.vods(store).values():
         by.setdefault(row.channel, Counter())[row.state] += 1
@@ -1934,7 +1957,8 @@ def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
         stored, answered, askable = moments.get(c, (0, 0, 0))
         print(f"  {c}: {k['done']} VOD(s) done, {k['imported']} still asking, {k['failed']} failed,"
               f" {k['gave_up']} given up; Moments: {stored} stored, {answered} answered, {askable} to ask;"
-              f" picks {'on' if c in on else 'off'}{'; full chat' if c in full else ''}")  # fmt: skip
+              f" picks {'on' if c in on else 'off'}{'' if c in full else '; text around Moments only'}"
+              f"{f'; history on ({MAX_TEXT_LIFETIME.days} days)' if c in history else ''}")  # fmt: skip
     print(f"calls in the last 24 hours: {watch.calls_since(store, now - timedelta(hours=24))}"
           f" (watch run --daily-calls, {WATCH_DAILY_CALLS} by default)")  # fmt: skip
     runs = watch.recent_runs(store)
@@ -1953,13 +1977,15 @@ def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
 def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace, chans: list[str]) -> int:
     """One pass over the watched channels; counts and status only. See ``chatbrain.watch``.
 
-    1. Fetch again each stream last checked over 5 days ago, so the freshness gate (7 days)
-       never stops the asking: what Twitch no longer has is dropped, and a VOD that is gone
-       has its text dropped. The first run after 8 Dec's chat fetch fix fetches every stream
-       again once (that fetch could stop early). A stream that gains Moments is asked again.
+    1. A stream is read once (owner, 9 Dec 2026): no run fetches it again on a schedule, so a line
+       a moderator deletes after that read stays until its text expires. The one exception is
+       the first run after 8 Dec's chat fetch fix, which fetches every stream again once (that
+       fetch could stop early); a stream that gains Moments then is asked again. To read one
+       stream again by hand: ``export-vod VOD --import``.
     2. Ask about the Moments of streams an earlier run imported but didn't finish asking.
     3. Look up each channel's newest past broadcasts; import those that ended over an hour ago
-       and under 14 days ago and aren't done (``--max-vods``, newest first), and ask about each
+       and under ``watch.LOOK_BACK`` (14 days) ago, or ``MAX_TEXT_LIFETIME`` (60 days) for a channel with
+       history on (``watch add --history``), and aren't done (``--max-vods``, newest first), and ask about each
        one's strongest ``--top-moments`` as soon as it is imported, so answers don't wait for
        the last import. ``--fetch-workers`` VODs are fetched from Twitch at once, ahead of the
        one being imported, here and in step 1. Steps 2 and 3 ask only the strongest.
@@ -1977,12 +2003,13 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     reserve = top_k * len(chans)  # today's calls kept for new streams' strongest Moments
     rest_cap = max(0, min(budget, args.daily_calls - used - reserve))  # calls this run, the rest's pass included
     full = watch.full_chat_channels(store)
+    history = watch.history_channels(store)
     run_id = watch.start_run(store, now)
     print(f"watch: {len(chans)} channel(s); {used} of {args.daily_calls} call(s) for today used, {budget} for this run")
     code = 0
 
     refetch = not watch.refetched(store)  # chat fetched before 8 Dec's fix could stop early
-    stale = watch.streams_to_recheck(store, now, timedelta(0) if refetch else WATCH_RECHECK_AFTER)
+    stale = watch.streams_to_recheck(store, now, timedelta(0)) if refetch else []
     failed_rc = 0
     if stale:
         fetched = gone = dropped = 0
@@ -2012,8 +2039,7 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
                     failed_rc += 1
                     code = 1
                     print(f"re-check: VOD {vod_id}: {why}")
-        why_now = ("imported before 8 Dec's chat fetch fix (that fetch could stop early)" if refetch
-                   else f"last checked over {WATCH_RECHECK_AFTER.days} days ago")  # fmt: skip
+        why_now = "imported before 8 Dec's chat fetch fix (that fetch could stop early)"
         print(f"re-check: {len(stale)} stream(s) {why_now}: {fetched}"
               f" fetched again, {gone} gone from Twitch (text dropped), {failed_rc} failed;"
               f" {dropped} message(s) deleted on Twitch were dropped")  # fmt: skip
@@ -2037,9 +2063,10 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             code = 1
             continue
         new = waiting = finished = 0
+        back = watch.look_back(ch, history)
         for v in listed:
             end = v.ended_at
-            if end is None or end + MAX_TEXT_LIFETIME <= now:
+            if end is None or end + back <= now:
                 continue
             if end > now - MIN_MESSAGE_AGE:
                 waiting += 1
@@ -2122,8 +2149,10 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
                     continue
                 imported += 1
                 watch.put_vod(store, vod_id, ch, end, "imported", now)
+                cap = (f"; comment cap reached at {int(rep['comments']):,} line(s), later chat not read"  # type: ignore[call-overload]
+                       if rep.get("truncated") else "")
                 print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
-                      f" {rep['added']} window(s) added")  # fmt: skip
+                      f" {rep['added']} window(s) added{cap}")  # fmt: skip
                 ask(vod_id)
         for r in unfinished():  # then the rest of every stream's Moments, newest stream first
             ask(r.vod_id, rest=True)

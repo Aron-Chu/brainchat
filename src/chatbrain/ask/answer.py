@@ -165,7 +165,7 @@ def run(
     if q["intent"] not in PER_WINDOW:
         window_id = None
     a = Answer(query=q, window_id=window_id, made_up=p.made_up)
-    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref"):
+    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref", "streamer_said", "line_count"):
         a.refused = q["reason"] if q["reason"] in REFUSALS else None
     else:
         a.chips = q_mod.chips(
@@ -751,6 +751,8 @@ CANT = {
     "as_streamer": "BrainChat speaks only about chat as a crowd, never as the streamer.",
     "outbound": "Nothing leaves this PC: BrainChat can't post, send or share anything.",
     "off_topic": "BrainChat only answers questions about chat in your Moments.",
+    "streamer_said": "BrainChat reads chat, not the stream, so it can't tell what the streamer said.",
+    "line_count": "BrainChat counts Moments, not chat messages, so it can't say how many messages were sent.",
     "unresolved_ref": "There's no earlier answer to point at. Ask about a time, or open a Moment and ask there.",
     None: "BrainChat couldn't turn that into a search. Try one of these:",
 }
@@ -776,7 +778,10 @@ def _closest(ctx: _Ctx, q: dict[str, Any], n: int) -> tuple[list[str], int, str]
 def _cant(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     q = a.query
     reason = q.get("reason")
+    if reason == "on_stream" and q.get("phrase") and not q.get("at") and _search_chat(ctx, a, notes):
+        return  # what chat said about it, from the text index, with the caveat
     if reason == "on_stream":
+        q = a.query = q | {"phrase": None} if q.get("phrase") and not q.get("at") else q
         ids, a.scope_n, how = _closest(ctx, q, EXAMPLES)
         a.line = [CAUSE_UNKNOWN if q.get("asks_cause") else ON_STREAM + "."]
         if notes.get("viewers"):
@@ -830,6 +835,126 @@ def _cant(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     elif reason == "outbound":
         label, run_q = "Moment times, oldest first", q_mod.blank() | {"sort": "oldest", "limit": 20} | when
     a.blocks.append({"kind": "notice", "text": None, "open": None, "run": (label, q_mod.tokens(run_q))})
+
+
+# --- the text index: first mentions and half-remembered moments --------------------------------------
+
+
+def _text_reach(ctx: _Ctx, q: dict[str, Any]) -> tuple[datetime | None, str | None]:
+    """How far back a text-index answer reads: ``(since, stream_id)``; all kept chat for time ``all``."""
+    t = q.get("time")
+    if t in sql_mod.TIME_SPAN:
+        return ctx.now - sql_mod.TIME_SPAN[t], None
+    if t == "last_stream":
+        return None, sql_mod.last_stream(ctx.ro, list(q.get("channel") or [])) or "-"
+    return None, None
+
+
+def _bases(ctx: _Ctx, stream_ids: set[str]) -> dict[str, datetime]:
+    """Where each stream's seconds count from, as the World sets it: its counts' start, else its first window's."""
+    streams = {s.stream_id: s for s in ctx.page.streams(ctx.now)}
+    out: dict[str, datetime] = {}
+    for sid in stream_ids:
+        s = streams.get(sid)
+        if s is not None:
+            act = ctx.page.counts(sid, ctx.now)[1]
+            out[sid] = act.started_at if act is not None else s.start
+    return out
+
+
+def offset_text(seconds: float) -> str:
+    """Seconds into a stream as Studio writes them: ``41:20``, or ``1:02:30`` past an hour."""
+    sec = max(0, int(seconds))  # the same second as the link
+    h, m, r = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}:{m:02}:{r:02}" if h else f"{m}:{r:02}"
+
+
+def watch_link(stream_id: str, seconds: float, window_id: str) -> str:
+    """The second in the recording: the Twitch VOD at that offset for an imported VOD
+    (``twvod-<id>``), else the window's page on this PC."""
+    if stream_id.startswith("twvod-") and stream_id[6:].isdigit():
+        sec = max(0, int(seconds))
+        return f"https://www.twitch.tv/videos/{stream_id[6:]}?t={sec // 3600}h{sec % 3600 // 60}m{sec % 60}s"
+    return app_mod.moment_url(window_id)
+
+
+def _when(at: datetime) -> str:
+    local = at.astimezone()
+    return f"{local.day} {local:%b %Y} at {local:%H:%M}"
+
+
+def _hit_row(stream_id: str, channel: str, window_id: str, at: datetime, bases: dict[str, datetime]) -> dict[str, Any]:
+    base = bases.get(stream_id)
+    seconds = (at - base).total_seconds() if base is not None else None
+    return {
+        "stream_id": stream_id, "channel": channel, "window_id": window_id, "at": at.isoformat(),
+        "when": _when(at), "offset_s": None if seconds is None else max(0, int(seconds)),
+        "offset": None if seconds is None else offset_text(seconds),
+        "link": watch_link(stream_id, seconds or 0, window_id),
+    }  # fmt: skip
+
+
+def _into(row: dict[str, Any]) -> str:
+    return f"{row['offset']} into {row['channel']}'s stream" if row["offset"] else f"in {row['channel']}'s stream"
+
+
+def _first_mention(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    """When kept chat first said ``phrase`` (its words in order), how many times, and when: one sentence
+    with the first time's link; every time (the first ``HIT_LIST``) in a ``hits`` block."""
+    q = a.query
+    since, sid = _text_reach(ctx, q)
+    found = sql_mod.mentions(ctx.ro, q["phrase"], ctx.now, channels=q["channel"], since=since, stream_id=sid)
+    a.noun, a.total, a.scope_n = "line", found.total, found.total
+    where = f" in {q['channel'][0]}'s chat" if len(q["channel"]) == 1 else ""
+    if not found.hits:
+        a.line = [f"Nothing in the chat BrainChat still keeps{where} says “{q['phrase']}”."]
+        return
+    listed = found.hits[: sql_mod.HIT_LIST]
+    bases = _bases(ctx, {h.stream_id for h in listed})
+    rows = [_hit_row(h.stream_id, h.channel, h.window_id, h.at, bases) for h in listed]
+    first = rows[0]
+    if found.total == 1:
+        more = ", the only time it was said"
+    else:
+        last = found.hits[-1] if len(found.hits) == found.total else None
+        more = f", and {found.total} times in all"
+        if found.streams > 1:
+            more += f" across {found.streams} streams"
+        if last is not None:
+            more += f", last on {_when(last.at)}"
+    a.line = [f"“{q['phrase']}” was first said{where} on {first['when']}, {_into(first)}{more}. Watch at {first['link']}"]
+    a.ids = list(dict.fromkeys(r["window_id"] for r in rows))
+    a.blocks.append({"kind": "hits", "rows": rows, "total": found.total})
+
+
+def _search_chat(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> bool:
+    """The windows of kept chat that best match what was remembered (``phrase``'s words), best
+    first: one sentence with the best match's link. Returns False when nothing matched."""
+    q = a.query
+    terms = sql_mod.search_terms(q["phrase"] or "")
+    since, sid = _text_reach(ctx, q)
+    found = sql_mod.search(ctx.ro, terms, ctx.now, max(EXAMPLES, q["limit"]), channels=q["channel"], since=since,
+                           stream_id=sid)  # fmt: skip
+    a.noun, a.total, a.scope_n = "window", len(found), len(found)
+    caveat = q.get("reason") == "on_stream"
+    words = " or ".join(terms)
+    if not found:
+        a.line = [(ON_STREAM + ", and" if caveat else "") + f" no chat BrainChat still keeps says {words}.".lstrip()]
+        a.line[0] = a.line[0][0].upper() + a.line[0][1:]
+        return False
+    bases = _bases(ctx, {m.stream_id for m in found})
+    rows = [_hit_row(m.stream_id, m.channel, m.window_id, m.anchor_at, bases) | {"lines": m.lines} for m in found]
+    best = rows[0]
+    lead = f"{ON_STREAM}; by what chat said, the best match" if caveat else "By what chat said, the best match"
+    said = f"{app_mod.plural(found[0].lines, 'line')} said {words}"
+    a.line = [f"{lead} is {_into(best)} on {best['when']}, where {said}. Watch at {best['link']}"]
+    a.ids = [m.window_id for m in found]
+    a.blocks.append({"kind": "hits", "rows": rows, "total": len(found)})
+    return True
+
+
+def _search(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    _search_chat(ctx, a, notes)
 
 
 def _suggest(ctx: _Ctx) -> list[str]:
@@ -925,5 +1050,7 @@ _INTENTS = {
     "trend": _trend,
     "emote_meaning": _emote,
     "top_emotes": _top_emotes,
+    "first_mention": _first_mention,
+    "search_chat": _search,
     "cant_answer": _cant,
 }

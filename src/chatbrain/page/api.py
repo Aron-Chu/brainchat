@@ -11,6 +11,12 @@ labels only; the ask route also returns the written answer, which can quote chat
   and ``top_emotes``, the emote ID the most of them used; both ``null`` where ``bins`` is, both
   ``null`` as a whole for a stream without emote counts) and its Moments (window ID, number,
   offsets from the stream's start, peak, the shown labels and message count);
+- ``GET /api/v1/world/index``: what Studio's first screen needs, the same reply without each
+  stream's counts and Moments (``people`` and ``moments`` left out, ``moment_count`` in their place),
+  plus ``accounts``, whether the sign-in routes are on, so Studio asks for them only then;
+- ``GET /api/v1/world/streams?ids=<id>,<id>…``: those streams whole, as ``/api/v1/world`` has them,
+  with the ``emotes`` they name (every stream when ``ids`` is left out). Studio reads the stream it
+  opens on, and others only when it shows them;
 - ``POST /api/v1/ask``: a JSON body ``{"q", "thread_id"?, "window_id"?, "stream_id"?}`` runs and
   stores one ask exactly as ``POST /ask`` does (``ask.submit``) and returns the answer's line,
   result window IDs, counts and steps. Times in the line are times into the window's stream
@@ -38,10 +44,14 @@ IDs). Each stream carries its channel's Twitch picture URL as ``avatar`` once th
 the ask is kept to that stream's channel (``ask.submit``'s ``channel``). ``streams`` in the reply
 says which streams the result windows came from, so Studio can say when an answer covers another
 stream than the one shown.
+
+The three World routes are built from one kept reply (``WorldCache``) and sent gzipped to a client
+that accepts it: the whole World of the owner's real size is 6.2 MB of JSON, its index 46 kB.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -486,9 +496,77 @@ _WORLD_TURN_SQL = (
 )
 
 
+INDEX_LEAVES = ("people", "moments")  # what the index leaves out of each stream: the bulk of the World
+STREAM_IDS_MAX = 1000  # stream IDs one ``/api/v1/world/streams`` read takes at most
+GZIP_MIN = 1024  # bytes: a smaller reply goes as it is
+GZIP_LEVEL = 6
+
+
+def world_index(full: dict[str, Any], accounts: bool) -> dict[str, Any]:
+    """The World without each stream's counts and Moments: every stream's ID, channel, title, times,
+    counts state, usual pace and picture, with ``moment_count``; ``accounts`` says whether the
+    sign-in routes are on."""
+    streams = [
+        {**{k: v for k, v in s.items() if k not in INDEX_LEAVES}, "moment_count": len(s["moments"])}
+        for s in full["streams"]
+    ]
+    head = {k: v for k, v in full.items() if k not in ("streams", "emotes")}
+    return {**head, "accounts": accounts, "streams": streams}
+
+
+def _stream_emote_ids(s: dict[str, Any]) -> set[str]:
+    """Every emote ID one World stream names: its top emotes per 10 s, its Moments' and their lines'."""
+    ids = set((s.get("people") or {}).get("top_emote_ids") or [])
+    for m in s["moments"]:
+        ids.update(e["id"] for e in m.get("emotes") or [])
+        for ln in m.get("lines") or []:
+            ids.update(ln["emotes"])
+    return ids
+
+
+def world_streams(full: dict[str, Any], ids: list[str] | None) -> dict[str, Any]:
+    """The streams ``ids`` names (all of them for None), whole and newest first, with the emotes they
+    name; ``missing`` lists the IDs the World has no stream for."""
+    if ids is None:
+        streams = full["streams"]
+    else:
+        want = set(ids)
+        streams = [s for s in full["streams"] if s["stream_id"] in want]
+    named: set[str] = set()
+    for s in streams:
+        named |= _stream_emote_ids(s)
+    have = {s["stream_id"] for s in streams}
+    return {
+        "version": full["version"],
+        "rev": full["rev"],
+        "streams": streams,
+        "emotes": {k: v for k, v in full["emotes"].items() if k in named},
+        "missing": [] if ids is None else [i for i in dict.fromkeys(ids) if i not in have],
+    }
+
+
+def _dumps(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode(
+        "utf-8"
+    )  # as ``JSONResponse`` writes it
+
+
+def _gzip(body: bytes) -> bytes | None:
+    return gzip.compress(body, GZIP_LEVEL, mtime=0) if len(body) >= GZIP_MIN else None
+
+
+def _json_bytes(request: Request, body: bytes, gz: bytes | None) -> Response:
+    """``body`` as JSON, gzipped (``gz``) when the client accepts it."""
+    headers = {"Vary": "Accept-Encoding"}
+    if gz is not None and "gzip" in request.headers.get("accept-encoding", "").lower():
+        return Response(gz, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"})
+    return Response(body, media_type="application/json", headers=headers)
+
+
 class WorldCache:
-    """The World reply's bytes, kept while nothing it reads has changed: building it reads every
-    stream (2 s on 3,400 Moments), so a reload or a second tab gets it at once.
+    """The World reply, kept while nothing it reads has changed: building it reads every stream (2 s
+    on 3,400 Moments), so a reload or a second tab gets it at once. The index and each stream's part
+    are cut from the same kept reply, and the whole reply and the index are kept gzipped too.
 
     It is built again when ``world_rev`` or the models, emote names, emote tallies or channel
     pictures change, when a Moment's text or a stream's counts expire, when the clock goes back, and
@@ -497,7 +575,10 @@ class WorldCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._key: tuple[Any, ...] | None = None
+        self._world: dict[str, Any] = {}
         self._body = b""
+        self._gz: bytes | None = None
+        self._index: dict[bool, tuple[bytes, bytes | None]] = {}
         self._since: datetime | None = None
         self._until: datetime | None = None
 
@@ -506,27 +587,54 @@ class WorldCache:
             extra = tuple(page.store.conn.execute(_WORLD_KEY_SQL).fetchone())
         return (world_rev(page), extra, page.pictures.known())
 
+    def _fresh(self, page: app_mod.Page) -> None:
+        """Build the kept reply again unless it still holds (call with ``_lock`` held)."""
+        now = page.now()
+        key = self._key_now(page)
+        if key == self._key and self._since is not None and self._until is not None:
+            if self._since <= now < self._until:
+                return
+        full = world(page)
+        body = _dumps(full)
+        with page.store.lock:
+            turn = page.store.conn.execute(_WORLD_TURN_SQL, (iso(now),)).fetchone()[0]
+        until = now + WORLD_KEEP
+        if turn:
+            until = min(until, parse_dt(turn, "expires_at"))
+        self._key, self._world, self._body, self._since, self._until = key, full, body, now, until
+        self._gz = None
+        self._index = {}
+
     def get(self, page: app_mod.Page) -> bytes:
+        """The whole World reply's bytes."""
         with self._lock:
-            now = page.now()
-            key = self._key_now(page)
-            if (
-                key == self._key
-                and self._since is not None
-                and self._until is not None
-                and self._since <= now < self._until
-            ):
-                return self._body
-            body = json.dumps(
-                world(page), ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")
-            ).encode("utf-8")  # as ``JSONResponse`` writes it
-            with page.store.lock:
-                turn = page.store.conn.execute(_WORLD_TURN_SQL, (iso(now),)).fetchone()[0]
-            until = now + WORLD_KEEP
-            if turn:
-                until = min(until, parse_dt(turn, "expires_at"))
-            self._key, self._body, self._since, self._until = key, body, now, until
-            return body
+            self._fresh(page)
+            return self._body
+
+    def full(self, page: app_mod.Page) -> tuple[bytes, bytes | None]:
+        """The whole World reply and its gzip."""
+        with self._lock:
+            self._fresh(page)
+            if self._gz is None:
+                self._gz = _gzip(self._body)
+            return self._body, self._gz
+
+    def index(self, page: app_mod.Page, accounts: bool) -> tuple[bytes, bytes | None]:
+        """The index (``world_index``) and its gzip."""
+        with self._lock:
+            self._fresh(page)
+            if accounts not in self._index:
+                body = _dumps(world_index(self._world, accounts))
+                self._index[accounts] = (body, _gzip(body))
+            return self._index[accounts]
+
+    def streams(self, page: app_mod.Page, ids: list[str] | None) -> tuple[bytes, bytes | None]:
+        """Whole streams (``world_streams``) and their gzip."""
+        with self._lock:
+            self._fresh(page)
+            full = self._world
+        body = _dumps(world_streams(full, ids))
+        return body, _gzip(body)
 
 
 def _provider_label(nr: Any) -> str | None:
@@ -641,8 +749,22 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
     app.state.world_cache = cache  # the page's start builds it once, off the request path
 
     @app.get("/api/v1/world")
-    def api_world() -> Response:
-        return Response(cache.get(page), media_type="application/json")
+    def api_world(request: Request) -> Response:
+        return _json_bytes(request, *cache.full(page))
+
+    @app.get("/api/v1/world/index")
+    def api_world_index(request: Request) -> Response:
+        """Every stream without its counts and Moments, for Studio's first screen."""
+        accounts = getattr(request.app.state, "accounts", None) is not None
+        return _json_bytes(request, *cache.index(page, accounts))
+
+    @app.get("/api/v1/world/streams")
+    def api_world_streams(request: Request, ids: str | None = None) -> Response:
+        """The streams ``ids`` names (comma-separated), whole; every stream without ``ids``."""
+        want = None if ids is None else [i for i in (x.strip() for x in ids.split(",")) if i]
+        if want is not None and len(want) > STREAM_IDS_MAX:
+            return _error(400, f"Ask for at most {STREAM_IDS_MAX} streams at once.")
+        return _json_bytes(request, *cache.streams(page, want))
 
     @app.get("/api/v1/moments/{window_id}/lines")
     def api_moment_lines(window_id: str) -> JSONResponse:

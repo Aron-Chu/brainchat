@@ -298,7 +298,8 @@ Coding agents never open the data folder; see `AGENTS.md`.
 counts and status only: `brainchat_status`, `brainchat_doctor`, `brainchat_demo_run` and
 `brainchat_eval_run` (both runs use made-up chat). Two give BrainChat's answers only (9 Dec 2026):
 `brainchat_ask` and `brainchat_find` return the answer sentence, counts, channels, stream times and
-Twitch links, never chat lines, speakers, names or window IDs. It also has one prompt, Weekly
+Twitch links, never chat lines, speakers, names or window IDs, and their asks don't join the page's
+history. It also has one prompt, Weekly
 check. See `docs/mcp.md`.
 
 The commands below expect the checkout at `$env:USERPROFILE\brainchat` and `CHATBRAIN_DATA`

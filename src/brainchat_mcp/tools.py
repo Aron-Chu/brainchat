@@ -74,6 +74,7 @@ class Env:
     provider: str = "none"  # who may write ask answers: "none" (the keyword path) or "modelgateway"
     narrator: Any = None  # tests: the model to use instead of the provider's own
     page: Any = field(default=None, repr=False)  # the engine's page, built on the first ask (answers.page_of)
+    shown: Any = field(default=None, repr=False)  # what the running ask sent the model (guard.Shown)
 
 
 class _Args(BaseModel):

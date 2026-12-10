@@ -29,7 +29,7 @@ There is no tool that deletes or trains, runs SQL, reads a window or exports.
 | `brainchat_doctor` | yes, no or unknown for each `chatbrain doctor` check | read-only, idempotent |
 | `brainchat_demo_run` | the demo's counts, from a scratch folder outside the data folder, deleted after | writes to scratch only; made-up chat |
 | `brainchat_eval_run` | the Ask evals on made-up questions: pass counts, failure codes, timings | made-up chat; provider `none` (the keyword path) or `ollama` |
-| `brainchat_ask` | `question` (up to 300 characters), optional `stream_id`, optional `from_s`/`to_s` (seconds into that stream). Returns `answered`, `answer` (BrainChat's sentence, or one sentence saying why it can't answer), `refused` (a code), `written_by` (`keywords` or `modelgateway`), `withheld` (why a model sentence was swapped for the keyword answer), `matches`, `looked_at`, `unit`, and `times`: up to 10 of `{channel, stream_id, at_s, time, link}` | writes one ask to the page's history (14-day expiry, as the page's own asks); open-world only when started with `--provider modelgateway` |
+| `brainchat_ask` | `question` (up to 300 characters), optional `stream_id`, optional `from_s`/`to_s` (seconds into that stream). Returns `answered`, `answer` (BrainChat's sentence, or one sentence saying why it can't answer), `refused` (a code), `written_by` (`keywords` or `modelgateway`), `withheld` (why a model sentence was swapped for the keyword answer), `matches`, `looked_at`, `unit`, and `times`: up to 10 of `{channel, stream_id, at_s, time, link}` | stores one ask while it runs (the engine's way) and deletes it once read, so it never joins Studio's list of the owner's questions; open-world only when started with `--provider modelgateway` |
 | `brainchat_find` | `phrase` and/or `emote`, `order` (`first`, `last`, `biggest`), `limit` (1-10), optional `channel` or `stream_id`. Returns the same reply as `brainchat_ask`; never calls a model | read-only, idempotent |
 
 `brainchat_ask` runs the page's own engine (`ask.submit`, then `ask.one` at stream times, as
@@ -58,17 +58,43 @@ goes to ModelGateway. The client never sees the chat sent.
 
 1. Only the answer's sentence and fields built here leave. The page's evidence lines, cards,
    chips, follow-ups and steps are dropped.
-2. `guard.problem` (`src/brainchat_mcp/guard.py`) reads every sentence against the store before it
-   leaves: no `@`, no `s`/`S` followed by a digit, no path or URL, no window ID, no kept chat line of
-   3 words, no 4 words in a row from any kept line (the asker's own words aside). A model-written
-   sentence also may hold no kept line of 1 or 2 words (unless it is only emote names), no
-   quotation and no word of 4+ letters that chat used in only 1 or 2 windows (a name or a one-off
-   line), with emote names, channels and the question's words allowed. So no kept line of any
-   length leaves word for word in a model sentence.
+2. `guard.problem` (`src/brainchat_mcp/guard.py`) reads every sentence before it leaves: no `@`,
+   no speaker label as a whole token (`s3`, `S12`; `CS2`, `PS5` pass), no path or URL, no window
+   ID, no chat line of 3 words in scope, no 4 words in a row from a line in scope (the asker's own
+   words aside). A model-written sentence also may hold no line in scope of 1 or 2 words (unless it
+   is only emote names), no quotation and no word of 4+ letters from a chat line it was shown that
+   turns up in only 1 or 2 windows of what the guard reads (a name or a one-off line), with emote
+   names, channels and the question's words allowed. So no line the model was shown leaves word
+   for word, whatever its length.
    A model sentence that fails is withheld and the keyword answer to the same ask is given, with
    `withheld` saying why; a keyword sentence that fails becomes the refusal `would_repeat_chat`.
-3. The output schema refuses an `@`, a backslash, a line break or `s` + digit anywhere in the
-   sentence, and every other string has a fixed shape (below).
+3. The output schema refuses an `@`, a backslash, a line break or a speaker label as a whole token
+   in the sentence, and every other string has a fixed shape (below).
+
+The guard's scope (10 Dec 2026), so its cost doesn't grow with the store (60 days of chat for 57
+channels is tens of millions of lines):
+
+- A keyword sentence is BrainChat's templates plus the query's values, so it is read against the
+  lines of the answer's first 50 windows: a phrase the query matched is in every one of them.
+- A model can only repeat what it was sent. While an ask runs, the server notes every message it
+  sends the model (the agent's tool results, and a caption's evidence lines) and picks the chat
+  lines out of them: search_chat's and read_window_chat's framed lines, clip titles, and run_sql's
+  `text`/`title` values (its other values count for 3-word lines and 4-word runs only). A model
+  sentence is read against those and the answer's first 50 windows. For rare words it also counts
+  the windows those lines came from (up to 100) and the newest 20,000 kept lines, so a common word
+  isn't taken for a name.
+- A window ID is found by looking up each ID-shaped token of the sentence, and each run of its parts
+  split at `.`, `:` or `-`, by primary key. Window IDs have no fixed shape (`docs/export-format.md`
+  allows 1–128 characters of `A-Z a-z 0-9 . _ : -`), so no pattern would do.
+- No longer checked: a kept line the answer didn't draw from (another window, never sent to the
+  model), and rarity across the whole store. On a made-up store of 1,156,616 lines the guard took
+  23.6–29.6 s and 279 MB per sentence before and 0.07–0.19 s (keyword) and 0.42–0.56 s (model,
+  most of it the 20,000-line rarity count) with under 4 MB after; on 144,577 lines it was about
+  3.0 s before and the same as on the large store after.
+- With a full-text index over chat text (being built on `claude/store-search-20261209`), the guard
+  could read the whole store again at the cost of a few index lookups: a phrase query per 4-word run
+  and per 3-word sentence span, and a distinct-window count per rare-word candidate, instead of the
+  scope and the 20,000-line sample.
 
 Where it stops: a paraphrase. On 9 Dec, ModelGateway wrote "surprise at how huge the boss was" for
 the made-up line "that boss is huge", and it passed: no check on words can tell chat's meaning
@@ -100,8 +126,8 @@ on. Errors reach the client as a code alone (`invalid_arguments`, `unknown_tool`
 `range_outside_stream`, `give_phrase_or_emote`, `not_asked`, `output_refused`, `internal_error`),
 never an exception's text.
 
-The answer tools' strings: `answer` (no `@`, backslash, line break or `s` + digit, at most 2,000
-characters), `channel` (letters, digits, `_`), `stream_id`, `time` (`H:MM:SS` or `M:SS`) and `link`
+The answer tools' strings: `answer` (no `@`, backslash, line break or speaker label as a whole token,
+at most 2,000 characters), `channel` (letters, digits, `_`), `stream_id`, `time` (`H:MM:SS` or `M:SS`) and `link`
 (the Twitch pattern above).
 
 What a pattern can't catch: a single lowercase word is code-shaped, so a pattern alone would let one
@@ -153,4 +179,7 @@ time and a link; a sweep of 32 calls over both tools fails on any marker, speake
 window ID, path or 4 kept words in a row; each refusal is one sentence; a scripted ModelGateway
 (`httpx.MockTransport`) that writes a chat line, 4 chat words, a quote, `s3`, `@s2` or a marker
 word is withheld with the right code, and a clean sentence passes; and the default start, with
-transports and sockets that fail the test if called, sends nothing.
+transports and sockets that fail the test if called, sends nothing. It also checks the guard's
+scope (a line outside it is not read), that chat lines are found in every tool's shape (a cut-off
+tool result included), that `CS2` and `PS5` pass guard and schema while `s3`, `S12` and `@s2`
+fail both, and that connector asks leave no row in `asks` and nothing in Studio's history.

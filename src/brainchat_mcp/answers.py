@@ -15,11 +15,16 @@ What leaves is narrowed three times:
 
 1. Only the answer's sentence and fields built here leave; the evidence lines, cards, chips,
    follow-ups and steps the page shows are dropped.
-2. ``guard.problem`` reads the sentence against every kept chat line. A model-written sentence that
-   fails is withheld and the keyword answer to the same stored ask is given instead
-   (``withheld`` says why); a keyword sentence that fails becomes a refusal.
-3. The output schema (``tools.check``) refuses an ``@``, a backslash, a line break or an ``s``
-   followed by a digit anywhere in the sentence, and every other string has a fixed shape.
+2. ``guard.problem`` reads the sentence against the chat lines it could have drawn from: the
+   answer's windows, and for a model's sentence every chat line the ask sent the model (recorded
+   as it goes out, see ``page_of``). A model-written sentence that fails is withheld and the
+   keyword answer to the same stored ask is given instead (``withheld`` says why); a keyword
+   sentence that fails becomes a refusal.
+3. The output schema (``tools.check``) refuses an ``@``, a backslash, a line break or a speaker
+   label as a whole token (``s3``, ``S12``) in the sentence, and every other string has a fixed shape.
+
+An ask made here is not kept: once it is read, its stored rows are deleted, so it never shows in
+Studio's list of the owner's questions (``store.recent_threads``) and isn't kept for 14 days.
 
 When the engine can't answer (a refusal, a question it can't read, no Moment at the time asked,
 on-stream causes), the tool says so in one sentence with ``answered`` false and gives no Moments:
@@ -35,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import threading
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints
@@ -55,8 +61,13 @@ CHANNEL_PATTERN = r"^[A-Za-z0-9_]{1,40}$"
 CLOCK_PATTERN = r"^[0-9]{1,3}:[0-5][0-9](?::[0-5][0-9])?$"
 LINK_PATTERN = r"^https://www\.twitch\.tv/videos/[0-9]{1,20}\?t=[0-9]{1,3}h[0-9]{1,2}m[0-9]{1,2}s$"
 # No "@" (written \x40, so the listed schema holds no "@" either), backslash or line break, and no
-# "s"/"S" followed by a digit (a speaker label's shape).
-ANSWER_PATTERN = r"^(?:[^sS\x40\\\r\n]|[sS]+(?:[^sS0-9\x40\\\r\n]|$))*$"
+# speaker label as a whole token: "s"/"S" and digits alone between non-word characters ("s3", "S12";
+# "CS2", "PS5" and "s3x" pass). Rust's regex has no lookaround, so the sentence is read as words
+# (runs of A-Z a-z 0-9 _) and the gaps between them, and a word starting with s/S may not be only
+# digits after it.
+_GAP = r"[^A-Za-z0-9_\x40\\\r\n]"
+_TOKEN = r"(?:[A-RT-Za-rt-z0-9_][A-Za-z0-9_]*|[sS](?:[0-9]*[A-Za-z_][A-Za-z0-9_]*)?)"
+ANSWER_PATTERN = rf"^{_GAP}*(?:{_TOKEN}(?:{_GAP}+{_TOKEN})*)?{_GAP}*$"
 
 StreamId = Annotated[str, StringConstraints(pattern=STREAM_ID_PATTERN)]
 Channel = Annotated[str, StringConstraints(pattern=CHANNEL_PATTERN)]
@@ -150,12 +161,35 @@ def page_of(env: Env) -> app_mod.Page:
     nr = env.narrator
     if nr is None and env.provider != "none":
         nr = cli._hosted_narrator(providers.get(env.provider), argparse.Namespace(model=None, no_fallback=False))
+    if nr is not None:
+        _record(nr, env)
     env.page = app_mod.Page(
         Store(db), scheme_module.load(), env.data / "models", imported_dir=env.data / "imported",
         clock=env.clock, review_ids=app_mod.load_review_emotes(app_mod.REVIEW_EMOTES), narrator=nr,
         show_suggestions=True, ask_mode="agent" if nr is not None else "classic",
     )  # fmt: skip
     return env.page
+
+
+def _record(nr: Any, env: Env) -> None:
+    """Note what each ask sends the model into ``env.shown``, for the guard: every message but the
+    model's own and the fixed instructions, and a caption's evidence lines."""
+    chat_json, summarize = nr.chat_json, nr.summarize
+
+    def recorded_chat_json(messages: list[dict[str, Any]], *a: Any, **kw: Any) -> Any:
+        if env.shown is not None:
+            for m in messages:
+                if m.get("role") not in ("assistant", "system"):
+                    env.shown.add_message(str(m.get("content") or ""))
+        return chat_json(messages, *a, **kw)
+
+    def recorded_summarize(*a: Any, **kw: Any) -> Any:
+        if env.shown is not None:
+            for line in kw.get("evidence") or ():
+                env.shown.add_line(str(line))
+        return summarize(*a, **kw)
+
+    nr.chat_json, nr.summarize = recorded_chat_json, recorded_summarize
 
 
 def _stream(page: app_mod.Page, stream_id: str | None) -> Any:
@@ -251,7 +285,7 @@ def _keyword_reply(
         return _refusal("no_moment_there", f"No Moment at {q['at']}." if q.get("at") else "No Moment at that time.")
     if a.line == [answer_mod.SLOW]:
         return _refusal("too_slow", _first_sentence(line))
-    if guard.problem(line, question=question, store=page.store, model_written=False) is not None:
+    if guard.problem(line, question=question, store=page.store, model_written=False, windows=list(a.ids)) is not None:
         return _refusal("would_repeat_chat", WOULD_REPEAT_CHAT)
     return _reply(
         answered=True, answer=line, written_by="keywords", matches=a.total, looked_at=a.scope_n,
@@ -264,7 +298,7 @@ def _stored(page: app_mod.Page, ask_id: int) -> dict[str, Any]:
     return json.loads(row["query_json"]) if row else {}
 
 
-def _read(page: app_mod.Page, ask_id: int, question: str) -> dict[str, Any]:
+def _read(page: app_mod.Page, ask_id: int, question: str, shown: guard.Shown) -> dict[str, Any]:
     """The stored ask, re-run now at stream times as Studio reads it, narrowed to what may leave."""
     from chatbrain import ask as ask_mod
     from chatbrain.ask import agent as agent_mod
@@ -286,7 +320,9 @@ def _read(page: app_mod.Page, ask_id: int, question: str) -> dict[str, Any]:
     # the agent's sentence: given only if it passes the guard
     text = x.answer.line_text.replace("@someone", "someone")
     entry = providers.hosted(page.narrator)
-    why = guard.problem(text, question=question, store=page.store, model_written=True)
+    why = guard.problem(
+        text, question=question, store=page.store, model_written=True, windows=list(x.answer.ids), shown=shown
+    )
     if why is None:
         return _reply(
             answered=True, answer=text, written_by=entry.name if entry is not None else "modelgateway",
@@ -325,15 +361,31 @@ def ask(env: Env, args: AskArgs) -> dict[str, Any]:
         if _TIME_WORDS.search(args.question):
             return _refusal("time_needs_range", TIME_NEEDS_RANGE)
         span = (0.0, _length(page, found))
-    try:
-        _thread, ask_id = ask_mod.submit(
-            page, args.question, channel=found.channel if found else None,
-            stream_id=found.stream_id if found else None, stream_time=True, span=span,
-        )  # fmt: skip
-    except app_mod.Refused:
-        raise ToolFailed("not_asked") from None
-    api_mod._finish_model_steps(page, ask_id)  # the model's step, when one is attached (Studio's own call)
-    return _read(page, ask_id, args.question)
+    with _ASKING:  # one ask at a time, so what was sent to the model is this ask's
+        env.shown = guard.Shown()
+        try:
+            thread_id, ask_id = ask_mod.submit(
+                page, args.question, channel=found.channel if found else None,
+                stream_id=found.stream_id if found else None, stream_time=True, span=span,
+            )  # fmt: skip
+        except app_mod.Refused:
+            raise ToolFailed("not_asked") from None
+        try:
+            api_mod._finish_model_steps(page, ask_id)  # the model's step, when one is attached (Studio's own call)
+            return _read(page, ask_id, args.question, env.shown)
+        finally:
+            env.shown = None
+            _forget(page, thread_id)
+
+
+_ASKING = threading.Lock()
+
+
+def _forget(page: app_mod.Page, thread_id: str) -> None:
+    """Delete the ask's stored rows: a connector ask is not one of the owner's questions, so it stays
+    out of Studio's list of them, and nothing of it is kept."""
+    with page.store.transaction() as conn:
+        conn.execute("DELETE FROM asks WHERE thread_id = ?", (thread_id,))
 
 
 _ORDER = {"first": "oldest", "last": "newest", "biggest": "posters"}
@@ -379,7 +431,8 @@ TOOLS: tuple[Tool, ...] = (
         " counts over days or channels. Returns BrainChat's answer sentence, or one sentence saying why it"
         " can't answer, plus counts and each Moment's channel, stream_id, time into the stream and a link to"
         " that second of the Twitch recording. Never returns chat lines, speaker labels, viewer names or"
-        " window IDs. For when a phrase or emote was first said, use brainchat_find.",
+        " window IDs. The ask isn't kept in BrainChat's question history. For when a phrase or emote was"
+        " first said, use brainchat_find.",
         AskArgs, Answer, ask, read_only=False, destructive=False, idempotent=False, open_world=False,
         uses_model=True,
     ),  # fmt: skip

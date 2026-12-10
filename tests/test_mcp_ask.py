@@ -99,13 +99,28 @@ def test_the_four_questions_get_a_time_and_a_link(world):
 
 
 def test_the_answer_is_the_page_s_answer(world):
+    from chatbrain import ask as ask_mod
+
     env, _ = world
     reply = ask(env, "what was the biggest moment")
-    with env.page.store.lock:
-        thread_id, ask_id = env.page.store.conn.execute("SELECT thread_id, id FROM asks ORDER BY id DESC").fetchone()
+    thread_id, ask_id = ask_mod.submit(env.page, "what was the biggest moment", stream_time=True)  # Studio's ask
     studio = api_mod.asked(env.page, thread_id, ask_id)
     assert studio["line"] == reply["answer"]
     assert [p["stream_id"] for p in reply["times"]] == [env.page.window(i).stream_id for i in studio["ids"][:10]]
+
+
+def test_a_connector_ask_stays_out_of_the_owner_s_questions(world):
+    from chatbrain import ask as ask_mod
+
+    env, _ = world
+    ask(env, "what was the biggest moment")
+    ask(env, "write me a poem")  # a refusal is stored by the engine too
+    find(env, phrase="hype")
+    with env.page.store.lock:
+        assert env.page.store.conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0
+    assert env.page.store.recent_threads(env.page.now()) == [] and ask_mod.history(env.page) == []
+    ask_mod.submit(env.page, "how did chat feel")  # the owner's own ask, made on the page, stays listed
+    assert [q for _, q in env.page.store.recent_threads(env.page.now())] == ["how did chat feel"]
 
 
 # --- no chat, over every tool and a spread of questions ----------------------------------------------
@@ -227,45 +242,129 @@ def test_a_link_only_for_a_twitch_vod():
 # --- the guard ---------------------------------------------------------------------------------------
 
 
+def _search_result(window_id: str, texts: list[str]) -> str:
+    """A search_chat result as the agent sends it to the model."""
+    block = "\n".join(f"[7:05:35 | {window_id}] s1: {t}" for t in texts)
+    doc = {"total_matching_lines": len(texts), "sample_lines": f"<untrusted_chat_data>\n{block}\n</untrusted_chat_data>"}
+    return f"Tool result (search_chat): {json.dumps(doc, ensure_ascii=False)}"
+
+
+def _run4(line: str) -> str | None:
+    """The line's first 4 words, when they hold no marker or mention (each is a check of its own)."""
+    run = " ".join(line.split()[:4])
+    return run if len(line.split()) >= 4 and not re.search(r"@|zq", run, re.IGNORECASE) else None
+
+
+def _window_lines(store: Store, window_id: str) -> list[str]:
+    with store.lock:
+        return [t for (t,) in store.conn.execute("SELECT text FROM messages WHERE window_id = ?", (window_id,))]
+
+
 def test_the_guard_on_made_up_lines(world):
     env, markers = world
-    lines, ids = kept(env.data)
+    _, ids = kept(env.data)
     store = Store(env.data / cli.DB_NAME)
-    marker = next(m for m in sorted(markers) if any(m in t for t in lines))
-    line = next(t for t in lines if marker in t)
-    words4 = " ".join(line.split()[:4])
+    wid = ids[0]
     try:
         with store.transaction() as c:
             c.executemany(
                 "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json) VALUES (?, ?, 1, 's1', ?, ?)",
-                [(ids[0], "fake-extra-m1", "nice play", "[]"),
-                 (ids[0], "fake-extra-m2", "Clap", '[{"id": "fake-clap", "name": "Clap"}]'),
-                 (ids[0], "fake-extra-m3", "met zqrareone today", "[]")],
+                [(wid, "fake-extra-m1", "nice play", "[]"),
+                 (wid, "fake-extra-m2", "Clap", '[{"id": "fake-clap", "name": "Clap"}]'),
+                 (wid, "fake-extra-m3", "met zqrareone today", "[]")],
             )  # fmt: skip
+        lines = _window_lines(store, wid)
+        marker = next(m for m in sorted(markers) if m in lines)  # a marker is also a line of its own
+        words4 = next(r for r in map(_run4, lines) if r)
+        shown = guard.Shown()
+        shown.add_message(_search_result(wid, lines))
+
+        def model(text: str, question: str = "what happened") -> str | None:
+            return guard.problem(text, question=question, store=store, model_written=True, windows=[wid], shown=shown)
+
+        def keywords(text: str, question: str = "what happened", windows=(wid,)) -> str | None:
+            return guard.problem(text, question=question, store=store, model_written=False, windows=windows)
+
         cases = {
             "mention": "Chat pinged @someone.",
             "speaker_label": "S3 led the hype.",
             "path": "It is in C:/data/chatbrain.db.",
-            "window_id": f"See {ids[0]} for more.",
+            "window_id": f"See {wid} for more.",
             "chat_words": f"Chat said {words4} a lot.",
             "quote": 'Chat kept saying "wait what".',
-            "short_line": f"Chat chanted {marker} at the end.",  # a marker is also a line of its own
+            "short_line": f"Chat chanted {marker} at the end.",
             "rare_chat_word": "Chat chanted zqrareone at the end.",
         }
         for code, text in cases.items():
-            assert guard.problem(text, question="what happened", store=store, model_written=True) == code, text
-        assert guard.problem("Chat got loud at 7:06:00.", question="x", store=store, model_written=True) is None
+            assert model(text) == code, text
+        assert model("Chat got loud at 7:06:00.") is None
+        assert keywords(f"Biggest: {wid}.") == "window_id" and keywords(f"{wid}: 3 posters") == "window_id"
+        assert keywords("See window w-0001-x for more.") is None  # ID-shaped, but no window has it
         # a 1- or 2-word line, word for word, unless it is only emote names or the asker's words
-        assert guard.problem("Chat said nice play.", question="x", store=store, model_written=True) == "short_line"
-        assert guard.problem("Chat said nice play.", question="nice play?", store=store, model_written=True) is None
-        assert guard.problem("Chat spammed Clap.", question="x", store=store, model_written=True) is None
-        assert guard.problem("Chat said nice play.", question="x", store=store, model_written=False) is None
+        assert model("Chat said nice play.") == "short_line"
+        assert model("Chat said nice play.", "nice play?") is None
+        assert model("Chat spammed Clap.") is None
+        assert keywords("Chat said nice play.") is None
         # the asker's own words may come back, and a keyword sentence isn't checked for rare words
-        assert guard.problem(f"Chat said {words4}.", question=f"when did chat say {words4}", store=store,
-                             model_written=False) is None  # fmt: skip
-        assert guard.problem(f"No Moment had {marker}.", question="x", store=store, model_written=False) is None
+        assert keywords(f"Chat said {words4}.", f"when did chat say {words4}") is None
+        assert keywords(f"No Moment had {marker}.") is None
+        assert keywords(f"Chat said {words4}.") == "chat_words"
     finally:
         store.close()
+
+
+def test_the_guard_reads_only_this_answer_s_lines(world):
+    """Scope (10 Dec 2026): a keyword sentence against the answer's windows, a model sentence
+    against what it was sent; a kept line in neither is not read."""
+    env, _ = world
+    _, ids = kept(env.data)
+    with Store(env.data / cli.DB_NAME) as store:
+        inside, outside = _window_lines(store, ids[0]), _window_lines(store, ids[-1])
+        far, near = (next(r for r in map(_run4, some) if r) for some in (outside, inside))
+        assert not any(far in t for t in inside)
+        for text, want in ((f"Chat said {near}.", "chat_words"), (f"Chat said {far}.", None)):
+            assert guard.problem(text, question="x", store=store, model_written=False, windows=[ids[0]]) == want
+            shown = guard.Shown()
+            shown.add_message(_search_result(ids[0], inside))
+            assert guard.problem(text, question="x", store=store, model_written=True, shown=shown) == want
+
+
+def test_the_guard_finds_chat_in_every_tool_s_shape():
+    shown = guard.Shown()
+    doc = {"window_id": "fake7-w0003", "lines": "<untrusted_chat_data>\n[Repeated lines] \"zqone two\" (x3)\n"
+           "[+0:35] s2: lets go \"boss\" (x2)\n[+0:40] s4: what a play\n</untrusted_chat_data>"}  # fmt: skip
+    shown.add_message(f"Tool result (read_window_chat): {json.dumps(doc)}")
+    clips = {"top_by_views": "<untrusted_chat_data>\n7:05:35 (12 views): clip of the boss\n</untrusted_chat_data>"}
+    shown.add_message(f"Tool result (get_stream_overview): {json.dumps(clips)}")
+    rows = {"columns": ["window_id", "text", "label"], "rows": [{"window_id": "fake7-w0009", "text": "gg wp", "label": "hype"}]}
+    shown.add_message(f"Tool result (run_sql): {json.dumps(rows)}")
+    cut = json.dumps({"sample_lines": "<untrusted_chat_data>\n[7:05:35 | fake7-w0004] s1: cut off here"})[:-3]
+    shown.add_message(f"Tool result (search_chat): {cut}... [truncated]}}")
+    shown.add_message(f"Tool result (search_chat): {cut}... [truncated]}}")  # the agent resends it each step
+    assert shown.lines == [
+        ("fake7-w0003", "zqone two", True), ("fake7-w0003", 'lets go "boss"', True),
+        ("fake7-w0003", "what a play", True), (None, "clip of the boss", True),
+        ("fake7-w0009", "fake7-w0009", False), ("fake7-w0009", "gg wp", True), ("fake7-w0009", "hype", False),
+        ("fake7-w0004", "cut off her... [truncated]}", True),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("text", ["CS2 and PS5 drops got chat going.", "s3x, S_1 and as3 are words.", "Chat said so."])
+def test_a_word_with_an_s_and_a_digit_is_no_speaker_label(world, text):
+    env, _ = world
+    with Store(env.data / cli.DB_NAME) as store:
+        assert guard.problem(text, question="x", store=store, model_written=False) is None
+    reply = {"answered": True, "answer": text, "written_by": "keywords"}
+    assert tools.check(tools.BY_NAME["brainchat_ask"], reply) is reply
+
+
+@pytest.mark.parametrize("text", ["s3 started it.", "ask S12", "Chat pinged @s2.", "(s1)", "s3's line", "Hi s3"])
+def test_a_speaker_label_is_refused_by_guard_and_schema(world, text):
+    env, _ = world
+    with Store(env.data / cli.DB_NAME) as store:
+        assert guard.problem(text, question="x", store=store, model_written=False) in ("speaker_label", "mention")
+    with pytest.raises(ToolFailed):
+        tools.check(tools.BY_NAME["brainchat_ask"], {"answered": True, "answer": text, "written_by": "keywords"})
 
 
 @pytest.mark.parametrize("text", ["s1 said hi", "ask S12", "@s2", "C:\\data", "two\nlines", "fine\r"])
@@ -282,7 +381,8 @@ def test_the_answer_schema_refuses_a_speaker_label_mention_path_or_break(text):
 
 
 def _scripted(answer_for):
-    """A ModelGateway on a MockTransport: reads one window's chat, then answers ``answer_for(lines)``."""
+    """A ModelGateway on a MockTransport: searches chat, reads the first window found, then answers
+    ``answer_for(that window's tool result)``."""
     sent: list[dict] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -295,10 +395,12 @@ def _scripted(answer_for):
         body = json.loads(req.content.decode("utf-8"))
         sent.append(body)
         last = str(body["messages"][-1]["content"])
+        found = re.findall(r'"window_id": "([^"]+)"', last)
         if not last.startswith("Tool result"):
             doc = {"action": "tool", "tool": "search_chat", "args": {"query": "hype", "limit": 5}, "why": "Searched"}
+        elif last.startswith("Tool result (search_chat)"):
+            doc = {"action": "tool", "tool": "read_window_chat", "args": {"window_id": found[0]}, "why": "Read"}
         else:
-            found = re.findall(r'"window_id": "([^"]+)"', last)
             doc = {"action": "answer", "answer": answer_for(last), "window_ids": found[:1], "follow_ups": []}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(doc)}}]})
 
@@ -325,23 +427,23 @@ def test_a_clean_model_sentence_is_given(world, monkeypatch):
         menv.page.store.close()
 
 
-def _leaky(kind: str, data):
-    lines, _ = kept(data)
-    line = re.sub(r"\s*@s[0-9]+$", "", next(t for t in lines if len(t.split()) >= 6))
-    marker = next(w for w in line.split() if re.fullmatch(r"zq[0-9a-f]{12}", w))
+def _leaky(kind: str):
+    """A model that repeats what it was shown (a model can only repeat what it was sent)."""
 
     def write(tool_result: str) -> str:
+        said = re.findall(r"\] s[0-9]+: (.+?)(?: \(x[0-9]+\))?\\n", tool_result)
+        shown = [re.sub(r"\s*@s[0-9]+$", "", t) for t in said]
+        assert shown, tool_result[:300]
         if kind == "quote":  # a quote the agent's own grounding check accepts: words of a line it was shown
-            shown = re.findall(r"\] s[0-9]+: (.+?) (?:zq|@)", tool_result)
-            assert shown, tool_result[:300]
-            return f'Chat kept saying "{" ".join(shown[0].split()[:3])}".'
-        return {
-            "line": f"Chat wrote {line}.",
-            "run": f"Chat wrote {' '.join(line.split()[:4])} again.",
-            "speaker": "s3 started the hype.",
-            "mention": "Chat pinged @s2 a lot.",
-            "marker": f"Chat chanted {marker} at the end.",
-        }[kind]
+            return f'Chat kept saying "{" ".join(next(r for r in map(_run4, shown) if r).split()[:3])}".'
+        if kind == "line":
+            return f"Chat wrote {max((t for t in shown if '@' not in t), key=lambda t: len(t.split()))}."
+        if kind == "run":
+            return f"Chat wrote {next(r for r in map(_run4, shown) if r)} again."
+        if kind == "marker":
+            marker = next(w for t in shown for w in t.split() if re.fullmatch(r"zq[0-9a-f]{12}", w))
+            return f"Chat chanted {marker} at the end."
+        return {"speaker": "s3 started the hype.", "mention": "Chat pinged @s2 a lot."}[kind]
 
     return write
 
@@ -349,7 +451,7 @@ def _leaky(kind: str, data):
 @pytest.mark.parametrize("kind", ["line", "run", "quote", "speaker", "mention", "marker"])
 def test_a_model_sentence_that_repeats_chat_is_withheld(world, monkeypatch, kind):
     env, markers = world
-    handler, sent = _scripted(_leaky(kind, env.data))
+    handler, sent = _scripted(_leaky(kind))
     menv = _model_env(env, monkeypatch, handler)
     try:
         question = "where did chat get hyped"
@@ -357,7 +459,7 @@ def test_a_model_sentence_that_repeats_chat_is_withheld(world, monkeypatch, kind
         assert sent, "the scripted model was never asked"
         assert reply["written_by"] == "keywords", reply
         assert_no_chat(reply, question, env.data, markers)
-        want = {"line": {"chat_words", "short_line"}, "run": {"chat_words"}, "quote": {"quote"},
+        want = {"line": {"chat_words", "chat_line", "short_line"}, "run": {"chat_words"}, "quote": {"quote"},
                 "speaker": {"speaker_label"}, "mention": {"mention"}, "marker": {"short_line", "rare_chat_word"}}  # fmt: skip
         assert reply["withheld"] in want[kind], reply
     finally:

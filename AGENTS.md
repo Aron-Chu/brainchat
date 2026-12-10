@@ -33,6 +33,16 @@ below. A coding agent is a hosted AI service too, and it is not one of them.
 - If a task seems to need real data, stop and ask the owner. The owner runs those
   steps.
 
+## Text lifetime and reading
+
+- Owner's decision, 9 Dec 2026: BrainChat keeps every chat line by default and keeps
+  text for 60 days after its stream ended (`store.MAX_TEXT_LIFETIME`). A stream is
+  read once; `watch` no longer reads it again after 5 days. A line a moderator deletes
+  after that read stays until the text expires. `export-vod VOD --import` reads one
+  stream again by hand. Details: `docs/decisions.md`, "Every line, 60 days, read once".
+- Deleted text must not linger in the file: the text index expires with the text, and
+  expiry rewrites the index and the file after a delete. Keep `journal_mode` `DELETE`.
+
 ## Tests use made-up chat only
 
 - Tests build their data in pytest `tmp_path`. Never point a test, fixture or script

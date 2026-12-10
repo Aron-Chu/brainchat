@@ -1210,6 +1210,7 @@ def test_an_ask_has_one_deadline_then_the_keyword_answer_stays_marked_as_such(wo
     import time as time_mod
 
     monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(gateway, "OBSERVED_TIMEOUT_MIN_S", 1.0)  # 1.5 s is a fair slice at this scale
     wid = world.new_moments[0]
     calls: list[str] = []
     answer = {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": []}

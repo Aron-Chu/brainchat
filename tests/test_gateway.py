@@ -1132,6 +1132,34 @@ def test_interactive_order_follows_observed_success_and_latency() -> None:
         nr.close()
 
 
+def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> None:
+    # Late in an ask only a few seconds remain: a model that can't answer in 3 s is not a slow model,
+    # and treating it as one pushed every healthy model to the back on 9 Dec.
+    attempts: list[str] = []
+    behaviour = {"gpt-6.2-sol": "timeout"}
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(_three_model_handler(attempts, behaviour)))
+    try:
+        assert 3.0 < gateway.OBSERVED_TIMEOUT_MIN_S
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=3.0)
+        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]
+        ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
+        assert ranked[0] == "gpt-6.2-sol"  # not benched
+        assert nr._interactive_order(ranked) == ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"]  # not demoted
+
+        # With a fair slice a timeout counts: gpt-6.1-sol (first now) times out in its 12 s, so it is
+        # benched for 15 s and goes behind gpt-6.2-sol, which answered next.
+        behaviour.clear()
+        behaviour.update({"gpt-6.1-sol": "timeout"})
+        attempts.clear()
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
+        assert attempts == ["gpt-6.1-sol", "gpt-6.2-sol"]
+        ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
+        assert "gpt-6.1-sol" not in ranked
+        assert nr._interactive_order(ranked)[0] == "gpt-6.2-sol"
+    finally:
+        nr.close()
+
+
 def test_a_pinned_model_is_not_reordered() -> None:
     attempts: list[str] = []
     nr = gateway.GatewayNarrator(

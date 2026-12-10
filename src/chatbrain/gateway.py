@@ -52,6 +52,10 @@ TIMEOUT_COOLDOWN_S = 15.0  # a timeout benches a model for this long at most
 # model is healthy changes hour to hour; a model then goes back to the provider's ranking.
 OBSERVED_TTL_S = 30 * 60.0
 OBSERVED_KEEP = 5  # recent results kept per model
+# In a person's ask a failover, or a late step, gets only what is left of the ask's deadline. Running
+# out of a slice shorter than this says little about the model, so that timeout neither benches it
+# nor moves it back (live, 9 Dec 2026: such slices of 4 s pushed every healthy model to the back).
+OBSERVED_TIMEOUT_MIN_S = 8.0
 CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
 # A model whose reply says it read a sliver of the prompt answered something else (seen 9 Dec 2026:
 # three models sent a canned one-liner for every ask): bench it long enough for the run to move on.
@@ -954,12 +958,13 @@ class GatewayNarrator:
         return min(self._cooldown_s, TIMEOUT_COOLDOWN_S)
 
     def _record_fail(
-        self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None, ms: int = 0
+        self, model_id: str, code: str, *, cooldown: bool, cooldown_s: float | None = None, ms: int = 0,
+        observe: bool = True,
     ) -> None:
         with self._lock:
             st = self._stats.setdefault(model_id, _ModelStats())
             st.failed[code] += 1
-            if code not in CONTENT_FAILS:  # a bad reply says nothing about whether the model is up
+            if observe and code not in CONTENT_FAILS:  # a bad reply says nothing about whether the model is up
                 self._observe_locked(model_id, False, ms)
             if cooldown:
                 dur = self._cooldown_s if cooldown_s is None else cooldown_s
@@ -1136,7 +1141,10 @@ class GatewayNarrator:
             except narrator.StepTimeout:
                 ms = round((self._clock() - started) * 1000)
                 all_auth_errors = False
-                self._record_fail(cand, "timeout", cooldown=True, cooldown_s=self._timeout_cooldown_s(), ms=ms)
+                fair = not interactive or attempt_timeout >= OBSERVED_TIMEOUT_MIN_S
+                self._record_fail(
+                    cand, "timeout", cooldown=fair, cooldown_s=self._timeout_cooldown_s(), ms=ms, observe=fair
+                )
                 log.info("%s model=%s code=timeout ms=%d", step, cand, ms)
                 last_code = "timeout"
                 continue

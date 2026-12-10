@@ -54,7 +54,8 @@ MAX_TOOL_CALLS = 4
 # One deadline for a whole ask while a person waits, every model call and tool in it: past it the
 # keyword answer stays, marked "keywords", with a step saying no model answered in time. It used to
 # be 25 s, after up to 20 s spent waiting for a benched model (live asks took 15-27 s, 9 Dec 2026).
-AGENT_TIMEOUT_S = 12.0
+# An ask takes 2-3 model calls of 3-8 s each (measured 9 Dec 2026): 12 s let almost none finish.
+AGENT_TIMEOUT_S = 15.0
 # the last step of a run that ends with no usable answer, so the page says why the keyword answer shows
 NO_USABLE_ANSWER = "The model gave no usable answer"
 NO_ANSWER_IN_TIME = "No model answer within {s:.0f} s; the keyword answer stays"  # .format(s=AGENT_TIMEOUT_S)
@@ -1592,7 +1593,9 @@ def run_agent(
         except nar.Stopped:
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         except nar.StepTimeout:
-            nr.note_timeout()
+            if providers.hosted(nr) is None:
+                nr.note_timeout()  # the local model: the page shows the banner for a while
+            # (a hosted gateway already recorded each model it tried, benched when it had a fair slice)
             steps.append({"text": NO_ANSWER_IN_TIME.format(s=AGENT_TIMEOUT_S), "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
             return AgentOutcome(
                 status="fallback", reason="timeout", steps=steps, tools_used=tools_used, gateway_error="timeout"

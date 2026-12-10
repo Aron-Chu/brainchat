@@ -460,7 +460,8 @@ def find(env: Env, args: FindArgs) -> dict[str, Any]:
     and ``last`` its first mention (each time the second a line said it), ``biggest`` its search (the
     windows where most lines said it, at each window's anchor). An emote, with or without a phrase,
     finds Moments as before: the engine has no line-level path for emotes. So does ``biggest`` for a
-    phrase made only of words the engine's search skips."""
+    phrase with no word to search for at all (a phrase of only common words, like "gg", is searched as
+    given since 10 Dec 2026)."""
     from chatbrain import ask as ask_mod
     from chatbrain.ask import query as q_mod
 
@@ -471,8 +472,7 @@ def find(env: Env, args: FindArgs) -> dict[str, Any]:
     from chatbrain.ask import sql as sql_mod
 
     held = q_mod.held(page.store)
-    # the engine's search skips words like "hype" or "gg" (sql.SEARCH_STOP); a phrase made only of
-    # those finds its biggest Moments as before
+    # a phrase that leaves the engine's search no word at all finds its biggest Moments as before
     text = args.emote is None and (args.order != "biggest" or bool(sql_mod.search_terms(args.phrase or "")))
     if text:
         intent = "search_chat" if args.order == "biggest" else "first_mention"
@@ -510,7 +510,8 @@ def find(env: Env, args: FindArgs) -> dict[str, Any]:
     if args.order == "last" and hits is not None and hits.get("last"):
         last = hits["last"]  # the engine's sentence says when chat first said it; this one, the last time
         where = f"{last['offset']} into {last['channel']}'s stream" if last["offset"] else f"in {last['channel']}'s stream"
-        a.line, a.more = [f"Chat last said it on {last['when']}, {where}."], None
+        said = " ".join((args.phrase or "").split())  # the asker's own words, as the engine's sentence names them
+        a.line, a.more = [f"“{said}” was last said on {last['when']}, {where}."], None
         hits["rows"] = [last]
     return _keyword_reply(page, a, stored_refusal=None, question=f"{args.phrase or ''} {args.emote or ''}")
 

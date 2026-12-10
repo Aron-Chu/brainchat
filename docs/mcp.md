@@ -39,16 +39,16 @@ from fields (`query.from_tokens`, as a chip edit does). A `link` is
 (`twvod-<id>`), else null.
 
 What chat said (10 Dec 2026). A first mention, a "how many times" and a search are the engine's text
-answers over every kept line: one short sentence with no link ("Chat first said it on 27 Nov 2026 at
-19:10, 1:41:01 into fakechan07's stream."), and the times in the answer's `hits` block. The
+answers over every kept line: one short sentence with no link ("“zorblax quint” was first said on 27 Nov 2026
+at 19:10, 1:41:01 into fakechan07's stream."), and the times in the answer's `hits` block. The
 connector builds `times` from that block's rows (`at_s` is the row's `offset_s`, the second the line
 was sent, and `link` the row's own Twitch link) and `matches` from its `total`; `unit` is `line`
 (first mention, count) or `window` (search, each time a window's anchor). The block itself never
 leaves: its `phrase`, window IDs and the page's local links stay on the PC. `brainchat_find` with a
 phrase uses the same paths: `first` is the first mention, `last` the block's last time with a
-sentence of its own ("Chat last said it on ..."), `biggest` the engine's search. An emote, with or
+sentence of its own ("“…” was last said on ..."), `biggest` the engine's search. An emote, with or
 without a phrase, still finds Moments at their anchors, since the engine has no line-level path for
-emotes; so does `biggest` for a phrase made only of words the search skips ("hype", "gg").
+emotes; so does `biggest` for a phrase that leaves the search no word at all (a phrase of only common words, like "gg", is searched as given).
 
 The engine reads a text answer over a channel's whole kept chat or its newest stream, and ignores a
 `stream_id` or range otherwise. So with `stream_id` set to a channel's newest stream the connector

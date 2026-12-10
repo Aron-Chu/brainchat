@@ -94,7 +94,7 @@ def test_the_four_questions_get_a_time_and_a_link(world):
         assert reply["answered"] and reply["times"] and reply["times"][0]["link"], (question, reply)
         assert_no_chat(reply, question, env.data, markers)
     assert at["times"][0]["time"] == top["time"] and at["answer"].startswith(top["time"])
-    assert first["answer"].startswith("Chat first said it on") and first["unit"] == "line"
+    assert first["answer"].startswith("“hype” was first said on") and first["unit"] == "line"
     assert emote["answer"].startswith("Most used emote")
 
 
@@ -112,7 +112,7 @@ def test_a_first_mention_is_the_second_the_line_was_sent(world):
     env, markers = world
     reply = ask(env, "when was hype first mentioned")
     assert reply["answered"] and reply["refused"] is None and reply["unit"] == "line", reply
-    assert reply["answer"].startswith("Chat first said it on") and "http" not in reply["answer"]
+    assert reply["answer"].startswith("“hype” was first said on") and "http" not in reply["answer"]
     hits = _engine_hits(env, "when was hype first mentioned")
     assert reply["matches"] == hits["total"] > 1
     row, first = hits["rows"][0], reply["times"][0]
@@ -272,16 +272,16 @@ def test_find_reads_first_last_and_biggest(world):
     env, _ = world
     first, last = find(env, phrase="hype"), find(env, phrase="hype", order="last")
     assert first["matches"] == last["matches"] > 1 and first["unit"] == last["unit"] == "line"
-    assert first["answer"].startswith("Chat first said it on") and last["answer"].startswith("Chat last said it on")
+    assert first["answer"].startswith("“hype” was first said on") and last["answer"].startswith("“hype” was last said on")
     hits = _engine_hits(env, "when was hype first mentioned")
     assert last["times"] == [answers._hit_places(env.page, [hits["last"]])[0]] and len(last["times"]) == 1
     assert last["times"][0]["at_s"] >= first["times"][0]["at_s"]
-    big = find(env, phrase="hype", order="biggest")  # "hype" is a word the engine's search skips
-    assert big["unit"] == "Moment" and "Biggest:" in big["answer"]
+    big = find(env, phrase="hype", order="biggest")  # a phrase of only common words is searched as given
+    assert big["unit"] == "window" and big["answer"].startswith("The best match for “hype” is"), big
     lines, _ = kept(env.data)
     word = next(w for t in lines for w in guard.words(t) if w.isalpha() and len(w) >= 5 and not w.startswith("zq"))
     best = find(env, phrase=word, order="biggest")
-    assert best["unit"] == "window" and best["answer"].startswith("The best match in chat is"), best
+    assert best["unit"] == "window" and best["answer"].startswith("The best match for"), best
     assert find(env, emote="Clap")["unit"] == "Moment"
     assert find(env, emote="no-such-emote")["refused"] == "unknown_emote"
     assert find(env, phrase="hype", channel="nochan99")["refused"] == "unknown_channel"

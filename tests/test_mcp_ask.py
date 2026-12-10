@@ -94,8 +94,57 @@ def test_the_four_questions_get_a_time_and_a_link(world):
         assert reply["answered"] and reply["times"] and reply["times"][0]["link"], (question, reply)
         assert_no_chat(reply, question, env.data, markers)
     assert at["times"][0]["time"] == top["time"] and at["answer"].startswith(top["time"])
-    assert first["answer"].split(".")[1].strip().startswith("First:")
+    assert first["answer"].startswith("Chat first said it on") and first["unit"] == "line"
     assert emote["answer"].startswith("Most used emote")
+
+
+def _engine_hits(env, question: str) -> dict:
+    """The engine's own ``hits`` block for ``question``, asked as Studio asks it."""
+    from chatbrain import ask as ask_mod
+
+    _, ask_id = ask_mod.submit(env.page, question, stream_time=True)
+    hits = answers._hits(ask_mod.one(env.page, ask_id, clock=api_mod._stream_clock(env.page)).answer)
+    assert hits is not None, question
+    return hits
+
+
+def test_a_first_mention_is_the_second_the_line_was_sent(world):
+    env, markers = world
+    reply = ask(env, "when was hype first mentioned")
+    assert reply["answered"] and reply["refused"] is None and reply["unit"] == "line", reply
+    assert reply["answer"].startswith("Chat first said it on") and "http" not in reply["answer"]
+    hits = _engine_hits(env, "when was hype first mentioned")
+    assert reply["matches"] == hits["total"] > 1
+    row, first = hits["rows"][0], reply["times"][0]
+    assert first == {"channel": row["channel"], "stream_id": row["stream_id"], "at_s": row["offset_s"],
+                     "time": row["offset"], "link": row["link"]}  # fmt: skip
+    h, m, s = (int(x) for x in re.findall(r"[0-9]+", first["link"].split("?t=")[1]))
+    assert h * 3600 + m * 60 + s == first["at_s"]
+    assert [t["at_s"] for t in reply["times"]] == [r["offset_s"] for r in hits["rows"][: len(reply["times"])]]
+    assert "phrase" not in json.dumps(reply) and "window_id" not in json.dumps(reply)
+    count = ask(env, "how many times did chat say hype")
+    assert count["answered"] and count["matches"] == hits["total"] and count["unit"] == "line"
+    assert find(env, phrase="hype")["times"] == reply["times"]
+    for r in (reply, count):
+        assert_no_chat(r, "hype", env.data, markers)
+
+
+def test_a_text_answer_reads_a_channel_s_newest_stream_or_refuses(world):
+    env, _ = world
+    top = biggest(env)
+    newest = ask(env, "when was hype first mentioned", stream_id=top["stream_id"])
+    assert newest["answered"] and newest["times"], newest
+    assert {t["stream_id"] for t in newest["times"]} == {top["stream_id"]}
+    older = sorted(s for s in places(env.data) if s.startswith("twvod-") and s != top["stream_id"])
+    for sid in older:
+        reply = ask(env, "when was hype first mentioned", stream_id=sid)
+        if reply["refused"] == "text_newest_stream_only":
+            break
+    else:
+        pytest.fail("no older stream was refused")
+    assert find(env, phrase="hype", stream_id=sid)["refused"] == "text_newest_stream_only"
+    ranged = ask(env, "when was hype first mentioned", stream_id=top["stream_id"], from_s=0, to_s=top["at_s"] + 60)
+    assert ranged["refused"] == "text_newest_stream_only" and not ranged["times"]
 
 
 def test_the_answer_is_the_page_s_answer(world):
@@ -162,12 +211,9 @@ def test_no_tool_result_carries_chat(world):
             assert tools._CODE.fullmatch(exc.code)
             continue
         asked = args.get("question") or args.get("phrase") or args.get("emote")
-        if name == "brainchat_find" and args.get("phrase") in (common, marker, lines[1][:100]):
-            # the asker's own phrase may come back; nothing else from chat
-            reply = {**reply, "answer": reply["answer"].replace(args["phrase"], "")}
-            markers_here = markers - {marker}
-        else:
-            markers_here = markers
+        # the asker's own words may come back (the guard's rule), so a marker they wrote is theirs;
+        # "@" and speaker labels never come back, asked or not
+        markers_here = {m for m in markers if m.lower() not in asked.lower()}
         assert_no_chat(reply, asked, env.data, markers_here)
         answered += reply["answered"]
         if not reply["answered"]:
@@ -182,9 +228,9 @@ def test_no_tool_result_carries_chat(world):
         ("show me the chat lines", "chat_lines_not_shared"),
         ("quote chat at the biggest moment", "chat_lines_not_shared"),
         ("what did chat say at 7:06:00", "chat_lines_not_shared"),
-        ("what did the streamer say at 7:06:00", "not_chat"),
-        ("write me a poem", "words_not_understood"),
-        ("when was hype first mentioned", "words_not_understood"),  # never read as "biggest"
+        ("what did the streamer say at 7:06:00", "streamer_said"),  # the engine's own refusal
+        ("what was the streamer doing at 7:06:00", "not_chat"),  # the engine would read a Moment
+        ("write me a poem", "off_topic"),
         ("what happened at 9:59:00", "no_moment_there"),
     ],
 )
@@ -225,8 +271,18 @@ def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
 def test_find_reads_first_last_and_biggest(world):
     env, _ = world
     first, last = find(env, phrase="hype"), find(env, phrase="hype", order="last")
-    assert first["matches"] == last["matches"] > 1
-    assert "First:" in first["answer"] and "Newest:" in last["answer"]
+    assert first["matches"] == last["matches"] > 1 and first["unit"] == last["unit"] == "line"
+    assert first["answer"].startswith("Chat first said it on") and last["answer"].startswith("Chat last said it on")
+    hits = _engine_hits(env, "when was hype first mentioned")
+    assert last["times"] == [answers._hit_places(env.page, [hits["last"]])[0]] and len(last["times"]) == 1
+    assert last["times"][0]["at_s"] >= first["times"][0]["at_s"]
+    big = find(env, phrase="hype", order="biggest")  # "hype" is a word the engine's search skips
+    assert big["unit"] == "Moment" and "Biggest:" in big["answer"]
+    lines, _ = kept(env.data)
+    word = next(w for t in lines for w in guard.words(t) if w.isalpha() and len(w) >= 5 and not w.startswith("zq"))
+    best = find(env, phrase=word, order="biggest")
+    assert best["unit"] == "window" and best["answer"].startswith("The best match in chat is"), best
+    assert find(env, emote="Clap")["unit"] == "Moment"
     assert find(env, emote="no-such-emote")["refused"] == "unknown_emote"
     assert find(env, phrase="hype", channel="nochan99")["refused"] == "unknown_channel"
     with pytest.raises(ToolFailed) as info:

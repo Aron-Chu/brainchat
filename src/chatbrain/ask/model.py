@@ -206,11 +206,6 @@ def start(page: Any, notes: dict[str, Any], answer: Answer, window_id: str | Non
         return
     st = nr.state()
     agent_mode = getattr(page, "ask_mode", "classic") == "agent"
-    if agent_mode and not st.ok and st.problem == "timeout":
-        from . import agent as agent_mod  # imported here: the agent module imports this one
-
-        if agent_mod.short_cooldown_s(nr) is not None:
-            st = nar.State(cpu=st.cpu, loaded=st.loaded)  # every model is benched a few seconds: the agent waits
     if st.ok:
         m: dict[str, Any] = {"stage": "agent" if agent_mode else "read"}
         if window_id is not None:

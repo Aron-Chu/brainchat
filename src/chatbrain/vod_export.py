@@ -532,8 +532,12 @@ def _fetch_vod_comments(
     sleep: Callable[[float], None] = time.sleep,
     start_s: int = 0,
     end_s: int | None = None,
+    on_page: Callable[[Sequence[RawComment]], None] | None = None,
 ) -> tuple[list[RawComment], bool]:
     """Paginate public Twitch VOD chat via ``VideoCommentsByOffsetOrCursor``, returning ``(comments, truncated)``.
+
+    ``on_page`` gets each page's new lines as they arrive (``chatbrain mention`` shows progress
+    with it, and stops a read early by raising from it).
 
     ``start_s`` and ``end_s`` fetch one part of the VOD: from that offset, up to but not
     including ``end_s``. The first page may hold a few lines from before ``start_s``.
@@ -692,6 +696,8 @@ def _fetch_vod_comments(
 
         if not saw_valid_node:
             raise VodExportError("Twitch GQL comments returned an unexpected response shape (unreadable comment nodes)")
+        if on_page is not None and added_on_page:
+            on_page(comments[-added_on_page:])
         if stop_by_time:
             break
         if len(comments) >= max_comments:

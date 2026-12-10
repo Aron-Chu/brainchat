@@ -181,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         return _key(args)
     if args.name == "doctor":
         return _doctor(args)
+    if args.name == "mention":
+        return _mention(args)
     if args.name == "mcp":
         return _mcp(args)
     if args.name == "account" and args.action == "kick-secret":
@@ -435,6 +437,15 @@ def _parser() -> argparse.ArgumentParser:
         help="skip reading the VOD's viewer clip titles (title, offset and views only) on live exports",
     )
     p.set_defaults(command=_export_vod)
+
+    p = sub.add_parser(
+        "mention",
+        help="the first time a phrase is in a channel's chat, across every past broadcast Twitch still has;"
+        " reads chat from Twitch, stores nothing, prints the date and a link (no data folder needed)",
+    )
+    p.add_argument("channel", metavar="CHANNEL", help="Twitch channel name, e.g. fakechan01")
+    p.add_argument("phrase", nargs="+", metavar="WORD", help="the phrase, quoted or not: lang scott")
+    p.set_defaults(command=None)
 
     p = sub.add_parser(
         "after-stream",
@@ -1227,6 +1238,21 @@ def _hosted_narrator(entry: providers.Provider, args: argparse.Namespace) -> gat
         allow_fallback=not getattr(args, "no_fallback", False),
         transport=_gateway_transport(),
     )
+
+
+def _mention(args: argparse.Namespace) -> int:
+    """``chatbrain mention``: reads Twitch only; opens no data folder and stores nothing."""
+    from . import mention
+
+    phrase = " ".join(args.phrase)
+    try:
+        search = mention.first_mention(args.channel, phrase, transport=_twitch_transport())
+    except (ValueError, vod_export.VodExportError) as exc:
+        print(f"mention: {exc}", file=sys.stderr)
+        return 1
+    for line in mention.report(search, phrase):
+        print(line)
+    return 0
 
 
 def _twitch_transport() -> httpx.BaseTransport | None:

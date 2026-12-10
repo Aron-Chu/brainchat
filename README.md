@@ -25,6 +25,9 @@ All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or loc
   - `export-vod <VOD>`: reads public Twitch VOD metadata and chat from
     `https://gql.twitch.tv/gql` (plus optional 7TV/BTTV/FFZ emote catalogs unless
     `--no-third-party-emotes` is set; `--from-json` makes no network calls).
+  - `mention <CHANNEL> <PHRASE>`: reads a channel's past broadcasts and their chat from
+    `https://gql.twitch.tv/gql`, oldest first, and prints when the phrase first shows up,
+    with a link to that second of the VOD. It stores nothing and needs no data folder.
 - Quick check: `uv sync`, then `uv run pytest -q` (CPU only; Ollama and Label Studio are
   faked in the tests).
 - Tested on Windows.
@@ -377,7 +380,7 @@ $cfg = "$env:LOCALAPPDATA\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
-- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
+- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `mention`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
 - `scripts/schedule-expiry.ps1`: registers the daily `chatbrain expire` task (C27).
 - `src/chatbrain/watch.py`: the channels `chatbrain watch` follows, each VOD's state, each run's counts, and the run lock.
 - `src/chatbrain/streampulse_top.py`: StreamPulse's live channels by viewers, for `watch add --from-streampulse` (names only).

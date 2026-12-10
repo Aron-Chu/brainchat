@@ -34,16 +34,35 @@ There is no tool that deletes or trains, runs SQL, reads a window or exports.
 
 `brainchat_ask` runs the page's own engine (`ask.submit`, then `ask.one` at stream times, as
 Studio's `POST /api/v1/ask` does), so its sentence is the page's. `brainchat_find` builds the query
-from fields (`query.from_tokens`, as a chip edit does), so "when was X first said" reads as earliest,
-never as biggest. A `link` is `https://www.twitch.tv/videos/<id>?t=<h>h<m>m<s>s` for a stream
-exported from a Twitch VOD (`twvod-<id>`), else null.
+from fields (`query.from_tokens`, as a chip edit does). A `link` is
+`https://www.twitch.tv/videos/<id>?t=<h>h<m>m<s>s` for a stream exported from a Twitch VOD
+(`twvod-<id>`), else null.
+
+What chat said (10 Dec 2026). A first mention, a "how many times" and a search are the engine's text
+answers over every kept line: one short sentence with no link ("Chat first said it on 27 Nov 2026 at
+19:10, 1:41:01 into fakechan07's stream."), and the times in the answer's `hits` block. The
+connector builds `times` from that block's rows (`at_s` is the row's `offset_s`, the second the line
+was sent, and `link` the row's own Twitch link) and `matches` from its `total`; `unit` is `line`
+(first mention, count) or `window` (search, each time a window's anchor). The block itself never
+leaves: its `phrase`, window IDs and the page's local links stay on the PC. `brainchat_find` with a
+phrase uses the same paths: `first` is the first mention, `last` the block's last time with a
+sentence of its own ("Chat last said it on ..."), `biggest` the engine's search. An emote, with or
+without a phrase, still finds Moments at their anchors, since the engine has no line-level path for
+emotes; so does `biggest` for a phrase made only of words the search skips ("hype", "gg").
+
+The engine reads a text answer over a channel's whole kept chat or its newest stream, and ignores a
+`stream_id` or range otherwise. So with `stream_id` set to a channel's newest stream the connector
+asks it for that stream; with an older stream or a `from_s`/`to_s` range it refuses with
+`text_newest_stream_only` rather than answer from other streams.
 
 Plain refusals: one sentence, `answered` false, no times, never an answer to a nearby question. The
-codes: the engine's own (`identity`, `on_stream`, and the rest), `words_not_understood` (the keyword
+codes: the engine's own (`identity`, `on_stream`, `off_topic` for "write me a poem", `streamer_said`
+for what the streamer said, and the rest), and the connector's: `words_not_understood` (the keyword
 path dropped words of the question), `chat_lines_not_shared` (asks for quotes, messages or what chat
-said), `not_chat` (what the streamer said or did), `no_moment_there`, `time_needs_range` (a time in
-the question about a channel's older stream: send `from_s`/`to_s`), `would_repeat_chat`,
-`unknown_emote`, `unknown_channel`.
+said at a time: the engine would answer a nearby question), `not_chat` (what the streamer did or was
+doing: the engine would describe a Moment), `no_moment_there`, `time_needs_range` (a time in the
+question about a channel's older stream: send `from_s`/`to_s`; the engine drops it otherwise),
+`text_newest_stream_only`, `would_repeat_chat`, `unknown_emote`, `unknown_channel`.
 
 ## ModelGateway: off unless the server starts with it
 

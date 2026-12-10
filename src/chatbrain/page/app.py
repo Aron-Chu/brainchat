@@ -1537,12 +1537,13 @@ def create_app(
 
 
 def _warm_world(app: FastAPI, page: Page) -> None:
-    """Build the kept World reply (``api.WorldCache``) at page start; a failure leaves it to the first request."""
+    """Build the World's index and newest stream (``api.WorldCache.warm``) at page start; a failure
+    leaves them to the first request."""
     cache = getattr(app.state, "world_cache", None)
     if cache is None:
         return
     try:
-        cache.get(page)
+        cache.warm(page)
     except Exception as e:  # the first request builds it instead
         print(f"page: building the World reply at start failed ({type(e).__name__})", file=sys.stderr)
 

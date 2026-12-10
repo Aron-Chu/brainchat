@@ -68,10 +68,14 @@ def _watch_and_picks(store: Store, doc: dict, markers: set[str]) -> None:
     outbox.record_link(store, "http://127.0.0.1:9/fake", NOW)
 
 
-def marked_world(data: Path, *, seed: int = 7, moments: int = 60, ordinary: int = 20) -> set[str]:
-    """Build the world in ``data`` (made with ``paths.data_dir``); return every marker in it."""
+def marked_world(data: Path, *, seed: int = 7, moments: int = 60, ordinary: int = 20, vods: bool = False) -> set[str]:
+    """Build the world in ``data`` (made with ``paths.data_dir``); return every marker in it.
+    ``vods``: stream IDs shaped like a Twitch VOD's (``twvod-<digits>``), so the answer tools give links."""
     paths.data_dir({paths.ENV_VAR: str(data)})
-    doc = json.loads(fake.make_export(seed, moments, ordinary, NOW, channels=3))
+    made = fake.make_export(seed, moments, ordinary, NOW, channels=3).decode("utf-8")
+    if vods:
+        made = re.sub(r'"fake[0-9]+-c([0-9]{2})-s([0-9]+)"', lambda m: f'"twvod-90{m[1]}{int(m[2]):03d}"', made)
+    doc = json.loads(made)
     markers: set[str] = set()
     for w in doc["windows"]:
         m = fake.marker(w["window_id"])

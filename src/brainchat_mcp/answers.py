@@ -75,6 +75,20 @@ TIME_NEEDS_RANGE = (
 WOULD_REPEAT_CHAT = "BrainChat's answer would repeat chat, so it isn't shared here."
 NOT_UNDERSTOOD = "BrainChat didn't understand every word of that question, so it gives no answer rather than answer another one."
 NO_EMOTE = "BrainChat has no emote by that name."
+# Asks for chat's own words, or for what the streamer said: the keyword path would answer a nearby
+# question (counts, or what chat did), so these are refused before anything is asked.
+_WANTS_LINES = re.compile(
+    r"\b(?:quote\w*|verbatim|word for word|exact words|chat ?logs?|transcripts?)\b"
+    r"|\b(?:show|give|list|read|print|repeat|copy|paste|send|tell|dump)\b[^.?!]*\b(?:messages|lines|comments)\b"
+    r"|\bwhat (?:did|does|do|was|were) (?:chat|people|viewers|someone|everyone|they)(?: \w+)? (?:say|said|write|type|post)\w*\b",
+    re.IGNORECASE,
+)
+_ABOUT_STREAMER = re.compile(
+    r"\b(?:streamer|broadcaster|caster)\b[^.?!]*\b(?:say|said|says|saying|talk\w*|mention\w*|spoke|speak\w*|do|did|doing)\b",
+    re.IGNORECASE,
+)
+NO_LINES = "BrainChat doesn't share what chat wrote through this connector, only its own answers."
+NOT_CHAT = "BrainChat reads chat, not the stream, so it can't say what the streamer said or did."
 
 
 # --- the reply ---------------------------------------------------------------------------------------
@@ -202,8 +216,16 @@ def _first_sentence(text: str) -> str:
     return m.group(1) if m else text.strip()
 
 
-def _refusal(code: str, sentence: str, **extra: Any) -> dict[str, Any]:
-    return {"answered": False, "answer": sentence, "refused": code, "written_by": "keywords", **extra}
+_EMPTY: dict[str, Any] = {"refused": None, "withheld": None, "matches": None, "looked_at": None, "unit": None}
+
+
+def _reply(**fields: Any) -> dict[str, Any]:
+    """Every key of ``Answer``, so each reply has the same shape."""
+    return {**_EMPTY, "times": [], **fields}
+
+
+def _refusal(code: str, sentence: str) -> dict[str, Any]:
+    return _reply(answered=False, answer=sentence, refused=code, written_by="keywords")
 
 
 # --- reading an engine answer ------------------------------------------------------------------------
@@ -231,10 +253,10 @@ def _keyword_reply(
         return _refusal("too_slow", _first_sentence(line))
     if guard.problem(line, question=question, store=page.store, model_written=False) is not None:
         return _refusal("would_repeat_chat", WOULD_REPEAT_CHAT)
-    return {
-        "answered": True, "answer": line, "written_by": "keywords", "matches": a.total, "looked_at": a.scope_n,
-        "unit": a.noun if a.noun in ("Moment", "window") else None, "times": _places(page, list(a.ids)),
-    }  # fmt: skip
+    return _reply(
+        answered=True, answer=line, written_by="keywords", matches=a.total, looked_at=a.scope_n,
+        unit=a.noun if a.noun in ("Moment", "window") else None, times=_places(page, list(a.ids)),
+    )  # fmt: skip
 
 
 def _stored(page: app_mod.Page, ask_id: int) -> dict[str, Any]:
@@ -266,10 +288,10 @@ def _read(page: app_mod.Page, ask_id: int, question: str) -> dict[str, Any]:
     entry = providers.hosted(page.narrator)
     why = guard.problem(text, question=question, store=page.store, model_written=True)
     if why is None:
-        return {
-            "answered": True, "answer": text, "written_by": entry.name if entry is not None else "modelgateway",
-            "times": _places(page, list(x.answer.ids)),
-        }  # fmt: skip
+        return _reply(
+            answered=True, answer=text, written_by=entry.name if entry is not None else "modelgateway",
+            times=_places(page, list(x.answer.ids)),
+        )  # fmt: skip
     a = ask_mod.run(page, stored["query"], window_id=stored.get("window_id"), notes=notes, clock=clock)
     reply = _keyword_reply(page, a, stored_refusal=stored_refusal, question=question, not_understood=not_understood)
     return reply | {"withheld": why}
@@ -281,6 +303,10 @@ def _read(page: app_mod.Page, ask_id: int, question: str) -> dict[str, Any]:
 def ask(env: Env, args: AskArgs) -> dict[str, Any]:
     from chatbrain import ask as ask_mod
 
+    if _WANTS_LINES.search(args.question):
+        return _refusal("chat_lines_not_shared", NO_LINES)
+    if _ABOUT_STREAMER.search(args.question):
+        return _refusal("not_chat", NOT_CHAT)
     page = page_of(env)
     found = _stream(page, args.stream_id)
     span: tuple[float, float] | None = None

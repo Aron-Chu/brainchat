@@ -1,8 +1,9 @@
 """The channels BrainChat follows on its own (``chatbrain watch``), and what each run did.
 
 ``watch run`` (hourly, from ``scripts/schedule-watch.ps1``) looks up each watched channel's
-newest past broadcasts, imports the ones that ended at least an hour ago and less than 60 days
-ago, asks the hosted model about their Moments, and sends picks where the owner switched a
+newest past broadcasts, imports the ones that ended at least an hour ago and less than
+``LOOK_BACK`` (14 days) ago, or ``MAX_TEXT_LIFETIME`` (60 days) for a channel with history on,
+asks the hosted model about their Moments, and sends picks where the owner switched a
 channel on. These tables hold what that needs to skip finished work, to cap calls per day, and
 to show the owner what ran. Channel names, VOD IDs, times, counts and short status notes only:
 never a chat line, a chatter or a title.
@@ -10,7 +11,9 @@ never a chat line, a chatter or a title.
 - ``watch_channels``: the channels to follow. Their streams are imported with every line
   (``export-vod --full-chat``, the default since 9 Dec 2026); ``windows_only`` marks one switched
   back to only the text around Moments (``watch add --no-full-chat``). ``full_chat`` is the older
-  opt-in column, kept in step and no longer read.
+  opt-in column, kept in step and no longer read. ``history`` marks a channel whose runs look
+  back the whole text lifetime (``watch add --history``, owner, 9 Dec 2026) instead of
+  ``LOOK_BACK``: a followed channel's first run then loads 60 days of broadcasts, not 14.
 - ``watch_vods``: one row per VOD a run took up: ``imported`` (Moments still to ask),
   ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
   ``MAX_TRIES`` runs). Rows go ``KEEP`` after the stream ended: longer than chat text lives, so a
@@ -38,6 +41,7 @@ from .export_format import MAX_TEXT_LIFETIME, iso
 from .store import Store
 
 MAX_TRIES = 6  # runs that end with a VOD still failing or unanswered before it is given up
+LOOK_BACK = timedelta(days=14)  # how far back a run looks for broadcasts it hasn't read (history off)
 KEEP = MAX_TEXT_LIFETIME + timedelta(days=1)  # watch_vods and watch_runs rows, after the stream ended / the run started
 STATES = ("imported", "done", "failed", "gave_up")
 
@@ -46,7 +50,8 @@ CREATE TABLE IF NOT EXISTS watch_channels (
     channel   TEXT PRIMARY KEY,
     added_at  TEXT NOT NULL,
     full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1)),
-    windows_only INTEGER NOT NULL DEFAULT 0 CHECK (windows_only IN (0, 1))
+    windows_only INTEGER NOT NULL DEFAULT 0 CHECK (windows_only IN (0, 1)),
+    history   INTEGER NOT NULL DEFAULT 0 CHECK (history IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS watch_vods (
     vod_id     TEXT PRIMARY KEY,
@@ -90,6 +95,10 @@ def ensure(store: Store) -> None:
             store.conn.execute(
                 "ALTER TABLE watch_channels ADD COLUMN windows_only INTEGER NOT NULL DEFAULT 0"
                 " CHECK (windows_only IN (0, 1))"
+            )
+        if "history" not in cols:  # a store from before 9 Dec's per-channel history
+            store.conn.execute(
+                "ALTER TABLE watch_channels ADD COLUMN history INTEGER NOT NULL DEFAULT 0 CHECK (history IN (0, 1))"
             )
         if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
             mark_refetched(store)
@@ -149,6 +158,26 @@ def full_chat_channels(store: Store) -> set[str]:
     """The followed channels whose streams are imported with every line: all but those switched off."""
     with store.lock:
         return {r[0] for r in store.conn.execute("SELECT channel FROM watch_channels WHERE windows_only = 0")}
+
+
+def set_history(store: Store, channel: str, on: bool) -> bool:
+    """Look back the whole text lifetime for this followed channel's broadcasts (on), or only
+    ``LOOK_BACK`` (off, the default). True when it changed."""
+    with store.transaction() as c:
+        cur = c.execute("UPDATE watch_channels SET history = ? WHERE channel = ? AND history <> ?",
+                        (int(on), channel, int(on)))  # fmt: skip
+        return cur.rowcount == 1
+
+
+def history_channels(store: Store) -> set[str]:
+    """The followed channels whose runs look back the whole text lifetime."""
+    with store.lock:
+        return {r[0] for r in store.conn.execute("SELECT channel FROM watch_channels WHERE history = 1")}
+
+
+def look_back(channel: str, history: set[str]) -> timedelta:
+    """How far back a run looks for ``channel``'s broadcasts it hasn't read."""
+    return MAX_TEXT_LIFETIME if channel in history else LOOK_BACK
 
 
 # --- VODs -------------------------------------------------------------------------------------

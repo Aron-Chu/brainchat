@@ -22,6 +22,7 @@ from test_vod_export import SECRET_KEY, _empty_emote_transport
 from chatbrain import cli, gateway, ingest, teacher, vod_export, watch
 from chatbrain.picks import commands
 from chatbrain.picks.replayforge import MemoryLink
+from chatbrain.export_format import MAX_TEXT_LIFETIME
 from chatbrain.store import Store
 
 
@@ -117,7 +118,7 @@ def test_channels_are_added_listed_and_removed(env, capsys):
 
     assert env("watch", "add", "fakechan01", "FakeChan02") == 0
     out = capsys.readouterr().out
-    assert "watch: fakechan01 added; 4 past broadcast(s) from the last 60 days load on the next run" in out
+    assert "watch: fakechan01 added; 4 past broadcast(s) from the last 14 days load on the next run" in out
     assert "watch: fakechan02 added" in out
     # one complete command for every channel named, with this run's --data-dir; nothing to fill in
     assert out.count("picks are off") == 1 and "<" not in out
@@ -479,6 +480,90 @@ def test_channels_import_every_line_unless_switched_to_windows_only(env, monkeyp
     _no_chat(capsys.readouterr().out)
 
 
+def test_a_run_looks_back_14_days_unless_the_channel_has_history_on(env, capsys):
+    old, older, oldest = "910050000", "910060000", "910070000"
+    for vod, days in ((old, 20), (older, 58), (oldest, 70)):  # 70 days: past the text lifetime, never loaded
+        env.twitch.vods[vod] = {"channel": "fakechan01", "started": env.now - timedelta(days=days), "edges": _edges(90)}
+        env.twitch.recent["fakechan01"].append(vod)
+    assert env("watch", "add", "fakechan01", "fakechan02") == 0
+    out = capsys.readouterr().out
+    assert "watch: fakechan01 added; 4 past broadcast(s) from the last 14 days load on the next run\n" in out
+    assert env.at(env.now) == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 4 ended stream(s) to import, 0 live or ended under an hour ago, 0 done before" in out
+    assert not {old, older, oldest} & set(_vods(env))
+
+    assert env("watch", "add", "fakechan01", "--history") == 0
+    out = capsys.readouterr().out
+    assert ("watch: fakechan01 was already followed; 2 past broadcast(s) from the last 60 days load on the next run;"
+            " history on: runs look back 60 days") in out
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 4 VOD(s) done" in out and "picks off; history on (60 days)\n" in out
+    assert "fakechan02: 4 VOD(s) done" in out
+    assert out.count("history on") == 1  # fakechan02 keeps the 14 days
+
+    assert env.at(env.now + timedelta(hours=1)) == 0
+    out = capsys.readouterr().out
+    assert "fakechan01: 2 ended stream(s) to import, 0 live or ended under an hour ago, 4 done before" in out
+    assert "fakechan02: 0 ended stream(s) to import" in out
+    assert _vods(env)[old].state == _vods(env)[older].state == "done" and oldest not in _vods(env)
+    _no_chat(out)
+
+    assert env("watch", "add", "fakechan01", "--no-history") == 0
+    out = capsys.readouterr().out
+    assert "; 0 past broadcast(s) from the last 14 days load on the next run; history off: runs look back 14 days" in out
+    assert env("watch", "list") == 0
+    assert "history on" not in capsys.readouterr().out
+
+
+def test_a_stream_cut_at_the_comment_cap_says_so_with_counts(env, monkeypatch, capsys):
+    assert vod_export.MAX_COMMENTS >= 1_000_000  # the largest stream seen has about 250,000 lines
+    real = vod_export.export_vod
+    monkeypatch.setattr(vod_export, "export_vod", lambda *a, **k: real(*a, **{**k, "max_comments": 60}))
+    assert env("watch", "add", "fakechan01") == 0
+    capsys.readouterr()
+    assert env.at(env.now) == 0
+    out = capsys.readouterr().out
+    assert out.count("window(s) added; comment cap reached at 60 line(s), later chat not read") == 4
+    _no_chat(out)
+
+
+def test_a_store_from_before_history_gains_the_column(tmp_path):
+    with Store(tmp_path / "db.sqlite") as store:
+        with store.lock:
+            store.conn.executescript(
+                "CREATE TABLE watch_channels (channel TEXT PRIMARY KEY, added_at TEXT NOT NULL,"
+                " full_chat INTEGER NOT NULL DEFAULT 1);"
+                "INSERT INTO watch_channels VALUES ('fakechan01', '2026-12-01T00:00:00Z', 1);"
+            )
+        watch.ensure(store)
+        watch.ensure(store)  # twice is fine
+        assert watch.history_channels(store) == set()  # off unless switched on
+        assert watch.look_back("fakechan01", set()) == watch.LOOK_BACK == timedelta(days=14)
+        assert watch.set_history(store, "fakechan01", True) and not watch.set_history(store, "fakechan01", True)
+        assert watch.history_channels(store) == {"fakechan01"}
+        assert watch.look_back("fakechan01", {"fakechan01"}) == MAX_TEXT_LIFETIME
+        assert not watch.set_history(store, "fakechan99", True)  # not followed: nothing to switch
+        assert watch.set_history(store, "fakechan01", False) and watch.history_channels(store) == set()
+
+
+def test_listing_50_broadcasts_is_one_request():
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen.append(body["variables"])
+        edges = [{"node": {"id": str(900000 + i), "lengthSeconds": 3600, "createdAt": "2026-11-01T00:00:00Z"}}
+                 for i in range(body["variables"]["first"])]  # fmt: skip
+        return httpx.Response(200, json={"data": {"user": {"videos": {"edges": edges}}}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        listed = vod_export.fetch_channel_vods(client, "fakechan01", cli.WATCH_RECENT)
+    assert cli.WATCH_RECENT == 50 and len(listed) == 50
+    assert len(seen) == 1 and seen[0]["first"] == 50
+
+
 class FakeStreamPulse:
     """StreamPulse's public hub: live channels with viewers, and much else BrainChat ignores."""
 
@@ -507,7 +592,7 @@ def test_add_from_streampulse_follows_its_top_live_channels_by_viewers(env, monk
     assert env("watch", "add", "--from-streampulse", "--top", "3") == 0
     out = capsys.readouterr().out
     assert "watch: StreamPulse lists 4 live channel(s); taking its top 3 by viewers" in out
-    assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 60 days" in out
+    assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 14 days" in out
     assert "watch: added fakechan02, fakechan01, fakechan03" in out  # most viewers first, ties by name
     assert (f"watch: picks are off for fakechan02, fakechan01, fakechan03. Switch them on only if your ReplayForge"
             f" workspace may clip them: uv run chatbrain --data-dir {env.data} picks channel fakechan02 fakechan01"
@@ -535,6 +620,7 @@ def test_add_from_streampulse_follows_its_top_live_channels_by_viewers(env, monk
         ((), "name a channel, or add StreamPulse's top channels", 2),
         (("fakechan01", "--top", "5"), "--top goes with --from-streampulse", 2),
         (("--from-streampulse", "--full-chat"), "--full-chat is for channels you name", 2),
+        (("--from-streampulse", "--history"), "--history is for channels you name", 2),
     ],
 )
 def test_add_refuses_what_it_cannot_do(env, monkeypatch, capsys, argv, said, code):

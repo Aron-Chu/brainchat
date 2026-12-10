@@ -177,3 +177,30 @@ def test_a_first_mention_ask_expires_with_the_text_it_found(page):
     ask_mod.submit(page, "When was zorblax quint first mentioned in fakechan01?")
     (expires,) = page.store.conn.execute("SELECT expires_at FROM asks ORDER BY id DESC LIMIT 1").fetchone()
     assert expires.startswith((NOW - timedelta(days=20) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M"))
+
+
+def test_a_line_in_a_short_leftover_after_the_last_full_window_is_kept_and_found(tmp_path):
+    """A 280 s stream tiles as 0-120 s and 120-240 s; the last 40 s get one more window (160-280 s),
+    so a line said 260 s in is stored and a first-mention ask finds it (9 Dec 2026; was dropped)."""
+    from chatbrain import vod_export
+
+    meta = vod_export.VodMeta(vod_id="900000003", channel="fakechan01", title="made-up",
+                              started_at=NOW - timedelta(days=2), duration_s=280)  # fmt: skip
+    comments = [
+        vod_export.RawComment(f"c{k}", sec * 1000, f"u{k % 3}", None, FILLER[k % len(FILLER)])
+        for k, sec in enumerate(range(5, 235, 25))
+    ]
+    comments.append(vod_export.RawComment("c99", 260_000, "u7", None, "anyone know zorblax quint"))
+    res = vod_export.build_vod_export(meta, comments, now=NOW, full_chat=True)
+    assert res.moments == 0
+    src = tmp_path / "inbox" / "e.json"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(res.payload)
+    with Store(tmp_path / "cb.db") as store:
+        assert ingest.import_export(store, src, tmp_path / "imported", NOW).windows_added == 3
+        app = page_app.create_app(store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+                                  clock=lambda: NOW, hourly=False)  # fmt: skip
+        a = _ask(app.state.page, "When was zorblax quint first mentioned")
+    assert a.ids[0] == "tw900000003-o-00190"  # the leftover's window: 160-280 s
+    assert "4:20 into fakechan01's stream" in a.line[0]
+    assert "https://www.twitch.tv/videos/900000003?t=0h4m20s" in a.line[0]

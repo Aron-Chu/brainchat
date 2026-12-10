@@ -100,7 +100,7 @@ to private design notes that are not part of this repo.
    `watch run` by hand or hourly:
 
    ```
-   uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat]
+   uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat] [--history | --no-history]
    uv run chatbrain watch add --from-streampulse [--top 50]
    uv run chatbrain watch run [--max-vods 30] [--fetch-workers 1] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
    uv run chatbrain watch list
@@ -112,9 +112,14 @@ to private design notes that are not part of this repo.
    that moment's top channels. Chat never comes from StreamPulse: every channel's chat comes
    from Twitch's VOD replay. A channel's streams are imported with every line (the default
    since 9 Dec 2026); `--no-full-chat` switches a channel to only the text around Moments
-   for streams imported from then on, and `--full-chat` switches it back.
+   for streams imported from then on, and `--full-chat` switches it back. `--history` makes
+   runs look back 60 days (as long as chat text is kept) for that channel's broadcasts not
+   read yet, instead of 14; it is off by default, because the first run after it loads every
+   line of each of those broadcasts and asks about their Moments. `--no-history` switches it
+   back. `watch list` shows both settings per channel.
 
-   Each run imports each stream that ended over 1 hour and under 60 days ago, up to
+   Each run imports each stream that ended over 1 hour and under 14 days ago (60 for a
+   channel with `--history`), up to
    `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once
    (1 by default: Twitch caps how fast one machine reads chat, about 100,000 lines in 5
    minutes, and answers a burst with empty pages), ahead of the one being imported. An empty
@@ -123,8 +128,8 @@ to private design notes that are not part of this repo.
    strongest Moments (the most people posting). Then it asks about the rest, newest stream
    first, while calls last, keeping `--top-moments` calls per watched channel of the day's
    `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on.
-   It looks at each channel's newest 50 past broadcasts, so a channel with more than 50 in
-   60 days has its oldest ones out of reach. A stream is read once (the owner's decision,
+   It looks at each channel's newest 50 past broadcasts (one request per channel), so a
+   history channel with more than 50 in 60 days has its oldest ones out of reach. A stream is read once (the owner's decision,
    9 Dec 2026): runs no longer fetch streams again every 5 days, so a line a moderator
    deletes after that read stays until the text expires. It
    prints counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;

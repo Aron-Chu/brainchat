@@ -1086,8 +1086,11 @@ def test_export_vod_of_a_long_vod_writes_what_one_fetch_writes(monkeypatch: pyte
     assert export() == in_parts and starts == [0]
 
 
-def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
-    """full_chat=True tiles all active 2-minute intervals outside Moments with zero overlap or identity leaks."""
+def test_export_vod_full_chat_keeps_every_line_once() -> None:
+    """full_chat=True tiles all chat outside Moments: every line in exactly one window, no identity leaks.
+
+    Windows may overlap since 9 Dec 2026 (a gap's last window ends where the gap ends); a line
+    belongs to the first window that covers it, so none is in two."""
     now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
     started = now - timedelta(hours=3)
     meta = vod_export.VodMeta(
@@ -1110,10 +1113,9 @@ def test_export_vod_full_chat_tiles_non_overlapping_windows() -> None:
     res = vod_export.build_vod_export(meta, comments, now=now, max_moments=2, full_chat=True)
     exp = export_format.parse_export(res.payload)
     assert res.moments >= 1 and res.ordinary >= 4
-    # Verify strictly non-overlapping windows and zero duplicate message IDs
-    spans = sorted((w.start_at, w.end_at) for w in exp.windows)
-    for (_s1, e1), (s2, _e2) in zip(spans, spans[1:]):
-        assert e1 <= s2
+    # every line is kept, each in one window only (sent_at tells the made-up lines apart)
+    sent = sorted(w.start_at + timedelta(milliseconds=m.rel_ms) for w in exp.windows for m in w.messages)
+    assert sent == sorted(started + timedelta(milliseconds=c.offset_ms) for c in comments)
     # Each window numbers its own messages m01, m02, ...: no Twitch comment ID reaches the file
     for w in exp.windows:
         width = len(str(len(w.messages)))

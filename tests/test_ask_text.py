@@ -92,22 +92,51 @@ def _ask(page, question: str):
 def test_first_mention_reads_as_a_text_question(page, question):
     q = keywords.parse(question, scheme_mod.load(), q_mod.held(page.store)).query
     assert (q["intent"], q["phrase"].lower(), q["time"]) == ("first_mention", "zorblax quint", "all")
+    assert (q["sort"] == q_mod.COUNT_MENTIONS) == question.startswith("how many times")
 
 
-def test_first_mention_in_a_calm_stretch_with_count_and_times(page):
+def test_first_mention_in_a_calm_stretch_is_one_plain_sentence(page):
     a = _ask(page, "When was zorblax quint first mentioned in fakechan01?")
-    assert len(a.line) == 1  # one sentence by default
-    line = a.line[0]
-    # window 30 of the old stream starts 3,600 s in; the line is 2.0 s into it
-    assert "1:00:02 into fakechan01's stream" in line
-    assert "https://www.twitch.tv/videos/900000001?t=1h0m2s" in line
-    assert "3 times in all across 2 streams" in line  # "quint zorblax" and "zorblax" alone don't count
+    # window 30 of the old stream starts 3,600 s in; the line is 2.0 s into it. Only the first time:
+    # no count, no link (10 Dec 2026: the links are in the hits block, the count and last time too)
+    when = (NOW - timedelta(days=20) + timedelta(seconds=3602)).astimezone()
+    assert a.line == [f"Chat first said it on {when.day} {when:%b %Y} at {when:%H:%M}, 1:00:02 into fakechan01's stream."]
     hits = next(b for b in a.blocks if b["kind"] == "hits")
-    assert hits["total"] == 3
+    assert set(hits) == {"kind", "rows", "total", "order", "asked", "phrase", "streams", "last"}
+    assert (hits["total"], hits["streams"], hits["order"], hits["asked"]) == (3, 2, "earliest", "first")
+    assert hits["phrase"] == "zorblax quint"  # "quint zorblax" and "zorblax" alone don't count
     assert [r["window_id"] for r in hits["rows"]] == [f"{OLD}-w030", f"{NEW}-w010", f"{NEW}-w040"]
     assert [r["offset"] for r in hits["rows"]] == ["1:00:02", "20:02", "1:20:02"]
-    assert all(r["link"].startswith("https://www.twitch.tv/videos/") for r in hits["rows"])
+    assert hits["rows"][0]["link"] == "https://www.twitch.tv/videos/900000001?t=1h0m2s"
+    assert all(set(r) == {"stream_id", "channel", "window_id", "at", "when", "offset_s", "offset", "link"}
+               for r in hits["rows"])  # fmt: skip
+    assert hits["last"] == hits["rows"][-1]
     assert a.ids[0] == f"{OLD}-w030"  # an ordinary window, not a Moment: "0 Moments match" no more
+
+
+@pytest.mark.parametrize(
+    ("question", "sentence"),
+    [
+        ("how many times did chat say zorblax quint", "Chat said it 3 times in what BrainChat still keeps."),
+        ("how often was zorblax quint mentioned in fakechan01", "fakechan01's chat said it 3 times."),
+        ("how many times did chat say zorblax alone", "Chat said it once in what BrainChat still keeps."),
+    ],
+)
+def test_how_many_times_gets_the_count_only(page, question, sentence):
+    a = _ask(page, question)
+    assert a.line == [sentence]
+    hits = next(b for b in a.blocks if b["kind"] == "hits")
+    assert hits["asked"] == "count" and hits["rows"]
+    chips = [c.text for c in q_mod.chips(a.query, scheme_mod.load())]
+    assert "asks: how many times" in chips and not any(c.startswith("sort:") for c in chips)
+
+
+def test_no_text_answer_holds_a_link_or_a_path(page):
+    for question in ("When was zorblax quint first mentioned in fakechan01?", "how many times did chat say zorblax quint",
+                     "the part where chat lost it over the boss fight", "first mention of zorblax quint"):  # fmt: skip
+        line = _ask(page, question).line
+        assert len(line) == 1 and "http" not in line[0] and "/" not in line[0] and "Watch" not in line[0]
+        assert "zorblax" not in line[0] and "boss fight" not in line[0]  # nothing a chat line holds
 
 
 def test_first_mention_of_something_never_said(page):
@@ -124,17 +153,24 @@ def test_half_remembered_moment_finds_where_chat_lost_it(page):
     assert a.ids[0] == f"{NEW}-w050"  # not the stray "boss" lines
     line = a.line[0]
     assert "1:40:" in line and "into fakechan01's stream" in line  # window 50 starts 6,000 s in
-    assert "https://www.twitch.tv/videos/900000002?t=1h40m" in line
-    if q.get("reason") == "on_stream":  # chat alone can't show the fight itself: the answer says so
-        assert line.startswith("Chat alone can't show what happened on stream")
+    assert "http" not in line and "lines said" not in line  # the best match only; the link is in hits
+    hits = next(b for b in a.blocks if b["kind"] == "hits")
+    assert (hits["order"], hits["asked"], hits["last"]) == ("best", "search", None)
+    assert hits["rows"][0]["link"].startswith("https://www.twitch.tv/videos/900000002?t=1h40m")
+    assert hits["rows"][0]["lines"] >= 24
+    if q.get("reason") == "on_stream":  # chat alone can't show the fight itself: the answer says so, briefly
+        assert line.startswith("Chat can't show the screen, but the best match by chat is 1:40:")
+    else:
+        assert line.startswith("The best match in chat is 1:40:")
 
 
 def test_text_answers_never_read_expired_text(page):
     expiry.run(page.store, NOW - timedelta(days=20) + timedelta(days=30), page.test_imported)
     page.test_clock["now"] = NOW - timedelta(days=20) + timedelta(days=30)
     a = _ask(page, "When was zorblax quint first mentioned in fakechan01?")
-    assert "https://www.twitch.tv/videos/900000002?t=0h20m2s" in a.line[0]
-    assert "2 times in all" in a.line[0]
+    assert "20:02 into fakechan01's stream" in a.line[0]
+    hits = next(b for b in a.blocks if b["kind"] == "hits")
+    assert hits["total"] == 2 and hits["rows"][0]["link"] == "https://www.twitch.tv/videos/900000002?t=0h20m2s"
 
 
 @pytest.mark.parametrize(
@@ -152,7 +188,8 @@ def test_text_answers_never_read_expired_text(page):
 def test_more_mention_forms_read_every_line_not_moments(page, question):
     a = _ask(page, question)
     assert a.query["intent"] == "first_mention"
-    assert a.ids[0] == f"{OLD}-w030" and "3 times in all" in a.line[0]
+    assert a.ids[0] == f"{OLD}-w030" and "1:00:02 into fakechan01's stream" in a.line[0]
+    assert next(b for b in a.blocks if b["kind"] == "hits")["total"] == 3
 
 
 @pytest.mark.parametrize(
@@ -203,4 +240,5 @@ def test_a_line_in_a_short_leftover_after_the_last_full_window_is_kept_and_found
         a = _ask(app.state.page, "When was zorblax quint first mentioned")
     assert a.ids[0] == "tw900000003-o-00190"  # the leftover's window: 160-280 s
     assert "4:20 into fakechan01's stream" in a.line[0]
-    assert "https://www.twitch.tv/videos/900000003?t=0h4m20s" in a.line[0]
+    hits = next(b for b in a.blocks if b["kind"] == "hits")
+    assert hits["rows"][0]["link"] == "https://www.twitch.tv/videos/900000003?t=0h4m20s"

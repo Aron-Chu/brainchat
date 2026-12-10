@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..scheme import Scheme
-from .query import KEY_QUESTION, KEYS, LIST_KEYS, VALUE_KEYS, Held, blank, tokens
+from .query import COUNT_MENTIONS, KEY_QUESTION, KEYS, LIST_KEYS, VALUE_KEYS, Held, blank, tokens
 
 WORDS_PATH = Path(__file__).resolve().parents[3] / "config" / "ask_words.json"
 WORDS_FORMAT = "chatbrain-ask-words/1"
@@ -447,6 +447,8 @@ def text_question(question: str, held: Held) -> dict[str, Any] | None:
             if intent == "search_chat" and not search_words(subject):
                 continue
             q = blank() | {"intent": intent, "phrase": subject, "time": "all"}
+            if intent == "first_mention" and n.startswith(("how many times", "how often")):
+                q["sort"] = COUNT_MENTIONS  # the answer gives the count, not the first time
             ch = m.group("ch")
             if ch and ch in held.channels:
                 q["channel"] = [ch]

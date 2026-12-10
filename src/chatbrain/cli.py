@@ -1503,6 +1503,25 @@ def _dur(seconds: float) -> str:
     return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{seconds:.1f} s"
 
 
+def _batch_time(store: Store, stream_id: str, at: datetime) -> datetime:
+    """``at``, or just after ``stream_id``'s latest batch when that is not earlier.
+
+    ``_batch_results`` tells a stream's batches apart by the time they started. A watch run asks
+    a stream twice (its strongest Moments, then the rest), each from the run's ``now``; on
+    Windows ``time.monotonic`` moves in steps of about 15 ms, so with no wait between them both
+    batches got the same time and the second one's line counted the first one's asks too.
+    """
+    with store.lock:
+        (last,) = store.conn.execute(
+            "SELECT MAX(s.created_at) FROM suggestions s JOIN windows w ON w.window_id = s.window_id"
+            " WHERE w.stream_id = ?",
+            (stream_id,),
+        ).fetchone()
+    if last is not None and last >= iso(at):
+        return parse_dt(last, "created_at") + timedelta(microseconds=1)
+    return at
+
+
 def _batch_results(store: Store, stream_id: str, created_s: str) -> tuple[int, Counter[str]]:
     """Answers, and errors by code, that one ``run_gateway`` batch wrote for ``stream_id``."""
     with store.lock:
@@ -1696,7 +1715,7 @@ def _scale_ask(
             time.sleep(wait + 0.1)
             waited += wait + 0.1
         t0 = time.monotonic()
-        at = now + timedelta(seconds=t0 - started)
+        at = _batch_time(store, sid, now + timedelta(seconds=t0 - started))
         why: str | None = None
         try:
             teacher.run_gateway(store, scheme, at, todo[sid], gw, all_moments=True, stream_id=sid, stop_when=capped,

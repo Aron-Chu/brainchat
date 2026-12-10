@@ -519,6 +519,7 @@ class Mentions:
     total: int  # every kept line that said it (exact)
     hits: list[Hit]  # the earliest first, at most ``MENTION_CAP``
     streams: int  # streams it was said in
+    last: Hit | None = None  # the latest line that said it (None when none did)
 
 
 def mentions(
@@ -543,7 +544,18 @@ def mentions(
         cap=MENTION_CAP,
     )
     hits = [Hit(wid, sid, ch, parse_dt(st, "start_at") + timedelta(milliseconds=rel)) for wid, sid, ch, st, rel in rows]
-    return Mentions(int(total or 0), hits, int(streams or 0))
+    last = hits[-1] if hits else None
+    if total and len(hits) < total:  # past the cap: the latest line is read on its own
+        row = ro.rows(
+            f"SELECT m.window_id, w.stream_id, w.channel, w.start_at, m.rel_ms{body}"
+            " ORDER BY julianday(w.start_at) + m.rel_ms / 86400000.0 DESC, m.id DESC",
+            bound,
+            cap=1,
+        )
+        if row:
+            wid, sid, ch, st, rel = row[0]
+            last = Hit(wid, sid, ch, parse_dt(st, "start_at") + timedelta(milliseconds=rel))
+    return Mentions(int(total or 0), hits, int(streams or 0), last)
 
 
 def text_match(intent: str, phrase: str) -> str | None:

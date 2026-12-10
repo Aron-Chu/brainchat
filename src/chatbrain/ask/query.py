@@ -9,8 +9,10 @@ Either way ``check`` re-checks every key and value in Python and fails closed:
 - every value comes from the label scheme, the store (channels held, emote names held) or a
   fixed list here; anything else is dropped as an "ignored: …" chip;
 - ``limit`` is clamped to 1–20 and ``min_posters`` to 1–10000;
-- per-intent rules: ``first_mention`` and ``search_chat`` need a ``phrase``, ``emote_meaning`` needs exactly one emote, ``count`` by channel needs two
-  channels, ``top_moments`` sorts only by a count, ``trend`` groups by day or stream;
+- per-intent rules: ``first_mention`` and ``search_chat`` need a ``phrase`` (a ``first_mention``
+  with sort ``lines``, ``COUNT_MENTIONS``, asks how many times rather than when first),
+  ``emote_meaning`` needs exactly one emote, ``count`` by channel needs two channels,
+  ``top_moments`` sorts only by a count, ``trend`` groups by day or stream;
 - a query it can't use becomes ``cant_answer`` with no reason and three runnable suggestions.
   There is no retry.
 
@@ -41,6 +43,7 @@ INTENTS = (
     "top_emotes", "first_mention", "search_chat", "cant_answer",
 )  # fmt: skip
 TEXT_INTENTS = ("first_mention", "search_chat")  # answered from the text index; they need ``phrase``
+COUNT_MENTIONS = "lines"  # a first_mention's sort when it asks how many times, not when first
 FOLLOW_UPS = ("new", "refine", "about_result")
 QUESTION_KEY = {"doing": "doing", "aimed_at": "aimed", "feeling": "feels", "tone": "tone"}  # scheme -> query
 KEY_QUESTION = {v: k for k, v in QUESTION_KEY.items()}
@@ -464,11 +467,17 @@ def chips(
     didnt: list[str] | tuple[str, ...] = (),
 ) -> list[Chip]:
     """The "Looked for" row: the query's tokens in words, then struck ignored tokens and words."""
-    out = [
-        Chip(t, chip_text(t, scheme), "filter", t in kept)
-        for t in tokens(query)
-        if t.split(":", 1)[0] not in _NO_CHIP and not (t == "limit:5")
-    ]
+    text = query.get("intent") in TEXT_INTENTS
+    out: list[Chip] = []
+    for t in tokens(query):
+        k = t.split(":", 1)[0]
+        if k in _NO_CHIP or t == "limit:5":
+            continue
+        if text and k == "sort":  # a sort means nothing to a text answer, but "how many times" does
+            if query.get("intent") == "first_mention" and t == f"sort:{COUNT_MENTIONS}":
+                out.append(Chip(t, "asks: how many times", "filter", t in kept))
+            continue
+        out.append(Chip(t, chip_text(t, scheme), "filter", t in kept))
     out += [Chip(t, f"ignored: {t}", "ignored") for t in ignored]
     out += [Chip("", f"didn't understand: {w}", "didnt") for w in didnt]
     return out

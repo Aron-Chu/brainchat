@@ -15,7 +15,24 @@ Blocks are plain dicts with a ``kind`` the page renders with one Jinja macro eac
 - ``moment``: one Moment ``m`` (panel extras filled), its ``counted`` rows and every ``questions``;
 - ``evidence``: one Moment ``m`` (panel extras filled) and the ``questions`` asked about;
 - ``notice``: ``text``, plus at most one runnable chip: an ``open`` Moment, or ``run`` =
-  ``(label, tokens)`` the page posts like a follow-up (a refusal's nearest thing it can do).
+  ``(label, tokens)`` the page posts like a follow-up (a refusal's nearest thing it can do);
+- ``hits``: where kept chat said what a text question (``first_mention``, ``search_chat``) looked
+  for. The answer's sentence holds no link, path or URL; the links are here (10 Dec 2026):
+
+  - ``rows``: at most ``sql.HIT_LIST`` places, each ``{stream_id, channel, window_id, at, when,
+    offset_s, offset, link}``: ``at`` the time (ISO, UTC; for a search, the window's anchor),
+    ``when`` that time as the sentence writes it, ``offset_s`` / ``offset`` seconds into the stream
+    (``1:02:30``; None when the stream's start isn't known), ``link`` the Twitch VOD at that second
+    for an imported VOD, else the window's page on this PC. A search's rows add ``lines``: how many
+    of that window's lines said a word looked for;
+  - ``total``: a first mention's every kept line that said it (exact, past the rows listed); a
+    search's windows found (as many as ``rows``);
+  - ``order``: ``"earliest"`` (rows earliest first) or ``"best"`` (rows best match first);
+  - ``asked``: what the sentence answers: ``"first"`` (the first time), ``"count"`` (how many
+    times) or ``"search"`` (the best match);
+  - ``phrase``: the words looked for, as asked;
+  - ``streams``: how many streams those lines (a first mention) or windows (a search) are in;
+  - ``last``: a first mention's latest line, a row like the others (None for a search).
 
 Follow-ups are ``(label, tokens)``: the page posts the tokens to ``/ask/<id>/edit``.
 """
@@ -49,6 +66,7 @@ _UNSURE_ABOUT = {
 SLOW = "That took too long, so BrainChat stopped it. Try a narrower question."
 BANNER = "Asking is limited: the local model isn't running. Words were matched to filters; check the chips."
 ON_STREAM = "Chat alone can't show what happened on stream"
+SCREEN = "Chat can't show the screen"  # a search for something on stream: the short caveat
 CAUSE_UNKNOWN = ON_STREAM + ", so the cause is unknown."
 NO_CAUSE = "Cause unknown · no cause note."
 VIEWERS = "BrainChat counts people who posted, not viewers."
@@ -899,8 +917,9 @@ def _into(row: dict[str, Any]) -> str:
 
 
 def _first_mention(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
-    """When kept chat first said ``phrase`` (its words in order), how many times, and when: one sentence
-    with the first time's link; every time (the first ``HIT_LIST``) in a ``hits`` block."""
+    """When kept chat first said ``phrase`` (its words in order), or how many times (``sort``
+    ``lines``, ``query.COUNT_MENTIONS``): one plain sentence answering just that, with no link; every
+    time (the first ``HIT_LIST``), the count, the streams and the last time in a ``hits`` block."""
     q = a.query
     since, sid = _text_reach(ctx, q)
     found = sql_mod.mentions(ctx.ro, q["phrase"], ctx.now, channels=q["channel"], since=since, stream_id=sid)
@@ -910,26 +929,31 @@ def _first_mention(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         a.line = [f"Nothing in the chat BrainChat still keeps{where} says “{q['phrase']}”."]
         return
     listed = found.hits[: sql_mod.HIT_LIST]
-    bases = _bases(ctx, {h.stream_id for h in listed})
+    last_hit = found.last or found.hits[-1]
+    bases = _bases(ctx, {h.stream_id for h in [*listed, last_hit]})
     rows = [_hit_row(h.stream_id, h.channel, h.window_id, h.at, bases) for h in listed]
+    last = _hit_row(last_hit.stream_id, last_hit.channel, last_hit.window_id, last_hit.at, bases)
     first = rows[0]
-    if found.total == 1:
-        more = ", the only time it was said"
+    count = q.get("sort") == q_mod.COUNT_MENTIONS
+    # "it", not the words asked about: the sentence repeats nothing a chat line holds (the connector
+    # refuses one that does); the words are the block's ``phrase``
+    if count:
+        times = "once" if found.total == 1 else f"{found.total:,} times"
+        whose = f"{q['channel'][0]}'s chat" if len(q["channel"]) == 1 else "Chat"
+        a.line = [f"{whose} said it {times}{'' if q['channel'] else ' in what BrainChat still keeps'}."]
     else:
-        last = found.hits[-1] if len(found.hits) == found.total else None
-        more = f", and {found.total} times in all"
-        if found.streams > 1:
-            more += f" across {found.streams} streams"
-        if last is not None:
-            more += f", last on {_when(last.at)}"
-    a.line = [f"“{q['phrase']}” was first said{where} on {first['when']}, {_into(first)}{more}. Watch at {first['link']}"]
+        a.line = [f"Chat first said it on {first['when']}, {_into(first)}."]
     a.ids = list(dict.fromkeys(r["window_id"] for r in rows))
-    a.blocks.append({"kind": "hits", "rows": rows, "total": found.total})
+    a.blocks.append({
+        "kind": "hits", "rows": rows, "total": found.total, "order": "earliest", "asked": "count" if count else "first",
+        "phrase": q["phrase"], "streams": found.streams, "last": last,
+    })  # fmt: skip
 
 
 def _search_chat(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> bool:
     """The windows of kept chat that best match what was remembered (``phrase``'s words), best
-    first: one sentence with the best match's link. Returns False when nothing matched."""
+    first: one plain sentence naming the best match, with no link (the links are in the ``hits``
+    block). Returns False when nothing matched."""
     q = a.query
     terms = sql_mod.search_terms(q["phrase"] or "")
     since, sid = _text_reach(ctx, q)
@@ -939,17 +963,18 @@ def _search_chat(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> bool:
     caveat = q.get("reason") == "on_stream"
     words = " or ".join(terms)
     if not found:
-        a.line = [(ON_STREAM + ", and" if caveat else "") + f" no chat BrainChat still keeps says {words}.".lstrip()]
-        a.line[0] = a.line[0][0].upper() + a.line[0][1:]
+        a.line = [f"{SCREEN + ', and n' if caveat else 'N'}o chat BrainChat still keeps says {words}."]
         return False
     bases = _bases(ctx, {m.stream_id for m in found})
     rows = [_hit_row(m.stream_id, m.channel, m.window_id, m.anchor_at, bases) | {"lines": m.lines} for m in found]
     best = rows[0]
-    lead = f"{ON_STREAM}; by what chat said, the best match" if caveat else "By what chat said, the best match"
-    said = f"{app_mod.plural(found[0].lines, 'line')} said {words}"
-    a.line = [f"{lead} is {_into(best)} on {best['when']}, where {said}. Watch at {best['link']}"]
+    lead = f"{SCREEN}, but the best match by chat" if caveat else "The best match in chat"
+    a.line = [f"{lead} is {_into(best)}, on {best['when']}."]
     a.ids = [m.window_id for m in found]
-    a.blocks.append({"kind": "hits", "rows": rows, "total": len(found)})
+    a.blocks.append({
+        "kind": "hits", "rows": rows, "total": len(found), "order": "best", "asked": "search",
+        "phrase": q["phrase"], "streams": len({r["stream_id"] for r in rows}), "last": None,
+    })  # fmt: skip
     return True
 
 

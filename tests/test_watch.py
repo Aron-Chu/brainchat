@@ -707,6 +707,28 @@ def test_a_stream_that_keeps_failing_is_given_up(env, capsys):
     assert env.gw.calls == calls
 
 
+def test_each_ask_line_counts_its_own_batch_when_no_wait_comes_between(env, monkeypatch, capsys):
+    """A run asks a stream twice: its strongest Moments, then the rest. With no cooldown wait between
+    the two (a slow machine: the 0.05 s bench was already over), Windows' coarse clock gave both
+    batches the same start time, and the second line counted the first one's asks: "13 asked"."""
+    real = cli._hosted_narrator
+
+    def unbenched(entry, args):
+        gw = real(entry, args)
+        gw._cooldown_s = 0.0
+        return gw
+
+    monkeypatch.setattr(cli, "_hosted_narrator", unbenched)
+    env.twitch.recent["fakechan01"] = ["910010000"]
+    env.gw.fail = lambda call: "500"
+    assert env("watch", "add", "fakechan01") == 0
+    capsys.readouterr()
+    assert env.at(env.now) == 0
+    out = capsys.readouterr().out
+    assert "ask: VOD 910010000: 2 asked, 0 answered, errors: http_500 2" in out
+    assert "ask (rest): VOD 910010000: 11 asked, 0 answered, errors: http_500 11" in out and "waiting" not in out
+
+
 def _delete_message(env, vod: str, offset: int) -> None:
     """Remove one comment from the fake Twitch, as when it is deleted there."""
     edges = env.twitch.vods[vod]["edges"]

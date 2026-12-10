@@ -465,7 +465,7 @@ def text_question(question: str, held: Held) -> dict[str, Any] | None:
 def search_words(text: str) -> list[str]:
     from .sql import search_terms  # sql imports nothing from here
 
-    return search_terms(text)
+    return search_terms(text, strict=True)  # a question of common words alone isn't read as a search
 
 
 def parse(

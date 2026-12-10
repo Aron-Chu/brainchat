@@ -808,18 +808,33 @@ def _finish_model_steps(page: app_mod.Page, ask_id: int) -> None:
 HIT_KEYS = ("stream_id", "channel", "window_id", "at", "when", "offset_s", "offset", "link", "lines")
 
 
-def _reach(q: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """What a text answer searched, as ``ask.answer._text_reach`` sets it from the query: the
-    channels (empty: every channel) and how far back, ``time``: ``24h``, ``7d`` or ``14d`` back from
-    now, ``last_stream`` (the channels' newest stream, ``stream_id``), else ``all`` the chat
-    BrainChat still keeps."""
+REACH_TIMES = ("all", "24h", "7d", "14d", "last_stream", "range")
+
+
+def _reach(q: dict[str, Any], rows: list[dict[str, Any]], block: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What a text answer searched: the engine's own ``reach`` (``ask.answer``'s ``hits`` block),
+    ``{channels, time, stream_id, from_s, to_s}``: the channels (empty: every channel); ``time``
+    ``24h``, ``7d`` or ``14d`` back from now, ``last_stream`` (the channels' newest stream,
+    ``stream_id``), ``range`` (``from_s`` to ``to_s`` seconds into ``stream_id``, the part someone
+    picked) or ``all`` the chat BrainChat still keeps. A block stored without one (before 10 Dec
+    2026) gets it from the query, as the engine read it then."""
+    r = (block or {}).get("reach")
+    if isinstance(r, dict) and r.get("time") in REACH_TIMES:
+        num = (int, float)
+        return {
+            "channels": [c for c in r.get("channels") or [] if isinstance(c, str)],
+            "time": r["time"],
+            "stream_id": r.get("stream_id") if isinstance(r.get("stream_id"), str) else None,
+            "from_s": r.get("from_s") if isinstance(r.get("from_s"), num) else None,
+            "to_s": r.get("to_s") if isinstance(r.get("to_s"), num) else None,
+        }
     from ..ask import sql as sql_mod  # here: ``ask`` builds on ``page.app``
 
     t = q.get("time")
     time = t if t in sql_mod.TIME_SPAN or t == "last_stream" else "all"
     # the one stream a last-stream search read: every row is in it
     sid = rows[0].get("stream_id") if time == "last_stream" and rows else None
-    return {"channels": list(q.get("channel") or []), "time": time, "stream_id": sid}
+    return {"channels": list(q.get("channel") or []), "time": time, "stream_id": sid, "from_s": None, "to_s": None}
 
 
 def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | None:
@@ -840,7 +855,7 @@ def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | N
         "total": total if isinstance(total, int) else len(rows),
         "streams": streams if isinstance(streams, int) else len({r.get("stream_id") for r in rows}),
         "asked": asked if asked in ("first", "count", "search") else None,
-        "reach": _reach(q, rows),
+        "reach": _reach(q, rows, block),
     }
 
 

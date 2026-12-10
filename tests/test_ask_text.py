@@ -100,9 +100,11 @@ def test_first_mention_in_a_calm_stretch_is_one_plain_sentence(page):
     # window 30 of the old stream starts 3,600 s in; the line is 2.0 s into it. Only the first time:
     # no count, no link (10 Dec 2026: the links are in the hits block, the count and last time too)
     when = (NOW - timedelta(days=20) + timedelta(seconds=3602)).astimezone()
-    assert a.line == [f"Chat first said it on {when.day} {when:%b %Y} at {when:%H:%M}, 1:00:02 into fakechan01's stream."]
+    assert a.line == [f"“zorblax quint” was first said on {when.day} {when:%b %Y} at {when:%H:%M}, 1:00:02 into"
+                      " fakechan01's stream."]  # fmt: skip
     hits = next(b for b in a.blocks if b["kind"] == "hits")
-    assert set(hits) == {"kind", "rows", "total", "order", "asked", "phrase", "streams", "last"}
+    assert set(hits) == {"kind", "rows", "total", "order", "asked", "phrase", "streams", "last", "reach"}
+    assert hits["reach"] == {"channels": ["fakechan01"], "time": "all", "stream_id": None, "from_s": None, "to_s": None}
     assert (hits["total"], hits["streams"], hits["order"], hits["asked"]) == (3, 2, "earliest", "first")
     assert hits["phrase"] == "zorblax quint"  # "quint zorblax" and "zorblax" alone don't count
     assert [r["window_id"] for r in hits["rows"]] == [f"{OLD}-w030", f"{NEW}-w010", f"{NEW}-w040"]
@@ -117,9 +119,9 @@ def test_first_mention_in_a_calm_stretch_is_one_plain_sentence(page):
 @pytest.mark.parametrize(
     ("question", "sentence"),
     [
-        ("how many times did chat say zorblax quint", "Chat said it 3 times in what BrainChat still keeps."),
-        ("how often was zorblax quint mentioned in fakechan01", "fakechan01's chat said it 3 times."),
-        ("how many times did chat say zorblax alone", "Chat said it once in what BrainChat still keeps."),
+        ("how many times did chat say zorblax quint", "“zorblax quint” was said 3 times in the chat BrainChat still keeps."),
+        ("how often was zorblax quint mentioned in fakechan01", "“zorblax quint” was said 3 times in fakechan01's kept chat."),
+        ("how many times did chat say zorblax alone", "“zorblax alone” was said once in the chat BrainChat still keeps."),
     ],
 )
 def test_how_many_times_gets_the_count_only(page, question, sentence):
@@ -136,7 +138,6 @@ def test_no_text_answer_holds_a_link_or_a_path(page):
                      "the part where chat lost it over the boss fight", "first mention of zorblax quint"):  # fmt: skip
         line = _ask(page, question).line
         assert len(line) == 1 and "http" not in line[0] and "/" not in line[0] and "Watch" not in line[0]
-        assert "zorblax" not in line[0] and "boss fight" not in line[0]  # nothing a chat line holds
 
 
 def test_first_mention_of_something_never_said(page):
@@ -159,9 +160,10 @@ def test_half_remembered_moment_finds_where_chat_lost_it(page):
     assert hits["rows"][0]["link"].startswith("https://www.twitch.tv/videos/900000002?t=1h40m")
     assert hits["rows"][0]["lines"] >= 24
     if q.get("reason") == "on_stream":  # chat alone can't show the fight itself: the answer says so, briefly
-        assert line.startswith("Chat can't show the screen, but the best match by chat is 1:40:")
+        assert line.startswith("Chat can't show the screen, but the best match by chat for “chat lost it over the boss"
+                               " fight” is 1:40:")  # fmt: skip
     else:
-        assert line.startswith("The best match in chat is 1:40:")
+        assert line.startswith("The best match for “the part where chat lost it over the boss fight” is 1:40:")
 
 
 def test_text_answers_never_read_expired_text(page):
@@ -242,3 +244,99 @@ def test_a_line_in_a_short_leftover_after_the_last_full_window_is_kept_and_found
     assert "4:20 into fakechan01's stream" in a.line[0]
     hits = next(b for b in a.blocks if b["kind"] == "hits")
     assert hits["rows"][0]["link"] == "https://www.twitch.tv/videos/900000003?t=0h4m20s"
+
+
+# --- what a text answer reads: the range picked, the stream it was asked from (10 Dec 2026) ----------
+
+
+def _hits_of(a):
+    return next(b for b in a.blocks if b["kind"] == "hits")
+
+
+def _asked_from(page, question: str, **kw):
+    _, ask_id = ask_mod.submit(page, question, stream_time=True, **kw)
+    return ask_mod.one(page, ask_id).answer
+
+
+def test_a_first_mention_in_a_picked_range_reads_only_that_range(page):
+    # NEW says it 1,202 s and 4,802 s in, OLD 3,602 s in: a range over 4,000-5,000 s of NEW finds the
+    # later line, not NEW's earlier one or OLD's
+    a = _asked_from(page, "when was zorblax quint first mentioned", channel="fakechan01", stream_id=NEW,
+                    span=(4000.0, 5000.0))  # fmt: skip
+    hits = _hits_of(a)
+    assert [r["offset_s"] for r in hits["rows"]] == [4802] and hits["total"] == 1
+    assert "1:20:02 into fakechan01's stream" in a.line[0]
+    assert hits["reach"] == {"channels": ["fakechan01"], "time": "range", "stream_id": NEW, "from_s": 4000.0,
+                             "to_s": 5000.0}  # fmt: skip
+    # only the lines said in the range: the window 4,800-4,920 s crosses this one, its line (4,802 s) is outside
+    a = _asked_from(page, "how many times did chat say zorblax quint", channel="fakechan01", stream_id=NEW,
+                    span=(4803.0, 4900.0))  # fmt: skip
+    hits = _hits_of(a)
+    assert a.line == ["Nothing in that part of fakechan01's stream says “zorblax quint”."]
+    assert (hits["rows"], hits["total"], hits["asked"]) == ([], 0, "count")
+    assert hits["reach"]["time"] == "range" and (hits["reach"]["from_s"], hits["reach"]["to_s"]) == (4803.0, 4900.0)
+
+
+def test_a_search_in_a_picked_range_reads_only_that_range(page):
+    a = _asked_from(page, "the part where chat lost it over the boss fight", channel="fakechan01", stream_id=NEW,
+                    span=(0.0, 3000.0))  # fmt: skip
+    hits = _hits_of(a)
+    # the boss fight is 6,000 s in, outside the range: only the stray "boss" lines (360, 2,400 s) are in it
+    assert hits["rows"] and all(r["stream_id"] == NEW and r["offset_s"] <= 3000 for r in hits["rows"])
+    assert f"{NEW}-w050" not in a.ids
+    assert hits["reach"] == {"channels": ["fakechan01"], "time": "range", "stream_id": NEW, "from_s": 0.0,
+                             "to_s": 3000.0}  # fmt: skip
+
+
+@pytest.fixture
+def two(tmp_path):
+    """fakechan02 says the name a day before fakechan01 does; each has one stream."""
+    import dataclasses
+
+    windows = []
+    for ch, stream, days in (("fakechan01", "twvod-900000011", 3), ("fakechan02", "twvod-900000012", 4)):
+        for i in range(10):
+            texts = [*_filler(i), "zorblax quint again"] if i == 4 else _filler(i)
+            windows.append(dataclasses.replace(_window(stream, NOW - timedelta(days=days), i, texts), channel=ch))
+    src = tmp_path / "inbox" / "e.json"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(dump_export(Export(EXPORT_FORMAT, NOW, "vod", tuple(windows))))
+    store = Store(tmp_path / "cb.db")
+    assert ingest.import_export(store, src, tmp_path / "imported", NOW).windows_added == 20
+    app = page_app.create_app(store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+                              clock=lambda: NOW, hourly=False)  # fmt: skip
+    yield app.state.page
+    store.close()
+
+
+@pytest.mark.parametrize("channel", ["fakechan01", None])  # Studio sends the stream's channel; a bare stream_id too
+def test_an_ask_from_a_streams_page_that_names_no_channel_reads_that_channel(two, channel):
+    a = _asked_from(two, "when was zorblax quint first mentioned", channel=channel, stream_id="twvod-900000011")
+    hits = _hits_of(a)
+    assert {r["channel"] for r in hits["rows"]} == {"fakechan01"} and hits["total"] == 1  # not fakechan02's, a day earlier
+    assert hits["reach"] == {"channels": ["fakechan01"], "time": "all", "stream_id": None, "from_s": None, "to_s": None}
+    assert "fakechan01's stream" in a.line[0]
+    # a question that names the other channel reads that one
+    a = _asked_from(two, "when was zorblax quint first mentioned in fakechan02", channel=channel,
+                    stream_id="twvod-900000011")  # fmt: skip
+    assert _hits_of(a)["reach"]["channels"] == ["fakechan02"] and "fakechan02's stream" in a.line[0]
+    # asked from no stream, a question naming no channel reads every channel: the earlier one is fakechan02's
+    a = _asked_from(two, "when was zorblax quint first mentioned")
+    assert _hits_of(a)["reach"]["channels"] == [] and _hits_of(a)["total"] == 2 and "fakechan02's stream" in a.line[0]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "sentence"),
+    [
+        ("gg", "The best match for “gg” is "),  # every word common: searched as given
+        ("hype", "Nothing in the chat BrainChat still keeps says hype."),
+    ],
+)
+def test_a_search_of_common_words_alone_searches_them(page, phrase, sentence):
+    held = q_mod.held(page.store)
+    checked = q_mod.from_tokens(["intent:search_chat", "time:all", f"phrase:{phrase}"], scheme_mod.load(), held)
+    a = ask_mod.run(page, checked.query, notes={"stream_time": True})
+    assert a.line[0].startswith(sentence) and " says ." not in a.line[0]
+    hits = _hits_of(a)
+    assert hits["reach"] == {"channels": [], "time": "all", "stream_id": None, "from_s": None, "to_s": None}
+    assert bool(hits["rows"]) == (phrase == "gg")

@@ -480,17 +480,21 @@ def fts_phrase(text: str) -> str | None:
     return '"' + " ".join(words) + '"' if words else None
 
 
-def search_terms(text: str) -> list[str]:
-    """The words of a half-remembered question worth looking for, in order, without repeats."""
-    out: list[str] = []
-    for w in _WORD.findall(text.lower()):
-        if w not in SEARCH_STOP and w not in out and not w.isdigit():
-            out.append(w)
-    return out
+def search_terms(text: str, *, strict: bool = False) -> list[str]:
+    """The words of a half-remembered question worth looking for, in order, without repeats: those
+    not in ``SEARCH_STOP``. When every word is one ("gg", "hype"), the words as given, so a search
+    never runs on nothing (10 Dec 2026); ``strict`` keeps the list empty then."""
+    words = [w for w in dict.fromkeys(_WORD.findall(text.lower())) if not w.isdigit()]
+    out = [w for w in words if w not in SEARCH_STOP]
+    return out if out or strict else words
 
 
-def _kept_where(channels: Sequence[str], since: datetime | None, stream_id: str | None) -> tuple[str, list[Any]]:
-    """Windows whose text is still kept, in ``channels`` (all when empty), from ``since``, in ``stream_id``."""
+def _kept_where(
+    channels: Sequence[str], since: datetime | None, stream_id: str | None, until: datetime | None = None
+) -> tuple[str, list[Any]]:
+    """Kept lines (``m``) of windows (``w``) whose text is still kept, in ``channels`` (all when
+    empty), from ``since``, in ``stream_id``. With ``until`` (a range someone picked) only the lines
+    said from ``since`` to ``until`` count, not the rest of a window that crosses either end."""
     where, params = ["w.text_state = 'present'"], []
     if channels:
         where.append("w.channel IN (SELECT value FROM json_each(?))")
@@ -501,6 +505,11 @@ def _kept_where(channels: Sequence[str], since: datetime | None, stream_id: str 
     if stream_id is not None:
         where.append("w.stream_id = ?")
         params.append(stream_id)
+    if until is not None:
+        where.append("w.start_at <= ?")
+        params.append(iso(until))
+        where.append("julianday(w.start_at) + m.rel_ms / 86400000.0 BETWEEN julianday(?) AND julianday(?)")
+        params += [iso(since or datetime.min.replace(tzinfo=until.tzinfo)), iso(until)]
     return " AND ".join(where), params
 
 
@@ -524,13 +533,13 @@ class Mentions:
 
 def mentions(
     ro: ReadOnly, phrase: str, now: datetime, *, channels: Sequence[str] = (), since: datetime | None = None,
-    stream_id: str | None = None,
+    stream_id: str | None = None, until: datetime | None = None,
 ) -> Mentions:
     """Every kept line holding ``phrase``'s words in order, through the text index, earliest first."""
     match = fts_phrase(phrase)
     if match is None:
         return Mentions(0, [], 0)
-    where, params = _kept_where(channels, since, stream_id)
+    where, params = _kept_where(channels, since, stream_id, until)
     body = (
         " FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN windows w ON w.window_id = m.window_id"
         f" WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"
@@ -593,14 +602,14 @@ class Match:
 
 def search(
     ro: ReadOnly, terms: Sequence[str], now: datetime, limit: int, *, channels: Sequence[str] = (),
-    since: datetime | None = None, stream_id: str | None = None,
+    since: datetime | None = None, stream_id: str | None = None, until: datetime | None = None,
 ) -> list[Match]:
     """The windows of kept chat that best match ``terms``, best first: each window's lines that hold
     a term, scored by BM25 (rare words weigh more) and summed, so a stretch where many lines said it
     beats one stray line; lines holding every term (in any order) count again."""
     if not terms:
         return []
-    where, params = _kept_where(channels, since, stream_id)
+    where, params = _kept_where(channels, since, stream_id, until)
     any_q = " OR ".join(f'"{t}"' for t in terms)
     all_q = " AND ".join(f'"{t}"' for t in terms)
     kept = f"JOIN windows w ON w.window_id = m.window_id WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"

@@ -343,7 +343,7 @@ def test_full_product_loop_export_suggest_all_moments_and_show_suggestions(
             w_on = c_on.get("/api/v1/world").json()
             moments_on = w_on["streams"][0]["moments"]
             assert moments_on
-            assert all(m["doing"] == ["laughing"] and m["source"] == "local_model" for m in moments_on)
+            assert all(m["doing"] == ["laughing"] and m["source"] == "model_suggestion" for m in moments_on)
 
             # Ask SQL finds the ModelGateway-labeled laughing Moments!
             headers = {"origin": "http://127.0.0.1:14612", "content-type": "application/json"}

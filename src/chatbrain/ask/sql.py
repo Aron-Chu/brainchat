@@ -244,8 +244,13 @@ def scope(
     stream_spans: Mapping[str, tuple[datetime, datetime]] | None = None,
     stream_time: bool = False,
     at_bare_two_part: bool = False,
+    span: tuple[str, datetime, datetime] | None = None,
 ) -> Scope:
     """The prefix for ``query`` at ``now``. ``window_id`` narrows it to that one window (any kind).
+
+    ``span`` (a stream and two times in it: the part of its graph a viewer picked) narrows it to
+    that stream's windows that overlap the part, with no slack, in place of the query's time and
+    ``at``.
 
     ``period`` keeps windows outside the query's time range, marking the range with ``cur``.
     ``use_at`` False leaves ``at`` out of ``keep`` (``instants`` are still worked out), for the
@@ -270,7 +275,10 @@ def scope(
             where.append("w.channel IN (SELECT value FROM json_each(?))")
             where_p.append(json.dumps(channels))
         t = query.get("time", "last_stream")
-        if t == "last_stream":
+        if span is not None:
+            stream_id = span[0]
+            time_sql, time_p = "w.stream_id = ? AND w.start_at <= ? AND w.end_at >= ?", [stream_id, iso(span[2]), iso(span[1])]
+        elif t == "last_stream":
             stream_id = last_stream(ro, channels)
             time_sql, time_p = ("w.stream_id = ?", [stream_id]) if stream_id else ("0", [])
         elif t in TIME_SPAN:
@@ -282,7 +290,7 @@ def scope(
     # "at": clock time on each local date in reach, or stream offset (H:MM:SS / M:SS), give or take AT_SLACK
     found: list[datetime] = []
     at_fallback: tuple[str, str] | None = None
-    at = query.get("at")
+    at = query.get("at") if span is None else None
     if at:
         span_rows = ro.rows(
             "SELECT w.stream_id, MIN(w.start_at), MAX(w.end_at) FROM windows w WHERE "

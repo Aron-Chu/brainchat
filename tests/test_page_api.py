@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from datetime import timedelta
 
@@ -176,6 +177,23 @@ def test_world_carries_the_channel_picture_once_known(world):
     pics = c.app.state.page.pictures
     pics._urls[s["channel"]] = "https://static-cdn.jtvnw.net/jtv_user_pictures/x-profile_image-70x70.png"
     assert c.get("/api/v1/world").json()["streams"][0]["avatar"] == pics._urls[s["channel"]]
+
+
+def test_world_reply_is_kept_until_what_it_reads_changes(world, monkeypatch):
+    from chatbrain.page import api as api_mod
+
+    built = []
+    real = api_mod.world
+    monkeypatch.setattr(api_mod, "world", lambda page: built.append(1) or real(page))
+    c = pagekit.client(world)
+    first = c.get("/api/v1/world")
+    assert c.get("/api/v1/world").content == first.content
+    assert first.headers["content-type"].startswith("application/json")
+    assert len(built) == 1  # a reload, or a second tab, gets the kept reply
+    a = _with_emote_counts(pagekit.activity_line(world, world.new))
+    assert pagekit.store_activity(world.store, a) == "written"
+    assert c.get("/api/v1/world").json()["rev"] != first.json()["rev"]
+    assert len(built) == 2  # newer counts: built again
 
 
 def test_world_without_counts_says_missing(world):
@@ -610,7 +628,10 @@ def test_world_carries_emote_counts_next_to_bins(world):
     s = next(s for s in w["streams"] if s["stream_id"] == world.new)
     p = s["people"]
     assert p["bins"] == list(a.chatters)
-    assert p["emote_bins"] == list(a.emote_people) and p["top_emotes"] == list(a.top_emotes)
+    # each bin's top emote is its place in the stream's sorted top emote IDs, not the long ID itself
+    assert p["top_emote_ids"] == sorted({t for t in a.top_emotes if t is not None})
+    tops = [None if i is None else p["top_emote_ids"][i] for i in p["top_emotes"]]
+    assert p["emote_bins"] == list(a.emote_people) and tops == list(a.top_emotes)
     assert len(p["emote_bins"]) == len(p["top_emotes"]) == len(p["bins"])
     # missed chat stays missed, in both
     assert [i for i, b in enumerate(p["bins"]) if b is None] == [4, 5, 6]
@@ -622,6 +643,7 @@ def test_world_carries_emote_counts_next_to_bins(world):
     assert not keys(w) & set(NEVER)
     other = next(s for s in w["streams"] if s["stream_id"] != world.new)
     assert other["people"]["emote_bins"] is None and other["people"]["top_emotes"] is None
+    assert other["people"]["top_emote_ids"] is None
 
 
 def test_world_emote_counts_go_with_the_counts(world):
@@ -630,3 +652,82 @@ def test_world_emote_counts_go_with_the_counts(world):
     pagekit.clear_activity(world.store)
     s = next(s for s in pagekit.client(world).get("/api/v1/world").json()["streams"] if s["stream_id"] == world.new)
     assert s["people"] is None  # no counts: no emote counts either
+
+
+# --- asking about a part of a stream (the graph's picked range) ----------------------------------
+
+
+def _part(c, stream_id: str, n: int = 0) -> tuple[dict, list[dict], tuple[float, float]]:
+    """The stream's World row, its Moments, and a part on 10 s edges around its ``n``-th Moment."""
+    s = next(s for s in c.get("/api/v1/world").json()["streams"] if s["stream_id"] == stream_id)
+    m = s["moments"][n]
+    return s, s["moments"], (math.floor(m["from_s"] / 10) * 10, math.ceil(m["to_s"] / 10) * 10)
+
+
+def _overlapping(moments: list[dict], part: tuple[float, float]) -> set[str]:
+    return {m["window_id"] for m in moments if m["from_s"] <= part[1] and m["to_s"] >= part[0]}
+
+
+def test_ask_about_a_part_reaches_only_the_moments_in_it(world):
+    c = pagekit.client(world)
+    s, ms, part = _part(c, world.new)
+    inside = _overlapping(ms, part)
+    assert inside and len(inside) < len(ms)  # the part leaves some Moments out
+    a = ask(c, {"q": "What happened here?", "stream_id": world.new, "from_s": part[0], "to_s": part[1]})
+    assert a.status_code == 200, a.text
+    a = a.json()
+    assert a["ids"] and set(a["ids"]) <= inside and ms[0]["window_id"] in a["ids"]
+    whole = ask(c, {"q": "What happened here?", "stream_id": world.new}).json()
+    assert set(whole["ids"]) - inside  # without the part, the answer reaches past it
+
+
+def test_ask_about_a_part_of_an_older_stream_stays_on_it(world):
+    c = pagekit.client(world)
+    s, ms, part = _part(c, world.old)
+    a = ask(c, {"q": "What happened here?", "stream_id": world.old, "from_s": part[0], "to_s": part[1]}).json()
+    assert a["streams"] == [world.old] and set(a["ids"]) <= _overlapping(ms, part)
+
+
+def test_ask_part_beats_a_time_in_the_words_and_follow_ups_keep_it(world):
+    from chatbrain.page import api as api_mod
+
+    c = pagekit.client(world)
+    s, ms, part = _part(c, world.new)
+    inside = _overlapping(ms, part)
+    last = ms[-1]
+    at = api_mod.offset_text(last["anchor_s"])  # a time well outside the part
+    a = ask(c, {"q": f"What happened at {at}?", "stream_id": world.new, "from_s": part[0], "to_s": part[1]}).json()
+    assert a["ids"] and set(a["ids"]) <= inside
+    # a follow-up sending the thread alone (a suggestion button) keeps the part
+    b = ask(c, {"q": "only the laughing ones", "thread_id": a["thread_id"]}).json()
+    assert set(b["ids"]) <= inside
+    notes = json.loads(
+        world.store.conn.execute("SELECT query_json FROM asks WHERE id = ?", (b["ask_id"],)).fetchone()[0]
+    )["notes"]
+    assert notes["span"] == [part[0], part[1]] and notes["stream_id"] == world.new
+    # Studio sends its stream with every ask: without the part, the part is dropped
+    d = ask(c, {"q": "What happened here?", "thread_id": a["thread_id"], "stream_id": world.new}).json()
+    stored = world.store.conn.execute("SELECT query_json FROM asks WHERE id = ?", (d["ask_id"],)).fetchone()[0]
+    assert "span" not in json.loads(stored)["notes"]
+
+
+@pytest.mark.parametrize(
+    "extra, needs_stream",
+    [
+        ({"from_s": 10}, True),  # one edge alone
+        ({"to_s": 20}, True),
+        ({"from_s": 20, "to_s": 20}, True),  # empty
+        ({"from_s": 30, "to_s": 20}, True),  # backwards
+        ({"from_s": -10, "to_s": 20}, True),  # before the start
+        ({"from_s": 0, "to_s": 10_000_000}, True),  # past the end
+        ({"from_s": True, "to_s": 20}, True),  # not a number
+        ({"from_s": "0", "to_s": "20"}, True),
+        ({"from_s": 0, "to_s": 20}, False),  # no stream to count from
+    ],
+)
+def test_ask_part_is_refused_when_it_isnt_a_part_of_the_stream(world, extra, needs_stream):
+    c = pagekit.client(world)
+    body = {"q": "What happened here?", **extra, **({"stream_id": world.new} if needs_stream else {})}
+    r = ask(c, body)
+    assert r.status_code == 400 and r.json()["error"].startswith("Not asked:")
+    assert world.store.conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0

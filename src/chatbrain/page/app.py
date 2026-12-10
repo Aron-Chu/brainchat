@@ -466,6 +466,10 @@ class Page:
     def stream_moments(self, stream_id: str) -> list[Win]:
         return self._wins("w.stream_id = ? AND w.anchor_kind = 'moment'", (stream_id,))
 
+    def moment_windows(self) -> list[Win]:
+        """Every stream's Moments in one read, in each stream's ``stream_moments`` order."""
+        return self._wins("w.anchor_kind = 'moment'", ())
+
     # activity counts: every read takes the handler's one ``now`` (E5)
 
     def activity(self, stream_id: str, now: datetime) -> StreamActivity | None:
@@ -1219,6 +1223,8 @@ def create_app(
             ).start()
             if accounts is not None:  # validate and re-read the channel lists once at start, off the request path
                 threading.Thread(target=accounts.hourly, name="chatbrain-accounts-start", daemon=True).start()
+            # build the World reply once now, so Studio's first load doesn't wait for it
+            threading.Thread(target=_warm_world, args=(_app, page), name="chatbrain-page-world", daemon=True).start()
         if page.pictures.fetch is not None:  # off the request path; Studio shows initials until then
             threading.Thread(target=_pictures, args=(page,), name="chatbrain-page-pictures", daemon=True).start()
         if page.narrator is not None and page.preloader is None:  # once per app, not per start
@@ -1526,6 +1532,17 @@ def create_app(
 
         account_api.add_routes(app, page, accounts, render)
     return app
+
+
+def _warm_world(app: FastAPI, page: Page) -> None:
+    """Build the kept World reply (``api.WorldCache``) at page start; a failure leaves it to the first request."""
+    cache = getattr(app.state, "world_cache", None)
+    if cache is None:
+        return
+    try:
+        cache.get(page)
+    except Exception as e:  # the first request builds it instead
+        print(f"page: building the World reply at start failed ({type(e).__name__})", file=sys.stderr)
 
 
 def _preload(page: Page) -> None:

@@ -160,11 +160,15 @@ def submit(
     stream_id: str | None = None,
     stream_time: bool = False,
     tagged_emotes: Sequence[str] | None = None,
+    span: tuple[float, float] | None = None,
 ) -> tuple[str, int]:
     """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``.
 
     ``channel`` (the stream a caller has on screen; the JSON route sets it) keeps a question that
-    names no channel to that one, as if it had named it. A question that names one keeps its own."""
+    names no channel to that one, as if it had named it. A question that names one keeps its own.
+
+    ``span`` (seconds into ``stream_id``, which the caller checked) asks about that part of the
+    stream alone, over any time in the question; a follow-up that sends the thread alone keeps it."""
     started = time.monotonic()
     if not isinstance(question, str) or len(question) > QUESTION_MAX:
         raise Refused(400, f"Not asked: a question is at most {QUESTION_MAX} characters.")
@@ -189,6 +193,8 @@ def submit(
             stream_id = last_notes["stream_id"]
         if channel is None and isinstance(last_notes.get("stream_channel"), str):
             channel = last_notes["stream_channel"]
+        if span is None and isinstance(last_notes.get("span"), list):
+            span = (last_notes["span"][0], last_notes["span"][1])
 
     agent_mode = getattr(page, "ask_mode", "classic") == "agent" and page.narrator is not None
     if agent_mode:
@@ -296,6 +302,10 @@ def submit(
             notes["stream_time"] = True
         if parsed.at_bare_two_part:
             notes["at_bare_two_part"] = True
+        if span is not None and "stream_id" in notes:
+            notes["span"] = [span[0], span[1]]
+            notes.pop("at_bare_two_part", None)
+            q = q | {"at": None}  # the picked part wins over a time in the words
     answer = run(page, q, window_id=wid, notes=notes)
     if answer.closest:
         notes["closest"] = True  # the stored ask keeps its Moment; a re-run still says it wasn't at that time

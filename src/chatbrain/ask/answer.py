@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Literal
 
 from .. import manifest
@@ -120,6 +120,7 @@ class _Ctx:
     stream_spans: dict[str, tuple[datetime, datetime]] = field(default_factory=dict)
     stream_time: bool = False
     at_bare_two_part: bool = False
+    span: tuple[str, datetime, datetime] | None = None
 
     def scope(self, q: dict[str, Any], **kw: Any) -> sql_mod.Scope:
         return sql_mod.scope(
@@ -130,6 +131,7 @@ class _Ctx:
             stream_spans=self.stream_spans,
             stream_time=self.stream_time,
             at_bare_two_part=self.at_bare_two_part,
+            span=self.span,
             **kw,
         )
 
@@ -172,8 +174,9 @@ def run(
         )  # fmt: skip
     use_sug = bool(getattr(page, "show_suggestions", False))
     cte = shown_mod.cte(p, scheme_version=page.scheme.version, review_ids=page.review_ids, use_suggestions=use_sug)
+    span = _span(page, notes, now)
     stream_spans: dict[str, tuple[datetime, datetime]] = {}
-    if q.get("at"):
+    if q.get("at") and span is None:
         for s in page.streams(now):
             _, act = page.counts(s.stream_id, now)
             base = act.started_at if act is not None else s.start
@@ -187,6 +190,7 @@ def run(
                 stream_spans=stream_spans,
                 stream_time=bool(notes.get("stream_time")),
                 at_bare_two_part=bool(notes.get("at_bare_two_part")),
+                span=span,
             )
             _INTENTS[q["intent"]](ctx, a, notes)
             statements = ro.statements
@@ -203,6 +207,20 @@ def run(
     if statements:
         a.steps.append(Step(f"Ran {statements} read-only {'query' if statements == 1 else 'queries'}"))
     return a
+
+
+def _span(page: Any, notes: dict[str, Any], now: datetime) -> tuple[str, datetime, datetime] | None:
+    """The part of a stream the ask is about (``notes["span"]``, seconds into ``notes["stream_id"]``),
+    as times; None without one or for a stream the store no longer has."""
+    raw, sid = notes.get("span"), notes.get("stream_id")
+    if not (isinstance(raw, list) and len(raw) == 2 and isinstance(sid, str)):
+        return None
+    s = next((x for x in page.streams(now) if x.stream_id == sid), None)
+    if s is None:
+        return None
+    act = page.counts(sid, now)[1]
+    base = act.started_at if act is not None else s.start  # where the stream's seconds count from, as the World sets it
+    return sid, base + timedelta(seconds=raw[0]), base + timedelta(seconds=raw[1])
 
 
 def ms_of(value: Any) -> int | None:
@@ -522,7 +540,13 @@ def _count(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         line = f"{f.total} of {app_mod.plural(f.scope_n, 'Moment')} match."
     for r in rows:
         r["v"] = r["k"] / r["n"] if r["n"] else 0.0
-    if notes.get("default_reading"):
+    span = notes.get("span") if ctx.span is not None else None
+    if notes.get("default_reading") and isinstance(span, list):
+        from ..page import api as api_mod  # here: the page's API builds on this module
+
+        # the part picked on the graph, in the stream's own time, as the graph labels it
+        a.line = [f"From {api_mod.offset_text(span[0])} to {api_mod.offset_text(span[1])}: {line}"]
+    elif notes.get("default_reading"):
         when = (
             f"on {app_mod.day(sql_mod.first_anchor(ctx.ro, sc) or ctx.now)}"
             if q["time"] == "last_stream"

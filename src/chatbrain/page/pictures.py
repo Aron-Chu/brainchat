@@ -98,6 +98,11 @@ class Pictures:
         with self._lock:
             return self._urls.get(channel)
 
+    def known(self) -> int:
+        """How many pictures are known; it only grows, so a cached reply can tell it is stale."""
+        with self._lock:
+            return len(self._urls)
+
     def refresh(self, channels: Iterable[str]) -> int:
         """Ask about the channels not asked about yet; return how many pictures were added."""
         if self.fetch is None:

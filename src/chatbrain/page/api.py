@@ -46,20 +46,22 @@ import hashlib
 import json
 import math
 import re
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .. import providers
-from ..export_format import StreamActivity, iso
+from ..export_format import StreamActivity, iso, parse_dt
 from . import app as app_mod
+from . import shown as shown_mod
 
 API_VERSION = 1
 BODY_MAX = 4096  # bytes: a question is at most 300 characters
-ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes", "progress_key")
+ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes", "progress_key", "from_s", "to_s")
 _ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id", "progress_key")
 _PROGRESS_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
 PROGRESS_KEYS_MAX = 64  # the newest progress keys kept; an older key reads as not running
@@ -225,17 +227,28 @@ def _lines(rows: list[tuple], win: app_mod.Win, base: datetime, emotes: _Emotes)
     return out
 
 
-def _preview(page: app_mod.Page, m: app_mod.Moment, base: datetime, emotes: _Emotes) -> list[dict[str, Any]]:
-    """Up to ``PREVIEW_LINES`` chat lines nearest the anchor, while the Moment's text shows."""
-    if not m.visible or not m.chat:
-        return []
-    anchor_ms = (m.win.anchor - m.win.start).total_seconds() * 1000
+# Each Moment's ``PREVIEW_LINES`` lines nearest its anchor, for many Moments in one read: ``i`` is
+# the line's place in its window, as in ``_LINES_SQL``, and ties go to the earlier line.
+_PREVIEW_SQL = (
+    "WITH a(window_id, anchor_ms) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)),"
+    " numbered AS (SELECT m.window_id, ROW_NUMBER() OVER (PARTITION BY m.window_id ORDER BY m.rel_ms, m.message_id) AS i,"
+    " m.rel_ms, m.speaker, m.text, m.emotes_json, a.anchor_ms FROM a JOIN messages m ON m.window_id = a.window_id),"
+    " near AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY window_id ORDER BY ABS(rel_ms - anchor_ms), i) AS k FROM numbered)"
+    " SELECT window_id, i, rel_ms, speaker, text, emotes_json FROM near WHERE k <= ?"
+)
+
+
+def _previews(page: app_mod.Page, ms: list[app_mod.Moment]) -> dict[str, list[tuple]]:
+    """The preview rows of every Moment in ``ms`` whose text shows and has chat, by window ID."""
+    want = [[m.win.window_id, (m.win.anchor - m.win.start).total_seconds() * 1000] for m in ms if m.visible and m.chat]
+    if not want:
+        return {}
     with page.store.lock:
-        rows = page.store.conn.execute(
-            f"SELECT * FROM ({_LINES_SQL}) ORDER BY ABS(rel_ms - ?), i LIMIT ?",
-            (m.win.window_id, anchor_ms, PREVIEW_LINES),
-        ).fetchall()
-    return _lines(rows, m.win, base, emotes)
+        rows = page.store.conn.execute(_PREVIEW_SQL, (json.dumps(want), PREVIEW_LINES)).fetchall()
+    out: dict[str, list[tuple]] = {}
+    for window_id, *row in rows:
+        out.setdefault(window_id, []).append(tuple(row))
+    return out
 
 
 def _top_emotes(m: app_mod.Moment, names: dict[str, str], emotes: _Emotes) -> list[dict[str, Any]]:
@@ -252,15 +265,24 @@ def _top_emotes(m: app_mod.Moment, names: dict[str, str], emotes: _Emotes) -> li
 
 def _emote_bins(act: StreamActivity, names: dict[str, str], emotes: _Emotes) -> dict[str, list[Any] | None]:
     """A stream's emote counts per 10 s (format /4), next to its ``bins``: ``emote_bins`` (people
-    who used an emote) and ``top_emotes`` (the emote ID the most of them used, ``null`` when nobody
+    who used an emote) and ``top_emotes`` (the emote the most of them used, ``null`` when nobody
     did); both ``null`` where a bin was not recorded, and as a whole for a stream without them.
-    Each top emote goes into ``emotes`` with its name (the export's, else the channel's) and picture."""
+
+    ``top_emotes`` holds each bin's place in ``top_emote_ids`` (the stream's top emote IDs, sorted),
+    not the ID: a long stream has thousands of bins and an ID is up to 80 characters. Each top emote
+    goes into ``emotes`` with its name (the export's, else the channel's) and picture."""
     if act.emote_people is None or act.top_emotes is None:
-        return {"emote_bins": None, "top_emotes": None}
+        return {"emote_bins": None, "top_emotes": None, "top_emote_ids": None}
     known = {e.id: e.name for e in act.emote_names}
-    for emote_id in sorted({t for t in act.top_emotes if t is not None}):
+    ids = sorted({t for t in act.top_emotes if t is not None})
+    for emote_id in ids:
         emotes.add(emote_id, known.get(emote_id) or names.get(emote_id, ""))
-    return {"emote_bins": list(act.emote_people), "top_emotes": list(act.top_emotes)}
+    at = {emote_id: i for i, emote_id in enumerate(ids)}
+    return {
+        "emote_bins": list(act.emote_people),
+        "top_emotes": [None if t is None else at[t] for t in act.top_emotes],
+        "top_emote_ids": ids,
+    }
 
 
 def _text_state(m: app_mod.Moment) -> str:
@@ -280,6 +302,8 @@ def _moment(m: app_mod.Moment, base: datetime) -> dict[str, Any]:
 
     doing = m.answers.get("doing")
     kind = doing.kind if doing is not None else "none"
+    if kind == "model" and doing is not None and doing.source == shown_mod.SUGGESTION_SOURCE:
+        kind = "suggestion"  # a stored answer from the teacher or ModelGateway (``suggest``), not a local model
     return {
         "window_id": m.win.window_id,
         "n": m.n,
@@ -294,8 +318,8 @@ def _moment(m: app_mod.Moment, base: datetime) -> dict[str, Any]:
         "aimed_at": first("aimed_at"),
         "feeling": first("feeling"),
         "tone": first("tone"),
-        # who said it: the owner's label, a model's prediction, or nothing
-        "source": {"label": "owner_label", "model": "local_model"}.get(kind, "none"),
+        # who said it: the owner's label, a local model's prediction, a stored model answer, or nothing
+        "source": {"label": "owner_label", "model": "local_model", "suggestion": "model_suggestion"}.get(kind, "none"),
         "messages": m.win.count("n_messages") if "n_messages" in m.win.counts else None,
         "posters": m.win.count("distinct_posters") if "distinct_posters" in m.win.counts else None,
     }
@@ -381,24 +405,41 @@ def world(page: app_mod.Page) -> dict[str, Any]:
     p = page.plan()
     out = []
     emotes = _Emotes()
-    for s in page.streams(now):
+    streams = page.streams(now)
+    # One read each for every stream's Moments, their shown labels and their preview lines, not
+    # one per stream or per Moment (a store of 3,400 Moments took 2.7 s that way).
+    wins_by: dict[str, list[app_mod.Win]] = {}
+    for w in page.moment_windows():
+        wins_by.setdefault(w.stream_id, []).append(w)
+    ms_by: dict[str, list[app_mod.Moment]] = {}
+    for m in page.moments([w for s in streams for w in wins_by.get(s.stream_id, [])], now, p):
+        ms_by.setdefault(m.win.stream_id, []).append(m)
+    previews = _previews(page, [m for ms in ms_by.values() for m in ms])
+    names_by: dict[str, dict[str, str]] = {}
+    usual_by: dict[str, float | None] = {}
+    for s in streams:
         state, act = page.counts(s.stream_id, now)
         base = act.started_at if act is not None else s.start
         end = max(s.end, act.ended_at) if act is not None else s.end
-        wins = page.stream_moments(s.stream_id)
-        ms = page.moments(wins, now, p)
+        wins = wins_by.get(s.stream_id, [])
+        ms = ms_by.get(s.stream_id, [])
         app_mod._number(ms, wins, act)
         people = None
-        names = _emote_names(page, s.channel)
+        if s.channel not in names_by:
+            names_by[s.channel] = _emote_names(page, s.channel)
+        names = names_by[s.channel]
         if act is not None:
             lead = round((act.started_at - base).total_seconds())  # 0: the counts set the base
             people = {"first_s": lead, "bins": list(act.chatters), **_emote_bins(act, names, emotes)}
+            if s.channel not in usual_by:
+                usual_by[s.channel] = page.usual(s.channel, now)
         moments = []
         for m in ms:
             row = _moment(m, base)
             row["emotes"] = _top_emotes(m, names, emotes)
             row["text"] = _text_state(m)
-            row["lines"] = _preview(page, m, base, emotes)
+            rows = previews.get(m.win.window_id)
+            row["lines"] = _lines(rows, m.win, base, emotes) if rows else []
             moments.append(row)
         out.append(
             {
@@ -410,7 +451,7 @@ def world(page: app_mod.Page) -> dict[str, Any]:
                 "bin_s": act.bin_s if act is not None else 10,
                 "counts": state,
                 "people": people,
-                "usual": page.usual(s.channel, now) if act is not None else None,
+                "usual": usual_by[s.channel] if act is not None else None,
                 "avatar": page.pictures.get(s.channel),
                 "moments": moments,
             }
@@ -426,6 +467,66 @@ def world(page: app_mod.Page) -> dict[str, Any]:
         "streams": out,
         "emotes": emotes.out,
     }
+
+
+WORLD_KEEP = timedelta(minutes=10)  # a kept World reply is built again at least this often
+
+# What the World reply reads beyond ``world_rev``: the models in use, the channels' emote names and
+# the Moments' emote tallies.
+_WORLD_KEY_SQL = (
+    "SELECT (SELECT COUNT(*) FROM manifests), (SELECT COUNT(retired_at) FROM manifests),"
+    " (SELECT COUNT(file_deleted_at) FROM manifests), (SELECT COUNT(*) FROM emote_names),"
+    " (SELECT COUNT(*) FROM moment_emotes)"
+)
+# The next time a Moment's text or a stream's counts expire after ``now``: the reply changes then.
+_WORLD_TURN_SQL = (
+    "SELECT MIN(t) FROM (SELECT MIN(text_expires_at) AS t FROM windows"
+    " WHERE text_state = 'present' AND text_expires_at > ?1"
+    " UNION ALL SELECT MIN(expires_at) FROM stream_activity WHERE expires_at > ?1)"
+)
+
+
+class WorldCache:
+    """The World reply's bytes, kept while nothing it reads has changed: building it reads every
+    stream (2 s on 3,400 Moments), so a reload or a second tab gets it at once.
+
+    It is built again when ``world_rev`` or the models, emote names, emote tallies or channel
+    pictures change, when a Moment's text or a stream's counts expire, when the clock goes back, and
+    at least every ``WORLD_KEEP``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._key: tuple[Any, ...] | None = None
+        self._body = b""
+        self._since: datetime | None = None
+        self._until: datetime | None = None
+
+    def _key_now(self, page: app_mod.Page) -> tuple[Any, ...]:
+        with page.store.lock:
+            extra = tuple(page.store.conn.execute(_WORLD_KEY_SQL).fetchone())
+        return (world_rev(page), extra, page.pictures.known())
+
+    def get(self, page: app_mod.Page) -> bytes:
+        with self._lock:
+            now = page.now()
+            key = self._key_now(page)
+            if (
+                key == self._key
+                and self._since is not None
+                and self._until is not None
+                and self._since <= now < self._until
+            ):
+                return self._body
+            body = json.dumps(
+                world(page), ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")
+            ).encode("utf-8")  # as ``JSONResponse`` writes it
+            with page.store.lock:
+                turn = page.store.conn.execute(_WORLD_TURN_SQL, (iso(now),)).fetchone()[0]
+            until = now + WORLD_KEEP
+            if turn:
+                until = min(until, parse_dt(turn, "expires_at"))
+            self._key, self._body, self._since, self._until = key, body, now, until
+            return body
 
 
 def _provider_label(nr: Any) -> str | None:
@@ -511,12 +612,37 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
     }
 
 
+def _ask_span(page: app_mod.Page, body: dict[str, Any], found: Any) -> tuple[tuple[float, float] | None, str | None]:
+    """The part of the stream an ask is about: ``from_s`` and ``to_s``, seconds into ``stream_id``
+    (the graph sends them on 10 s edges), both or neither. Returns ``(span, None)`` or ``(None, why not)``."""
+    f, t = body.get("from_s"), body.get("to_s")
+    if f is None and t is None:
+        return None, None
+    if f is None or t is None or any(
+        not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x) for x in (f, t)
+    ):
+        return None, "Not asked: send from_s and to_s together, as seconds into the stream."
+    if found is None:
+        return None, "Not asked: from_s and to_s need the stream_id they count from."
+    now = page.now()
+    act = page.counts(found.stream_id, now)[1]
+    base = act.started_at if act is not None else found.start
+    length = (found.end - base).total_seconds()
+    # the graph's last bin may end up to 10 s past the stream's end: that much is read as the end
+    if not 0 <= f < t <= length + 10 or f >= length:
+        return None, "Not asked: that part isn't inside the stream."
+    return (float(f), float(min(t, length))), None
+
+
 def add_routes(app: FastAPI, page: app_mod.Page) -> None:
     from .. import ask as ask_mod
 
+    cache = WorldCache()
+    app.state.world_cache = cache  # the page's start builds it once, off the request path
+
     @app.get("/api/v1/world")
-    def api_world() -> JSONResponse:
-        return JSONResponse(world(page))
+    def api_world() -> Response:
+        return Response(cache.get(page), media_type="application/json")
 
     @app.get("/api/v1/moments/{window_id}/lines")
     def api_moment_lines(window_id: str) -> JSONResponse:
@@ -585,16 +711,20 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
             return _error(400, "Not asked: progress_key is 8 to 64 letters, digits, - or _.")
         channel = None
         stream_id = body.get("stream_id")
+        found = None
         if stream_id is not None:
             found = next((s for s in page.streams(page.now()) if s.stream_id == stream_id), None)
             if found is None:
                 return _error(404, "No such stream.")
             channel = found.channel
+        span, problem = _ask_span(page, body, found)
+        if problem is not None:
+            return _error(400, problem)
         try:
             thread_id, ask_id = await run_in_threadpool(
                 ask_mod.submit, page, body.get("q") or "", thread_id=body.get("thread_id"),
                 window_id=body.get("window_id"), channel=channel, stream_id=stream_id, stream_time=True,
-                tagged_emotes=tagged_emotes,
+                tagged_emotes=tagged_emotes, span=span,
             )  # fmt: skip
             if progress_key is not None:
                 keys = page.api_progress_keys

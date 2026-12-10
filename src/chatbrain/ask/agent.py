@@ -210,6 +210,9 @@ AGENT_SYSTEM = "\n".join((
     "- Speech transcripts are not loaded. Say so only when the answer depends on what the streamer",
     "  said or what happened on screen and chat doesn't show it. Say the stored windows cover only",
     "  part of the stream only when the question is about the whole stream (totals, the full log).",
+    "- If user_ctx includes active_range, the viewer picked that part of the stream on its graph",
+    "  (from_s to to_s, seconds into active_stream_id): answer about that part only, and pass its",
+    "  from_s and to_s to search_chat.",
     "- If user_ctx includes tagged_emotes, the user explicitly tagged those exact emotes via",
     "  autocomplete (7TV/BTTV/FFZ/Twitch/etc.) — prioritize analyzing them with",
     "  search_chat(emote=...) and top_emotes.",
@@ -1543,6 +1546,11 @@ def run_agent(
         user_ctx["active_stream_id"] = default_stream_id
     if focus_window_id:
         user_ctx["active_window_id"] = focus_window_id
+    span = notes.get("span")
+    if default_stream_id and isinstance(span, list) and len(span) == 2:
+        user_ctx["active_range"] = {
+            "from_s": span[0], "to_s": span[1], "text": f"{_fmt_offset(span[0])} to {_fmt_offset(span[1])}",
+        }  # fmt: skip
     raw_tagged = notes.get("tagged_emotes")
     if isinstance(raw_tagged, list) and raw_tagged:
         from ..page import api as api_mod

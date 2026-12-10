@@ -535,7 +535,9 @@ def _format_of(raw: bytes) -> str | None:
 # --- freshness gate -----------------------------------------------------------------------------------
 
 
-def require_fresh_deletion_check(store: Store, now: datetime, max_age: timedelta = MAX_CHECK_AGE) -> None:
+def require_fresh_deletion_check(
+    store: Store, now: datetime, max_age: timedelta = MAX_CHECK_AGE, *, labelling: bool = False
+) -> None:
     """Raise ``StaleDeletionCheck`` unless deletion checks are recent enough to label on.
 
     Checked in this order:
@@ -551,6 +553,11 @@ def require_fresh_deletion_check(store: Store, now: datetime, max_age: timedelta
     2026): broadcasts are no longer read again every 5 days, so a line a moderator deletes
     after that read stays until the text expires. Live windows still need a check from the
     last ``max_age``. Exactly ``max_age`` old still passes.
+
+    ``labelling`` (``deletions``, ``ls-push``, ``train``: the labelling pipeline's deletion-check
+    files) keeps the rule as it was before 9 Dec 2026: every window with text, VOD or live, needs a
+    check from the last ``max_age``, so pushing or training after a week needs a fresh read
+    (``export-vod VOD --import``) or an applied deletion check.
     """
     now_s = iso(now)
     with store.lock:
@@ -570,13 +577,13 @@ def require_fresh_deletion_check(store: Store, now: datetime, max_age: timedelta
         uncovered = store.conn.execute(
             "SELECT COUNT(*) FROM windows w LEFT JOIN checked_windows c ON c.window_id = w.window_id"
             " WHERE w.text_state = 'present'"
-            " AND (c.checked_at IS NULL OR (w.source <> 'vod' AND c.checked_at < ?))",
-            (iso(now - max_age),),
+            " AND (c.checked_at IS NULL OR ((? OR w.source <> 'vod') AND c.checked_at < ?))",
+            (int(labelling), iso(now - max_age)),
         ).fetchone()[0]
         vod_covered = store.conn.execute(
             "SELECT EXISTS (SELECT 1 FROM windows w JOIN checked_windows c ON c.window_id = w.window_id"
             " WHERE w.text_state = 'present' AND w.source = 'vod')"
-        ).fetchone()[0]
+        ).fetchone()[0] and not labelling
     if uncovered:
         raise StaleDeletionCheck(
             f"{uncovered} window(s) with text are not listed by a deletion check from the last {_days(max_age)}"

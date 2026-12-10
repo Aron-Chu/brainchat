@@ -485,7 +485,7 @@ def _window(raw: Any, exported_at: datetime, where: str) -> Window:
     if text_expires_at <= end_at:
         raise ExportRejected(f"{where}.text_expires_at: must be after end_at")
     if text_expires_at > exported_at + MAX_TEXT_LIFETIME:
-        raise ExportRejected(f"{where}.text_expires_at: more than 14 days after exported_at")
+        raise ExportRejected(f"{where}.text_expires_at: more than {MAX_TEXT_LIFETIME.days} days after exported_at")
 
     newest_allowed = exported_at - MIN_MESSAGE_AGE
     messages: list[Message] = []

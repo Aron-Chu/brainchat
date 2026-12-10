@@ -181,9 +181,10 @@ def test_import_writes_tally_with_proxy_deadline_and_reads_live_only(tmp_path):
 def test_import_skips_a_stream_whose_deadline_passed(tmp_path):
     store = Store(tmp_path / "cb.db")
     w = _win("w-1", [_msg(i, f"s{i + 1}", K) for i in range(6)])
-    # Text still present (a made-up long text lifetime), but the window started more than 30 days ago.
-    old = dataclasses.replace(w, start_at=NOW - timedelta(days=31), anchor_at=NOW - timedelta(days=31, seconds=-30),
-                              end_at=NOW - timedelta(days=31, seconds=-120))  # fmt: skip
+    # Text still present (a made-up long text lifetime), but the window started more than ACTIVITY_LIFETIME ago.
+    ago = ACTIVITY_LIFETIME + timedelta(days=1)
+    old = dataclasses.replace(w, start_at=NOW - ago, anchor_at=NOW - ago + timedelta(seconds=30),
+                              end_at=NOW - ago + timedelta(seconds=120))  # fmt: skip
     _import(store, tmp_path, old)
     assert store.window_ids() == ["w-1"]
     assert _rows(store) == []

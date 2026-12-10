@@ -494,6 +494,17 @@ def test_a_vod_window_read_once_stays_covered_while_its_text_lives(tmp_path):
         ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8))
 
 
+def test_the_labelling_path_still_needs_a_check_from_the_last_7_days(tmp_path):
+    """``deletions``, ``ls-push`` and ``train`` keep the rule as it was: a VOD window read once
+    passes them for 7 days, then needs a fresh read or an applied deletion check."""
+    store = Store(tmp_path / "cb.db")
+    _import(store, tmp_path, _win("w-1", expires=NOW + timedelta(days=50)))
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=7), labelling=True)
+    with pytest.raises(ingest.StaleDeletionCheck, match="1 window"):
+        ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8), labelling=True)
+    ingest.require_fresh_deletion_check(store, NOW + timedelta(days=8))  # watch, page and asks still pass
+
+
 def test_a_vod_window_never_read_is_still_refused(tmp_path):
     """Coverage is still needed once: a VOD window whose import could not vouch for it is refused."""
     store = Store(tmp_path / "cb.db")

@@ -91,7 +91,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import expiry, faces, ingest, paths
 from ..export_format import StreamActivity, iso, parse_dt
 from ..scheme import Question, Scheme, validate_answers, validate_cause_source
-from ..store import ActivityState, Store
+from ..store import ACTIVITY_LIFETIME, ActivityState, Store
 from . import activity as activity_mod
 from . import shown as shown_mod
 from .pictures import Pictures
@@ -127,7 +127,7 @@ NOT_SURE_COLOR = "var(--cb-border-strong)"
 # What the glance says in place of the line when a stream has no live counts (Q10's approved copy).
 NO_ACTIVITY = {
     "missing": "This stream's export has no activity counts.",
-    "expired": "Activity counts expired 30 days after this stream started.",
+    "expired": f"Activity counts expired {ACTIVITY_LIFETIME.days} days after this stream started.",
 }
 SECURITY_HEADERS = {
     "Content-Security-Policy": (

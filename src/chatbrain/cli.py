@@ -909,7 +909,7 @@ def _deletions(store: Store, data: Path, now: datetime, args: argparse.Namespace
     for line in r.refused:
         print(f"refused, left in place: {line}")
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
         print("deletion check: fresh")
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
@@ -1005,7 +1005,7 @@ def _ls_push(store: Store, data: Path, now: datetime, args: argparse.Namespace) 
         if _ls_blocked(_run_expiry(store, data, now, args.ls, show_held=False)):
             return 1
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
         return 1
@@ -1135,7 +1135,7 @@ def _train(store: Store, data: Path, now: datetime, args: argparse.Namespace) ->
         print(f"applied deletion checks: {len(changed)} window(s) changed")
         _run_expiry(store, data, now, args.ls, show_held=False)  # deletes word-model files and Label Studio tasks they reach (C5)
     try:
-        ingest.require_fresh_deletion_check(store, now)
+        ingest.require_fresh_deletion_check(store, now, labelling=True)
     except ingest.StaleDeletionCheck as exc:
         print(f"deletion check: stale ({exc})")
         return 1

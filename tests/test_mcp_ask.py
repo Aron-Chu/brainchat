@@ -188,8 +188,14 @@ def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
     sid = next(s for s in older if s not in newest)
     reply = ask(env, "what was the biggest moment", stream_id=sid)
     assert reply["answered"] and {p["stream_id"] for p in reply["times"]} == {sid}
+    long = ask(env, "most used emote", stream_id=sid, from_s=0, to_s=9e6)  # an end past the stream is cut
+    assert long["answered"] and long["answer"].startswith("Most used emote")
     assert ask(env, "what happened at 1:00:00", stream_id=sid)["refused"] == "time_needs_range"
-    for bad, code in (({"from_s": 5}, "range_needs_both_ends"), ({"from_s": 0, "to_s": 9e6}, "range_outside_stream")):
+    for bad, code in (
+        ({"from_s": 5}, "range_needs_both_ends"),
+        ({"from_s": 9e6, "to_s": 9e6 + 60}, "range_outside_stream"),
+        ({"from_s": 60, "to_s": 30}, "range_outside_stream"),
+    ):
         with pytest.raises(ToolFailed) as info:
             ask(env, "what happened", stream_id=sid, **bad)
         assert info.value.code == code

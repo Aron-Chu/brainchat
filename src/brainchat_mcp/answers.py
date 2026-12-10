@@ -316,7 +316,7 @@ def ask(env: Env, args: AskArgs) -> dict[str, Any]:
         if found is None:
             raise ToolFailed("range_needs_stream_id")
         length = _length(page, found)
-        if not args.from_s < args.to_s or args.from_s >= length or args.to_s > length + 10:
+        if not args.from_s < args.to_s or args.from_s >= length:  # an end past the stream is cut to its end
             raise ToolFailed("range_outside_stream")
         span = (float(args.from_s), float(min(args.to_s, length)))
     elif found is not None and found.stream_id != _newest(page, found.channel):

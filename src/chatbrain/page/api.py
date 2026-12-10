@@ -28,8 +28,9 @@ labels only; the ask route also returns the written answer, which can quote chat
   An optional ``progress_key`` (8 to 64 letters, digits, ``-`` or ``_``, made up by Studio) names the ask
   for ``GET /api/v1/ask/progress?key=…``, which returns an agent run's step labels while it runs, so
   Studio can show them live as the page does. A text answer (first mention, count, search) carries
-  ``hits``: every time it found, each with its stream, offset and link (``HIT_KEYS``), so Studio
-  reads times and links from there and never from the sentence.
+  ``hits``: every time it found, each with its stream, offset and link (``HIT_KEYS``), and what it
+  searched (``reach``: which channels, how far back), so Studio reads times, links and what it
+  says it checked from there and never from the sentence.
 
 Studio is served by this same server (``/studio``), so it shows chat as the page does, under the
 same text expiry (C19): while a Moment's text shows, the world carries up to ``PREVIEW_LINES`` of
@@ -807,16 +808,40 @@ def _finish_model_steps(page: app_mod.Page, ask_id: int) -> None:
 HIT_KEYS = ("stream_id", "channel", "window_id", "at", "when", "offset_s", "offset", "link", "lines")
 
 
-def _hits(blocks: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _reach(q: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a text answer searched, as ``ask.answer._text_reach`` sets it from the query: the
+    channels (empty: every channel) and how far back, ``time``: ``24h``, ``7d`` or ``14d`` back from
+    now, ``last_stream`` (the channels' newest stream, ``stream_id``), else ``all`` the chat
+    BrainChat still keeps."""
+    from ..ask import sql as sql_mod  # here: ``ask`` builds on ``page.app``
+
+    t = q.get("time")
+    time = t if t in sql_mod.TIME_SPAN or t == "last_stream" else "all"
+    # the one stream a last-stream search read: every row is in it
+    sid = rows[0].get("stream_id") if time == "last_stream" and rows else None
+    return {"channels": list(q.get("channel") or []), "time": time, "stream_id": sid}
+
+
+def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | None:
     """The answer's ``hits`` block (a first mention, a count or a search: the times chat said it),
-    each row cut to ``HIT_KEYS``, or None when it has none. Studio reads links and times from here,
-    never from the sentence."""
+    each row cut to ``HIT_KEYS``, with what was asked (``asked``: ``first``, ``count`` or
+    ``search``), how many streams the matches are in and what the search read (``reach``); or
+    None when it has none. Studio reads links, times and what it searched from here, never from the
+    sentence."""
     block = next((b for b in blocks if b.get("kind") == "hits"), None)
     if block is None:
         return None
     rows = [{k: r[k] for k in HIT_KEYS if k in r} for r in block.get("rows") or [] if isinstance(r, dict)]
     total = block.get("total")
-    return {"rows": rows, "total": total if isinstance(total, int) else len(rows)}
+    streams = block.get("streams")
+    asked = block.get("asked")
+    return {
+        "rows": rows,
+        "total": total if isinstance(total, int) else len(rows),
+        "streams": streams if isinstance(streams, int) else len({r.get("stream_id") for r in rows}),
+        "asked": asked if asked in ("first", "count", "search") else None,
+        "reach": _reach(q, rows),
+    }
 
 
 def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
@@ -864,7 +889,7 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "steps": [{"label": s.text, "state": s.state, "ms": s.ms} for s in a.steps],
         "suggestions": list(a.suggestions),
         "follow_ups": list(x.agent_follow_ups) if x.agent_follow_ups else [label for label, _toks in a.follow_ups],
-        "hits": _hits(a.blocks),
+        "hits": _hits(a.blocks, q),
     }
 
 

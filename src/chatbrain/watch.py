@@ -1,17 +1,20 @@
 """The channels BrainChat follows on its own (``chatbrain watch``), and what each run did.
 
 ``watch run`` (hourly, from ``scripts/schedule-watch.ps1``) looks up each watched channel's
-newest past broadcasts, imports the ones that ended at least an hour ago and less than 14 days
+newest past broadcasts, imports the ones that ended at least an hour ago and less than 60 days
 ago, asks the hosted model about their Moments, and sends picks where the owner switched a
 channel on. These tables hold what that needs to skip finished work, to cap calls per day, and
 to show the owner what ran. Channel names, VOD IDs, times, counts and short status notes only:
 never a chat line, a chatter or a title.
 
-- ``watch_channels``: the channels to follow; ``full_chat`` marks one whose streams are
-  imported with every line (``export-vod --full-chat``), not only the text around Moments.
+- ``watch_channels``: the channels to follow. Their streams are imported with every line
+  (``export-vod --full-chat``, the default since 9 Dec 2026); ``windows_only`` marks one switched
+  back to only the text around Moments (``watch add --no-full-chat``). ``full_chat`` is the older
+  opt-in column, kept in step and no longer read.
 - ``watch_vods``: one row per VOD a run took up: ``imported`` (Moments still to ask),
   ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
-  ``MAX_TRIES`` runs). Rows go 30 days after the stream ended.
+  ``MAX_TRIES`` runs). Rows go ``KEEP`` after the stream ended: longer than chat text lives, so a
+  run never takes a VOD it already read for a new one (owner, 9 Dec 2026: streams are read once).
 - ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them).
 - ``watch_refetched``: a row once every stream imported before 8 Dec's chat fetch fix was
   fetched again (that fetch could stop early: a burst of chat each hour, nothing between). A
@@ -31,18 +34,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO
 
-from .export_format import iso
+from .export_format import MAX_TEXT_LIFETIME, iso
 from .store import Store
 
 MAX_TRIES = 6  # runs that end with a VOD still failing or unanswered before it is given up
-KEEP = timedelta(days=30)  # watch_vods and watch_runs rows, after the stream ended / the run started
+KEEP = MAX_TEXT_LIFETIME + timedelta(days=1)  # watch_vods and watch_runs rows, after the stream ended / the run started
 STATES = ("imported", "done", "failed", "gave_up")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_channels (
     channel   TEXT PRIMARY KEY,
     added_at  TEXT NOT NULL,
-    full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1))
+    full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1)),
+    windows_only INTEGER NOT NULL DEFAULT 0 CHECK (windows_only IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS watch_vods (
     vod_id     TEXT PRIMARY KEY,
@@ -81,6 +85,11 @@ def ensure(store: Store) -> None:
         if "full_chat" not in cols:  # a store from before 8 Dec's --full-chat
             store.conn.execute(
                 "ALTER TABLE watch_channels ADD COLUMN full_chat INTEGER NOT NULL DEFAULT 0 CHECK (full_chat IN (0, 1))"
+            )
+        if "windows_only" not in cols:  # a store from before 9 Dec's every-line default: all channels go full chat
+            store.conn.execute(
+                "ALTER TABLE watch_channels ADD COLUMN windows_only INTEGER NOT NULL DEFAULT 0"
+                " CHECK (windows_only IN (0, 1))"
             )
         if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
             mark_refetched(store)
@@ -128,17 +137,18 @@ def channels(store: Store) -> list[str]:
 
 
 def set_full_chat(store: Store, channel: str, on: bool) -> bool:
-    """Import this followed channel's streams with every line, or only the text around Moments.
-    True when it changed."""
+    """Import this followed channel's streams with every line (the default), or only the text around
+    Moments. True when it changed."""
     with store.transaction() as c:
-        cur = c.execute("UPDATE watch_channels SET full_chat = ? WHERE channel = ? AND full_chat <> ?",
-                        (int(on), channel, int(on)))  # fmt: skip
+        cur = c.execute("UPDATE watch_channels SET windows_only = ?, full_chat = ? WHERE channel = ?"
+                        " AND windows_only <> ?", (int(not on), int(on), channel, int(not on)))  # fmt: skip
         return cur.rowcount == 1
 
 
 def full_chat_channels(store: Store) -> set[str]:
+    """The followed channels whose streams are imported with every line: all but those switched off."""
     with store.lock:
-        return {r[0] for r in store.conn.execute("SELECT channel FROM watch_channels WHERE full_chat = 1")}
+        return {r[0] for r in store.conn.execute("SELECT channel FROM watch_channels WHERE windows_only = 0")}
 
 
 # --- VODs -------------------------------------------------------------------------------------
@@ -274,7 +284,8 @@ def _unlock(f: IO[bytes]) -> None:
 
 def streams_to_recheck(store: Store, now: datetime, older_than: timedelta) -> list[str]:
     """``export-vod`` streams with a window whose text was last checked before ``now - older_than``
-    (or never): fetched again, before the freshness gate's 7 days run out."""
+    (or never). ``watch run`` uses it only for the one-time fetch again of streams read before 8 Dec's
+    fix (``older_than`` 0); since 9 Dec 2026 it never re-reads a stream on a schedule."""
     with store.lock:
         return [
             r[0]

@@ -9,13 +9,14 @@
    has come (Task 10b; ``asks_deleted``). Labels, features, assignments, predictions,
    manifests and ``emote_names`` stay.
    Also in that transaction (Slice 1, Task 2; Q10): delete every ``stream_activity`` row
-   whose ``expires_at <= now`` (30 days after its stream started) and write its expired
+   whose ``expires_at <= now`` (``store.ACTIVITY_LIFETIME`` after its stream started, so never
+   before its text) and write its expired
    marker (E2), delete the markers whose stream no window names, and delete the
    ``imported_streams`` rows whose path has no open ``imported_files`` row (E9's safety
    net). Activity counts that have not expired stay, even after their windows' text expired.
    Each Moment's top emote (``moment_emotes``, glance F1) goes once its ``expires_at <= now``
    or its stream has a marker; until then it stays, after the text too. A ``/3`` stream's viewer
-   clip titles (``stream_clips``) go the same way, at the stream's end + 14 days at the latest.
+   clip titles (``stream_clips``) go the same way, at the stream's end + ``MAX_TEXT_LIFETIME`` at the latest.
 2. Files (ruling C3): retry deleting import sources the importer could not delete,
    and empty ``imported_dir``. A file found at a logged path is deleted only when it
    is an export whose windows are all in that import's log and, for a ``/2`` file, whose
@@ -30,8 +31,8 @@
    inbox's export and unknown ``.json`` files no import logged (``inbox_files``: a refused
    file, or one never imported). Each also counts as past its text expiry
    (``sources_left_past``, ``inbox_past``) once ``text_due`` has come: the earliest window
-   ``text_expires_at`` the file names, or ``exported_at`` + 14 days if sooner, read leniently;
-   for a file that names neither, its last change + 14 days. Nothing here deletes an inbox
+   ``text_expires_at`` the file names, or ``exported_at`` + ``MAX_TEXT_LIFETIME`` if sooner, read leniently;
+   for a file that names neither, its last change + ``MAX_TEXT_LIFETIME``. Nothing here deletes an inbox
    file (ruling B10: it may be the only copy); the CLI reports the counts on every command.
 3. Word models (C5), in ``models_dir`` (default ``manifest.default_models_dir(store)``, the
    ``models`` folder beside the database). A model's files are always looked for there, as
@@ -69,7 +70,15 @@
    the Label Studio part and is reported by exception type, or as ``NotDeleted``
    when the client says it deleted nothing; the rest stays pending for the next
    run. Without a client the work stays pending and ``ls_tasks_pending`` counts it.
-5. ``VACUUM``, so no deleted page survives in the database file.
+5. ``Store.compact``, only when text was deleted or rewritten since it last ran (a trigger marks
+   ``compact_due`` on every delete of a line, an ask or a clip title, and on every rewrite of a line
+   or an ask, whoever did it: this run, a deletion check, an import, the page): FTS5 ``optimize``
+   rewrites the text index from the words still held, then ``VACUUM`` rewrites the file, then the
+   mark is cleared. A command that deleted nothing rewrites nothing. Both steps are needed: on
+   made-up chat (9 Dec 2026, 249k deleted words), with ``secure_delete=ON`` alone 149-180 deleted
+   words were still readable in live ``messages`` pages (stale copies left by page rebalancing) and
+   one in the index's page-separator table; ``VACUUM`` alone left the separator; ``optimize`` and
+   ``VACUUM`` together left none.
 
 The lock is never held while Label Studio is called.
 """
@@ -129,6 +138,7 @@ class ExpiryResult:
     inbox_past: int = 0  # of those, past their text expiry
     sources_left: int = 0  # imported files the import could not delete yet (retried every run)
     sources_left_past: int = 0  # of those, past their text expiry
+    compacted: bool = False  # text had been deleted, so the text index and the file were rewritten
 
 
 @dataclass(frozen=True)
@@ -191,7 +201,7 @@ def run(
             (now_s,),
         ).rowcount
         asks_deleted = conn.execute("DELETE FROM asks WHERE expires_at <= ?", (now_s,)).rowcount
-        # Q10: activity counts go 30 days after their stream started; the marker keeps only the stream ID (E2).
+        # Q10: activity counts go ACTIVITY_LIFETIME after their stream started; the marker keeps only the stream ID (E2).
         conn.execute(
             "INSERT OR IGNORE INTO stream_activity_expired (stream_id)"
             " SELECT stream_id FROM stream_activity WHERE expires_at <= ?",
@@ -201,7 +211,7 @@ def run(
         # F1: a Moment's top emote goes with its stream's counts, and with any marked stream.
         conn.execute("DELETE FROM moment_emotes WHERE expires_at <= ?", (now_s,))
         conn.execute("DELETE FROM moment_emotes WHERE stream_id IN (SELECT stream_id FROM stream_activity_expired)")
-        # /3: viewer clip titles go at the stream's end + 14 days, with its counts, and with any marked stream.
+        # /3: viewer clip titles go at the stream's end + MAX_TEXT_LIFETIME, with its counts, and with any marked stream.
         conn.execute(
             "DELETE FROM stream_clips WHERE expires_at <= ?"
             " OR stream_id IN (SELECT stream_id FROM stream_activity_expired)",
@@ -221,7 +231,7 @@ def run(
     with store.lock:
         pending = len(_due_tasks(store, now_s))
         compaction_pending = store.conn.execute("SELECT 1 FROM ls_compaction").fetchone() is not None
-    store.vacuum()
+    compacted = store.compact()
     return ExpiryResult(
         windows_expired,
         messages_deleted,
@@ -241,6 +251,7 @@ def run(
         inbox_past=held.inbox_past,
         sources_left=held.sources_left,
         sources_left_past=held.sources_left_past,
+        compacted=compacted,
     )
 
 
@@ -333,9 +344,9 @@ _ALWAYS_DUE = datetime.min.replace(tzinfo=timezone.utc)
 def text_due(path: Path) -> datetime | None:
     """When the chat text ``path`` may hold is due to go, read leniently; None when the file is gone.
 
-    The earliest window ``text_expires_at`` the file names, or its ``exported_at`` + 14 days if
+    The earliest window ``text_expires_at`` the file names, or its ``exported_at`` + ``MAX_TEXT_LIFETIME`` if
     that is sooner; for a file that names neither (unreadable, not JSON, not an export), its
-    last change + 14 days.
+    last change + ``MAX_TEXT_LIFETIME``.
     """
     try:
         raw = path.read_bytes()

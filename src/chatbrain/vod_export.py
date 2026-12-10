@@ -1407,7 +1407,8 @@ def _validate_vod_window(
     if ended_at > exported_at - MIN_MESSAGE_AGE:
         raise VodExportError("VOD ended less than 1 hour ago; wait until moderation has landed")
     if ended_at + MAX_TEXT_LIFETIME <= exported_at:
-        raise VodExportError("VOD ended more than 14 days ago; BrainChat expires chat text after 14 days")
+        days = MAX_TEXT_LIFETIME.days
+        raise VodExportError(f"VOD ended more than {days} days ago; BrainChat expires chat text after {days} days")
     return exported_at, duration_s, ended_at
 
 
@@ -1423,7 +1424,7 @@ def build_vod_export(
     language: str | None = None,
     third_party_emotes: int = 0,
     truncated: bool = False,
-    full_chat: bool = False,
+    full_chat: bool = True,
     clips: Sequence[Clip] | None = None,
 ) -> VodExportResult:
     """Build and strictly validate a ``chatbrain-export/4`` payload from VOD metadata & comments.
@@ -1535,7 +1536,7 @@ def export_vod(
     max_retries: int = 3,
     retry_base_s: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
-    full_chat: bool = False,
+    full_chat: bool = True,
     viewer_clips: bool = True,
 ) -> VodExportResult:
     """Fetch a Twitch VOD (or load a local JSON dump) and return a validated export.

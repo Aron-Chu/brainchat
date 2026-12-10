@@ -20,6 +20,7 @@ filter contradicted, one or more not sure). A not-sure answer never matches a va
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -49,15 +50,23 @@ APPROVED: dict[str, frozenset[str]] = {
          "created_at")  # fmt: skip
     ),
     "predictions": frozenset(("id", "window_id", "model_id", "question", "value_json", "confidence", "created_at")),
-    "messages": frozenset(("window_id", "text")),
+    "messages": frozenset(("id", "window_id", "rel_ms", "text")),
+    # The text index (store.TEXT_INDEX): the MATCH column, its rowid and rank, and the shadow tables
+    # FTS5 itself reads while answering a MATCH. They hold the words of kept text, nothing more.
+    "messages_fts": frozenset(("messages_fts", "text", "rank", "rowid", "ROWID")),
+    "messages_fts_config": frozenset(("k", "v")),
+    "messages_fts_docsize": frozenset(("id", "sz")),
+    "messages_fts_idx": frozenset(("segid", "term", "pgno")),
+    "messages_fts_data": frozenset(("id", "block")),
     "emote_names": frozenset(("channel", "emote_id", "name")),
     "json_each": frozenset(("key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root")),
 }
 FUNCTIONS = frozenset(
     ("json_extract", "json_type", "json_each", "json", "json_array_length", "->", "->>", "row_number", "coalesce",
      "count", "sum", "max", "min", "total", "avg", "abs", "julianday", "date", "like", "lower", "ifnull", "iif",
-     "nullif", "length", "round")  # fmt: skip
+     "nullif", "length", "round", "match", "bm25")  # fmt: skip
 )
+PRAGMAS = frozenset(("data_version",))  # FTS5 reads it before each MATCH
 
 # value key -> (scheme question, shown column)
 VALUE_COLUMNS = {"doing": ("doing", "v_doing"), "aimed": ("aimed_at", "v_aimed"), "feels": ("feeling", "v_feels"),
@@ -105,6 +114,8 @@ def _make_authorizer(*, allow_suggestions: bool = False):
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_FUNCTION:
             return sqlite3.SQLITE_OK if (arg2 or "").lower() in FUNCTIONS else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA:
+            return sqlite3.SQLITE_OK if arg1 in PRAGMAS and arg2 is None and db in ("main", None) else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_DENY
 
     return _auth
@@ -444,6 +455,135 @@ def like_pattern(phrase: str) -> str:
     """``%phrase%`` for ``LIKE ... ESCAPE '!'``, lower case, with ``%``, ``_`` and ``!`` escaped."""
     s = phrase.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
     return f"%{s}%"
+
+
+# --- the text index: first mentions and half-remembered moments --------------------------------
+
+_WORD = re.compile(r"\w+")
+# Words that say how a moment felt or where it was, not what chat said in it: left out of a
+# half-remembered search ("the part where chat lost it over the boss fight" looks for boss, fight).
+SEARCH_STOP = frozenset(
+    "a an and the of in on at to for from with by about over into it its is was were be been am are this that "
+    "these those there then than when where what which who whom how why part bit moment moments time times "
+    "chat chats chatter everyone everybody people someone anyone they them their we us our you your he she "
+    "him her his i me my lost lose losing went go going goes crazy wild nuts insane mad hype hyped freaked "
+    "freak out off up down just really so very all some any one stream streamer did do does had has have "
+    "find show remember remembered said say saying talked talk talking mentioned mention like".split()
+)
+MENTION_CAP = 50_000  # lines read for one first-mention answer (its count stays exact)
+HIT_LIST = 20  # times listed under a first-mention answer
+
+
+def fts_phrase(text: str) -> str | None:
+    """An FTS5 query for ``text``'s words in this order (one quoted phrase), or None with no word."""
+    words = _WORD.findall(text.lower())
+    return '"' + " ".join(words) + '"' if words else None
+
+
+def search_terms(text: str) -> list[str]:
+    """The words of a half-remembered question worth looking for, in order, without repeats."""
+    out: list[str] = []
+    for w in _WORD.findall(text.lower()):
+        if w not in SEARCH_STOP and w not in out and not w.isdigit():
+            out.append(w)
+    return out
+
+
+def _kept_where(channels: Sequence[str], since: datetime | None, stream_id: str | None) -> tuple[str, list[Any]]:
+    """Windows whose text is still kept, in ``channels`` (all when empty), from ``since``, in ``stream_id``."""
+    where, params = ["w.text_state = 'present'"], []
+    if channels:
+        where.append("w.channel IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(list(channels)))
+    if since is not None:
+        where.append("w.end_at >= ?")
+        params.append(iso(since))
+    if stream_id is not None:
+        where.append("w.stream_id = ?")
+        params.append(stream_id)
+    return " AND ".join(where), params
+
+
+@dataclass
+class Hit:
+    """One kept line that said it: where and when (never its text or speaker)."""
+
+    window_id: str
+    stream_id: str
+    channel: str
+    at: datetime
+
+
+@dataclass
+class Mentions:
+    total: int  # every kept line that said it (exact)
+    hits: list[Hit]  # the earliest first, at most ``MENTION_CAP``
+    streams: int  # streams it was said in
+
+
+def mentions(
+    ro: ReadOnly, phrase: str, now: datetime, *, channels: Sequence[str] = (), since: datetime | None = None,
+    stream_id: str | None = None,
+) -> Mentions:
+    """Every kept line holding ``phrase``'s words in order, through the text index, earliest first."""
+    match = fts_phrase(phrase)
+    if match is None:
+        return Mentions(0, [], 0)
+    where, params = _kept_where(channels, since, stream_id)
+    body = (
+        " FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN windows w ON w.window_id = m.window_id"
+        f" WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"
+    )
+    bound = [match, iso(now), *params]
+    total, streams = ro.one(f"SELECT COUNT(*), COUNT(DISTINCT w.stream_id){body}", bound) or (0, 0)
+    rows = ro.rows(
+        f"SELECT m.window_id, w.stream_id, w.channel, w.start_at, m.rel_ms{body}"
+        " ORDER BY julianday(w.start_at) + m.rel_ms / 86400000.0, m.id",
+        bound,
+        cap=MENTION_CAP,
+    )
+    hits = [Hit(wid, sid, ch, parse_dt(st, "start_at") + timedelta(milliseconds=rel)) for wid, sid, ch, st, rel in rows]
+    return Mentions(int(total or 0), hits, int(streams or 0))
+
+
+@dataclass
+class Match:
+    """A window ranked by what chat said in it: ``lines`` matched any word, ``all_words`` every word."""
+
+    window_id: str
+    stream_id: str
+    channel: str
+    anchor_at: datetime
+    score: float
+    lines: int
+    all_words: int
+
+
+def search(
+    ro: ReadOnly, terms: Sequence[str], now: datetime, limit: int, *, channels: Sequence[str] = (),
+    since: datetime | None = None, stream_id: str | None = None,
+) -> list[Match]:
+    """The windows of kept chat that best match ``terms``, best first: each window's lines that hold
+    a term, scored by BM25 (rare words weigh more) and summed, so a stretch where many lines said it
+    beats one stray line; lines holding every term (in any order) count again."""
+    if not terms:
+        return []
+    where, params = _kept_where(channels, since, stream_id)
+    any_q = " OR ".join(f'"{t}"' for t in terms)
+    all_q = " AND ".join(f'"{t}"' for t in terms)
+    kept = f"JOIN windows w ON w.window_id = m.window_id WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"
+    rows = ro.rows(
+        "WITH hits AS MATERIALIZED (SELECT m.window_id, -bm25(messages_fts) AS s FROM messages_fts"
+        f" JOIN messages m ON m.id = messages_fts.rowid {kept}),"
+        " every AS MATERIALIZED (SELECT m.window_id, COUNT(*) AS n FROM messages_fts"
+        f" JOIN messages m ON m.id = messages_fts.rowid {kept} GROUP BY m.window_id)"
+        " SELECT w.window_id, w.stream_id, w.channel, w.anchor_at, SUM(h.s) + COALESCE(MAX(e.n), 0) * ? AS score,"
+        " COUNT(*), COALESCE(MAX(e.n), 0)"
+        " FROM hits h JOIN windows w ON w.window_id = h.window_id LEFT JOIN every e ON e.window_id = h.window_id"
+        " GROUP BY w.window_id ORDER BY score DESC, w.anchor_at LIMIT ?",
+        [any_q, iso(now), *params, all_q, iso(now), *params, float(len(terms)), int(limit)],
+    )
+    return [Match(wid, sid, ch, parse_dt(at, "anchor_at"), float(sc), int(n), int(e)) for wid, sid, ch, at, sc, n, e in rows]
 
 
 # --- one template per intent -------------------------------------------------------------------

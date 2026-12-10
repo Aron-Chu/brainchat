@@ -206,9 +206,9 @@ def test_export_refuses_too_new_and_too_old_vods() -> None:
     with pytest.raises(vod_export.VodExportError, match="1 hour"):
         vod_export.export_vod("999000111", now=now, transport=t_new, emote_transport=_empty_emote_transport())
 
-    # Ended 15 days ago (> 14d text lifetime)
-    t_old = _mock_twitch_transport(started_at=now - timedelta(days=15, hours=1), duration_s=600, edges=edges)
-    with pytest.raises(vod_export.VodExportError, match="14 days"):
+    # Ended 61 days ago (> 60d text lifetime)
+    t_old = _mock_twitch_transport(started_at=now - timedelta(days=61, hours=1), duration_s=600, edges=edges)
+    with pytest.raises(vod_export.VodExportError, match="60 days"):
         vod_export.export_vod("999000111", now=now, transport=t_old, emote_transport=_empty_emote_transport())
 
 
@@ -640,7 +640,7 @@ def test_gql_retries_transient_errors_and_flags_comment_cap() -> None:
         ("shape_comments_nodes", "unexpected response shape"),
         ("shape_comments_page2", "unexpected response shape"),
         ("too_new", "less than 1 hour ago"),
-        ("too_old", "more than 14 days ago"),
+        ("too_old", "more than 60 days ago"),
         ("halfway_drop", "request failed"),
         ("halfway_stalled_cursor", "stopped halfway"),
     ],
@@ -660,8 +660,8 @@ def test_export_vod_live_fetch_failures_print_one_plain_line_no_chat_no_partial_
         started_at = now - timedelta(minutes=40)
         duration_s = 1200  # ended 20 min ago (< 1 h)
     elif case == "too_old":
-        started_at = now - timedelta(days=16)
-        duration_s = 1200  # ended > 14 days ago
+        started_at = now - timedelta(days=62)
+        duration_s = 1200  # ended > 60 days ago
     else:
         started_at = now - timedelta(hours=3)
         duration_s = 1200
@@ -1457,7 +1457,7 @@ def test_overlapping_windows_share_no_message_and_number_their_own(monkeypatch: 
     monkeypatch.setattr(vod_export, "detect_moments", lambda *a, **k: [185, 215])
     monkeypatch.setattr(vod_export, "pick_ordinary", lambda *a, **k: [245])
 
-    res = vod_export.build_vod_export(meta, comments, now=now)
+    res = vod_export.build_vod_export(meta, comments, now=now, full_chat=False)  # only the Moments and the one ordinary window
     exp = export_format.parse_export(res.payload)
     a, b, c = exp.windows
     assert (a.anchor_kind, b.anchor_kind, c.anchor_kind) == ("moment", "moment", "ordinary")

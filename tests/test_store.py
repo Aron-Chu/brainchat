@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from chatbrain.export_format import Emote, Message, StreamActivity, Window, iso
-from chatbrain.store import Store, WindowRow
+from chatbrain.store import ACTIVITY_LIFETIME, Store, WindowRow
 
 NOW = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 START = NOW - timedelta(days=3)
@@ -230,9 +230,15 @@ def test_schema_has_every_table_and_column(tmp_path):
     for table, cols in EXPECTED_COLUMNS.items():
         got = {r[1] for r in s.conn.execute(f"PRAGMA table_info({table})")}
         assert cols <= got, (table, cols - got)
-    # The messages primary key is window_id + message_id.
+    # The messages key is window_id + message_id; ``id`` is the explicit rowid the text index points at,
+    # so VACUUM can never renumber it.
     pk = [r[1] for r in sorted(s.conn.execute("PRAGMA table_info(messages)"), key=lambda r: r[5]) if r[5]]
-    assert pk == ["window_id", "message_id"]
+    assert pk == ["id"]
+    unique = [
+        [c[2] for c in s.conn.execute(f"PRAGMA index_info('{ix[1]}')")]
+        for ix in s.conn.execute("PRAGMA index_list(messages)") if ix[2]
+    ]
+    assert ["window_id", "message_id"] in unique
 
 
 def test_reopen_keeps_data(tmp_path):
@@ -473,7 +479,7 @@ def test_put_stream_activity_newer_wins(tmp_path):
     assert _put(s, first, exported, now) == "written"
     assert s.stream_activity("fs-01", now=now) == first
     row = s.conn.execute("SELECT exported_at, imported_at, expires_at, bin_s FROM stream_activity").fetchone()
-    assert row == (iso(exported), iso(now), iso(S0 + timedelta(days=30)), 10)
+    assert row == (iso(exported), iso(now), iso(S0 + ACTIVITY_LIFETIME), 10)
 
     newer = _activity(title="Made-up stream 2", base=9)
     assert _put(s, newer, exported + timedelta(hours=1), now) == "written"
@@ -489,7 +495,7 @@ def test_put_stream_activity_newer_wins(tmp_path):
 def test_activity_reimport_never_extends_expiry(tmp_path):
     s = Store(tmp_path / "cb.db")
     now = S0 + timedelta(days=2)
-    deadline = iso(S0 + timedelta(days=30))
+    deadline = iso(S0 + ACTIVITY_LIFETIME)
     assert _put(s, _activity(), S0 + timedelta(days=1), now) == "written"
     assert _expires_at(s) == deadline
 
@@ -503,11 +509,11 @@ def test_activity_reimport_never_extends_expiry(tmp_path):
 
     earlier_start = _activity(started_at=S0 - timedelta(days=1))  # an earlier source clock pulls it in
     assert _put(s, earlier_start, S0 + timedelta(hours=12), now) == "kept"
-    assert _expires_at(s) == iso(S0 + timedelta(days=29))
+    assert _expires_at(s) == iso(S0 + (ACTIVITY_LIFETIME - timedelta(days=1)))
     assert s.stream_activity("fs-01", now=now).started_at == S0 + timedelta(hours=1)  # the payload stayed
 
     # An older version already expired by its own clock lowers and expires the stored row.
-    stale = _activity(started_at=S0 - timedelta(days=29))  # its own deadline: S0 + 1 day
+    stale = _activity(started_at=S0 - (ACTIVITY_LIFETIME - timedelta(days=1)))  # its own deadline: S0 + 1 day
     assert _put(s, stale, S0 + timedelta(hours=6), now) == "expired"
     assert _expires_at(s) is None
     assert _marked(s)
@@ -520,15 +526,15 @@ def test_activity_reimport_never_extends_expiry(tmp_path):
 
     # A newer version arriving after the stored deadline passed is "expired", never "written".
     assert _put(s, _activity("fs-02"), S0 + timedelta(days=1), now) == "written"
-    late = S0 + timedelta(days=30)
-    assert _put(s, _activity("fs-02", base=20), S0 + timedelta(days=29), late) == "expired"
+    late = S0 + ACTIVITY_LIFETIME
+    assert _put(s, _activity("fs-02", base=20), S0 + (ACTIVITY_LIFETIME - timedelta(days=1)), late) == "expired"
     assert _expires_at(s, "fs-02") is None
     assert _marked(s, "fs-02")
 
 
 def test_activity_expiry_boundary_at_put(tmp_path):
     s = Store(tmp_path / "cb.db")
-    boundary = S0 + timedelta(days=30)
+    boundary = S0 + ACTIVITY_LIFETIME
     assert _put(s, _activity("fs-01"), S0 + timedelta(days=1), boundary - timedelta(microseconds=1)) == "written"
     assert _put(s, _activity("fs-02"), S0 + timedelta(days=1), boundary) == "expired"  # now == expires_at
     assert _put(s, _activity("fs-03"), S0 + timedelta(days=1), boundary + timedelta(seconds=1)) == "expired"
@@ -591,12 +597,12 @@ def test_activity_reads_exclude_expired_before_sweep(tmp_path):
     for x in (a, b, c):
         assert _put(s, x, put_at, put_at) == "written"
 
-    before = S0 + timedelta(days=30) - timedelta(seconds=1)
+    before = S0 + ACTIVITY_LIFETIME - timedelta(seconds=1)
     assert s.stream_activity("fs-01", now=before) == a
     assert s.channel_activity("fakechan01", now=before) == [b, a]  # newest first by ended_at
     assert s.activity_state("fs-01", now=before) == "active"
 
-    at = S0 + timedelta(days=30)  # fs-01's deadline; no sweep has run
+    at = S0 + ACTIVITY_LIFETIME  # fs-01's deadline; no sweep has run
     assert s.stream_activity("fs-01", now=at) is None
     assert s.channel_activity("fakechan01", now=at) == [b]
     assert s.channel_activity("fakechan02", now=at) == [c]

@@ -52,7 +52,7 @@ WINDOW_BEFORE = timedelta(seconds=30)
 WINDOW_LENGTH = timedelta(seconds=120)
 WINDOW_MS = 120_000
 MIN_MESSAGE_AGE = timedelta(hours=1)
-MAX_TEXT_LIFETIME = timedelta(days=14)
+MAX_TEXT_LIFETIME = timedelta(days=60)  # chat text lives this long after its stream ended (owner, 9 Dec 2026; was 14)
 ACTIVITY_BIN = timedelta(seconds=10)
 ACTIVITY_BIN_S = 10
 MAX_ACTIVITY_BINS = 17_280  # 48 h of 10 s bins

@@ -25,6 +25,8 @@ from chatbrain.picks.replayforge import MemoryLink
 from chatbrain.store import Store
 
 
+FIX = "4 stream(s) imported before 8 Dec's chat fetch fix (that fetch could stop early)"
+
 def _ok(call: int) -> None:
     return None
 
@@ -89,6 +91,13 @@ def _gate_passes(env, now: datetime) -> None:
         ingest.require_fresh_deletion_check(store, now)
 
 
+def _as_before_the_fix(env) -> None:
+    """Forget the one-time fetch again after 8 Dec's fix, so the next run does it: since 9 Dec 2026
+    (owner: streams are read once) it is the only time a run reads a stream again."""
+    with Store(env.data / cli.DB_NAME) as store, store.transaction() as conn:
+        conn.execute("DELETE FROM watch_refetched WHERE reason = ?", (watch.REFETCH,))
+
+
 def _ids(channel: str) -> list[str]:
     c = CHANNELS.index(channel)
     return [f"9{c + 1}00{k + 1}0000" for k in range(4)]
@@ -108,7 +117,7 @@ def test_channels_are_added_listed_and_removed(env, capsys):
 
     assert env("watch", "add", "fakechan01", "FakeChan02") == 0
     out = capsys.readouterr().out
-    assert "watch: fakechan01 added; 4 past broadcast(s) from the last 14 days load on the next run" in out
+    assert "watch: fakechan01 added; 4 past broadcast(s) from the last 60 days load on the next run" in out
     assert "watch: fakechan02 added" in out
     # one complete command for every channel named, with this run's --data-dir; nothing to fill in
     assert out.count("picks are off") == 1 and "<" not in out
@@ -256,7 +265,7 @@ def test_a_stream_twitch_sends_no_chat_for_is_fetched_again_not_done(env, monkey
 
 
 def test_a_recheck_that_reads_no_chat_keeps_the_stored_chat(env, monkeypatch, capsys):
-    """A re-check fetch that reads no chat deleted every stored line as "deleted on Twitch".
+    """A fetch again that reads no chat deleted every stored line as "deleted on Twitch".
     Now it keeps them, counts as failed, and the stream is checked again next run."""
     monkeypatch.setattr(vod_export, "EMPTY_WAIT_S", (0, 0, 0))
     assert env("watch", "add", "fakechan01") == 0
@@ -267,18 +276,19 @@ def test_a_recheck_that_reads_no_chat_keeps_the_stored_chat(env, monkeypatch, ca
     full = env.twitch.vods[vod]["edges"]
     env.twitch.vods[vod]["edges"] = []
 
+    _as_before_the_fix(env)
     later = env.now + timedelta(days=6)
     assert env.at(later) == 1
     out = capsys.readouterr().out
     assert f"re-check: VOD {vod}: Twitch sent no chat; checked again next run" in out
-    assert "4 stream(s) last checked over 5 days ago: 3 fetched again, 0 gone from Twitch (text dropped), 1 failed" in out
+    assert f"{FIX}: 3 fetched again, 0 gone from Twitch (text dropped), 1 failed" in out
     assert _messages(env) == before
     _no_chat(out)
 
     env.twitch.vods[vod]["edges"] = full
     assert env.at(later + timedelta(hours=1)) == 0
     out = capsys.readouterr().out
-    assert "1 stream(s) last checked over 5 days ago: 1 fetched again" in out and _messages(env) == before
+    assert f"{FIX}: 4 fetched again" in out and _messages(env) == before
     _gate_passes(env, later + timedelta(hours=1))
 
 
@@ -429,11 +439,11 @@ def test_fetches_run_ahead_of_the_import_being_asked_about(env, monkeypatch, cap
     assert "watch: 12 imported, 12 done, 0 failed" in out
     for i in range(1, 12):  # still imported, and asked about, one at a time in order
         assert out.index(f"import {i}/12:") < out.index(f"import {i + 1}/12:")
-    assert set(seen["full"]) == {i for c in CHANNELS for i in _ids(c)} and not any(seen["full"].values())
+    assert set(seen["full"]) == {i for c in CHANNELS for i in _ids(c)} and all(seen["full"].values())  # every line
     _no_chat(out)
 
 
-def test_a_full_chat_channel_imports_every_line(env, monkeypatch, capsys):
+def test_channels_import_every_line_unless_switched_to_windows_only(env, monkeypatch, capsys):
     real = cli._fetch_vod
     full: dict[str, bool] = {}
 
@@ -442,15 +452,15 @@ def test_a_full_chat_channel_imports_every_line(env, monkeypatch, capsys):
         return real(now, args)
 
     monkeypatch.setattr(cli, "_fetch_vod", fetch)
-    assert env("watch", "add", "fakechan01", "--full-chat") == 0
-    assert "watch: fakechan01 added; 4 past broadcast(s)" in (out := capsys.readouterr().out)
-    assert "its streams import every line" in out
-    assert env("watch", "add", "fakechan02") == 0
+    assert env("watch", "add", "fakechan01") == 0  # every line: the default since 9 Dec 2026
+    assert "watch: fakechan01 added; 4 past broadcast(s)" in capsys.readouterr().out
+    assert env("watch", "add", "fakechan02", "--no-full-chat") == 0
+    assert "its streams import the text around Moments" in capsys.readouterr().out
     assert env("watch", "list") == 0
     out = capsys.readouterr().out
     none = "0 VOD(s) done, 0 still asking, 0 failed, 0 given up; Moments: 0 stored, 0 answered, 0 to ask"
-    assert f"fakechan01: {none}; picks off; full chat" in out
-    assert f"fakechan02: {none}; picks off\n" in out
+    assert f"fakechan01: {none}; picks off\n" in out
+    assert f"fakechan02: {none}; picks off; text around Moments only" in out
 
     assert env.at(env.now) == 0
     assert {v for v, on in full.items() if on} == set(_ids("fakechan01"))
@@ -462,10 +472,10 @@ def test_a_full_chat_channel_imports_every_line(env, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "fakechan01 was already followed" in out and "its streams import the text around Moments" in out
     assert env("watch", "list") == 0
-    assert "full chat" not in capsys.readouterr().out
-    full.clear()  # the re-check 5 days on fetches its streams without full chat
+    assert "fakechan01: 4 VOD(s) done" in (out := capsys.readouterr().out) and "text around Moments only" in out
+    full.clear()  # streams already read are never read again (owner, 9 Dec 2026): nothing is fetched
     assert env.at(env.now + timedelta(days=5, hours=1)) == 0
-    assert full and not any(full.values())
+    assert full == {}
     _no_chat(capsys.readouterr().out)
 
 
@@ -497,7 +507,7 @@ def test_add_from_streampulse_follows_its_top_live_channels_by_viewers(env, monk
     assert env("watch", "add", "--from-streampulse", "--top", "3") == 0
     out = capsys.readouterr().out
     assert "watch: StreamPulse lists 4 live channel(s); taking its top 3 by viewers" in out
-    assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 14 days" in out
+    assert "watch: from StreamPulse, 3 added, 0 already followed; 12 past broadcast(s) from the last 60 days" in out
     assert "watch: added fakechan02, fakechan01, fakechan03" in out  # most viewers first, ties by name
     assert (f"watch: picks are off for fakechan02, fakechan01, fakechan03. Switch them on only if your ReplayForge"
             f" workspace may clip them: uv run chatbrain --data-dir {env.data} picks channel fakechan02 fakechan01"
@@ -556,8 +566,11 @@ def test_a_store_from_before_full_chat_gains_the_column(tmp_path):
             )
         watch.ensure(store)
         watch.ensure(store)  # twice is fine
-        assert watch.channels(store) == ["fakechan01"] and watch.full_chat_channels(store) == set()
-        assert watch.set_full_chat(store, "fakechan01", True) and not watch.set_full_chat(store, "fakechan01", True)
+        # a channel from before 9 Dec 2026 imports every line too, like every channel now
+        assert watch.channels(store) == ["fakechan01"] and watch.full_chat_channels(store) == {"fakechan01"}
+        assert watch.set_full_chat(store, "fakechan01", False) and not watch.set_full_chat(store, "fakechan01", False)
+        assert watch.full_chat_channels(store) == set()
+        assert watch.set_full_chat(store, "fakechan01", True)
         assert watch.full_chat_channels(store) == {"fakechan01"}
 
 
@@ -617,7 +630,7 @@ def _delete_message(env, vod: str, offset: int) -> None:
         e["cursor"] = f"c{j}"
 
 
-def test_a_message_deleted_on_twitch_is_dropped_at_the_recheck(env, capsys):
+def test_a_message_deleted_on_twitch_is_dropped_when_fetched_again(env, capsys):
     assert env("watch", "add", "fakechan01") == 0
     assert env.at(env.now) == 0
     capsys.readouterr()
@@ -625,19 +638,38 @@ def test_a_message_deleted_on_twitch_is_dropped_at_the_recheck(env, capsys):
     vod = "910010000"
     _delete_message(env, vod, 352)  # in the burst at 350 s
 
-    later = env.now + timedelta(days=6)  # the freshness gate's 7 days would end tomorrow
+    _as_before_the_fix(env)
+    later = env.now + timedelta(days=6)
     assert env.at(later) == 0
     out = capsys.readouterr().out
     line = _line(out, "re-check:")
-    assert "4 stream(s) last checked over 5 days ago: 4 fetched again, 0 gone from Twitch (text dropped), 0 failed" in line
+    assert f"{FIX}: 4 fetched again, 0 gone from Twitch (text dropped), 0 failed" in line
     dropped = _num(line, r"; (\d+) message\(s\) deleted")
     after = _messages(env)
     assert dropped >= 1 and before[f"twvod-{vod}"] - after[f"twvod-{vod}"] == dropped
     assert {k: v for k, v in after.items() if k != f"twvod-{vod}"} == {
         k: v for k, v in before.items() if k != f"twvod-{vod}"
     }  # nothing else was dropped
-    _gate_passes(env, later + timedelta(days=4))  # checked again 6 days on: good for 7 more
+    _gate_passes(env, later + timedelta(days=30))  # a VOD read once stays good while its text lives
     _no_chat(out)
+
+
+def test_a_stream_is_read_once(env, capsys):
+    """Owner, 9 Dec 2026: runs no longer fetch a stream again after 5 days. A line deleted on Twitch
+    after the read stays until the text expires, and asking and the freshness gate keep working."""
+    assert env("watch", "add", "fakechan01") == 0
+    assert env.at(env.now) == 0
+    capsys.readouterr()
+    before = _messages(env)
+    _delete_message(env, "910010000", 352)
+    for days in (6, 12, 40):
+        later = env.now + timedelta(days=days)
+        assert env.at(later) == 0
+        out = capsys.readouterr().out
+        assert "re-check:" not in out and "deletion check: stale" not in out
+        assert _messages(env) == before
+        _gate_passes(env, later)
+        _no_chat(out)
 
 
 def test_streams_imported_before_the_chat_fetch_fix_are_fetched_again_once(env, capsys):
@@ -682,6 +714,7 @@ def test_a_vod_gone_from_twitch_has_its_text_dropped(env, capsys):
     del env.twitch.vods[vod]
     env.twitch.recent["fakechan01"].remove(vod)
 
+    _as_before_the_fix(env)
     later = env.now + timedelta(days=6)
     assert env.at(later) == 0
     out = capsys.readouterr().out

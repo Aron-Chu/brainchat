@@ -11,6 +11,15 @@ them as strings, for example ``text_expires_at <= ?``.
 Text lives only in ``messages.text``. Everything else here outlives it: window
 bounds, counted features, labels, suggestions, predictions and manifests.
 
+Text index (9 Dec 2026): ``messages_fts`` is an FTS5 index over ``messages.text`` (external
+content, ``unicode61`` with diacritics folded, FTS5 ``secure-delete`` on), kept in step by
+triggers on insert, update and delete, and pointed at each line's explicit ``messages.id``.
+It holds the same words as the text, so it expires with it: a delete marks ``compact_due``,
+and the next ``expiry.run`` calls ``compact`` (FTS ``optimize``, then ``VACUUM``), and only
+then, so an ordinary command no longer rewrites the file. A store made before the index gets
+it on its first open (``_add_text_index``). ``PRAGMA user_version`` holds the text lifetime
+in days the store was last brought up to (``_move_text_lifetime``).
+
 Value lists that the label scheme owns (answers, not-sure reasons, ``cause_source``)
 have no SQL CHECK here: ``scheme.validate_answers`` and ``scheme.validate_cause_source``
 check them before a row is written (ruling C1).
@@ -39,7 +48,7 @@ Deletion and Label Studio bookkeeping (Task 4):
 Asking (Task 10b):
 
 - ``asks`` holds each asked question's query, thread and result window IDs, never its
-  numbers. ``expires_at`` is the earlier of 14 days and the earliest result window's
+  numbers. ``expires_at`` is the earlier of 14 days (kept at 14 when chat text went to 60) and the earliest result window's
   text expiry (and, for a quoted phrase, the earliest text expiry of any window holding
   it); ``expiry.run`` deletes due rows. ``update_ask`` rewrites one after the local
   model read it (Task 10c); ``summary`` holds its checked caption. A deletion check that drops
@@ -56,7 +65,9 @@ Per-stream activity (Slice 1, Task 2; Q10):
   ``{"people": [...], "top": [...], "names": {emote ID: name}}``: per bin, how many of those
   people used an emote and the public emote ID the most of them used, with the name of each such
   emote (NULL for a stream with none; a newer export without them keeps them only while its
-  ``counts_json`` is the same). No chat text, speaker or per-user ID. ``expires_at`` is UTC ``started_at`` + 30 days; every
+  ``counts_json`` is the same). No chat text, speaker or per-user ID. ``expires_at`` is UTC ``started_at`` +
+  ``ACTIVITY_LIFETIME`` (62 days: the text's 60 after the end plus the longest stream, so a stream
+  stays usable as long as its text; 30 days before 9 Dec 2026); every
   version of the stream an import reads can only lower it (E3), and at ``now == expires_at``
   the counts are expired. The reads below leave an expired row out before any sweep;
   ``expiry.run`` deletes it.
@@ -73,7 +84,7 @@ Viewer clip titles (format /3):
 
 - ``stream_clips`` holds, per stream, the clip titles of its newest ``/3`` export (offset,
   title with ``@mentions`` as ``@user``, views): no clip ID, nothing about who clipped. They are
-  viewer-written text, so ``expires_at`` is the earlier of the stream's end + 14 days and its
+  viewer-written text, so ``expires_at`` is the earlier of the stream's end + ``MAX_TEXT_LIFETIME`` and its
   activity deadline, lowered with that deadline; a marked stream's rows are deleted and never
   read. Reads leave out an expired row before any sweep; ``expiry.run`` deletes it.
 
@@ -85,7 +96,7 @@ Moment faces (glance F1, call 2):
   applied at render); a Moment with no emote has no row. It is counted while the text is present
   (``backfill_moment_emotes``, from import and page upkeep) and outlives the text.
 - ``expires_at`` is the stream's activity deadline, or, with no counts, its earliest window
-  start + 30 days: one deadline per stream, only ever lowered (``put_stream_activity`` lowers it,
+  start + ``ACTIVITY_LIFETIME``: one deadline per stream, only ever lowered (``put_stream_activity`` lowers it,
   and deletes the rows on its expired branch). Reads leave out an expired row or a marked
   stream before any sweep; ``expiry.run`` deletes them. A deletion check recounts the row, or
   deletes it when no emote is left (``recount_moment_emote``).
@@ -107,7 +118,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
@@ -119,7 +130,61 @@ R = TypeVar("R")
 
 ActivityPut = Literal["written", "kept", "expired"]
 ActivityState = Literal["active", "expired", "missing"]
-ACTIVITY_LIFETIME = timedelta(days=30)  # Q10: counts expire 30 days after the stream started (UTC)
+MAX_STREAM_SPAN = timedelta(hours=48)  # export_format.MAX_ACTIVITY_BINS of 10 s
+# Counts, Moment faces and clip titles last at least as long as the stream's text (owner, 9 Dec 2026):
+# counted from the start, so the longest stream's text (end + MAX_TEXT_LIFETIME) is covered.
+ACTIVITY_LIFETIME = MAX_TEXT_LIFETIME + MAX_STREAM_SPAN
+
+# The text index over messages.text (FTS5, external content: it holds terms and line ids, and reads
+# the text itself from messages). Triggers keep it in step with every insert, delete and update, and
+# ``secure-delete`` makes a delete rewrite the index pages at once instead of leaving tombstones, so a
+# deleted line's words leave the index when the line leaves messages.
+TEXT_INDEX = """
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    text, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+);
+INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1);
+CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER messages_fts_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
+END;
+"""
+# ``compact_due`` holds one row once text may have left bytes behind: a line, an ask or a clip title
+# deleted, or an ask rewritten. ``Store.compact`` (run by ``expiry.run``) then rewrites the text
+# index and the file, and empties it. Tested (see expiry's docstring): secure_delete alone leaves some
+# deleted lines in the pages it rebalances, and the index keeps a deleted word as a page separator
+# until the index is rewritten, so neither secure_delete nor VACUUM alone is enough.
+COMPACT_DUE = """
+CREATE TABLE IF NOT EXISTS compact_due (due INTEGER PRIMARY KEY CHECK (due = 1));
+CREATE TRIGGER IF NOT EXISTS compact_due_messages AFTER DELETE ON messages
+WHEN NOT EXISTS (SELECT 1 FROM compact_due) BEGIN INSERT INTO compact_due (due) VALUES (1); END;
+CREATE TRIGGER IF NOT EXISTS compact_due_messages_update AFTER UPDATE ON messages
+WHEN NOT EXISTS (SELECT 1 FROM compact_due) BEGIN INSERT INTO compact_due (due) VALUES (1); END;
+CREATE TRIGGER IF NOT EXISTS compact_due_asks AFTER DELETE ON asks
+WHEN NOT EXISTS (SELECT 1 FROM compact_due) BEGIN INSERT INTO compact_due (due) VALUES (1); END;
+CREATE TRIGGER IF NOT EXISTS compact_due_asks_update AFTER UPDATE ON asks
+WHEN NOT EXISTS (SELECT 1 FROM compact_due) BEGIN INSERT INTO compact_due (due) VALUES (1); END;
+CREATE TRIGGER IF NOT EXISTS compact_due_clips AFTER DELETE ON stream_clips
+WHEN NOT EXISTS (SELECT 1 FROM compact_due) BEGIN INSERT INTO compact_due (due) VALUES (1); END;
+"""
+_MESSAGES_V2 = """
+CREATE TABLE messages_v2 (
+    id          INTEGER PRIMARY KEY,
+    window_id   TEXT NOT NULL REFERENCES windows (window_id),
+    message_id  TEXT NOT NULL,
+    rel_ms      INTEGER NOT NULL,
+    speaker     TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    emotes_json TEXT NOT NULL,
+    UNIQUE (window_id, message_id)
+)
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS windows (
@@ -138,14 +203,16 @@ CREATE TABLE IF NOT EXISTS windows (
     picked_rare     INTEGER NOT NULL DEFAULT 0 CHECK (picked_rare IN (0, 1))
 );
 
+-- ``id`` names each line for the text index (messages_fts): VACUUM may renumber an implicit rowid.
 CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY,
     window_id   TEXT NOT NULL REFERENCES windows (window_id),
     message_id  TEXT NOT NULL,
     rel_ms      INTEGER NOT NULL,
     speaker     TEXT NOT NULL,
     text        TEXT NOT NULL,
     emotes_json TEXT NOT NULL,
-    PRIMARY KEY (window_id, message_id)
+    UNIQUE (window_id, message_id)
 );
 
 CREATE TABLE IF NOT EXISTS features (
@@ -292,7 +359,7 @@ CREATE TABLE IF NOT EXISTS emote_names (
 
 -- Per-stream activity (Slice 1, Task 2; Q10): people chatting per 10 s bin, as a JSON
 -- array (null = not recorded). Counts only: no chat text, speaker or per-user ID.
--- expires_at = the stream's start + 30 days, only ever lowered; expiry deletes the row then.
+-- expires_at = the stream's start + ACTIVITY_LIFETIME, only ever lowered; expiry deletes the row then.
 -- Column names hold no word a refused question may use (P0 checks the database bytes for
 -- "started" and "chatter"), so the span is start_at/end_at, as in windows, and the bins counts_json.
 CREATE TABLE IF NOT EXISTS stream_activity (
@@ -338,7 +405,7 @@ CREATE TABLE IF NOT EXISTS moment_emotes (
 CREATE INDEX IF NOT EXISTS moment_emotes_expires ON moment_emotes (expires_at);
 
 -- Viewer clip titles from a chatbrain-export/3 file: the set from the stream's newest export.
--- Viewer-written text, so it expires like chat text (the stream's end + 14 days) and never
+-- Viewer-written text, so it expires like chat text (the stream's end + MAX_TEXT_LIFETIME) and never
 -- outlives the stream's counts. No clip ID, nothing about who clipped.
 CREATE TABLE IF NOT EXISTS stream_clips (
     stream_id  TEXT NOT NULL,
@@ -398,6 +465,56 @@ class WindowRow:
     picked_rare: bool
 
 
+def _statements(script: str) -> list[str]:
+    """``script``'s statements, for ``execute`` inside a transaction (``executescript`` commits)."""
+    out, part = [], ""
+    for line in script.strip().splitlines(keepends=True):
+        part += line
+        if sqlite3.complete_statement(part):
+            out.append(part.strip())
+            part = ""
+    return out
+
+
+def _plus(column: str, by: timedelta) -> str:
+    """SQL for ``column`` (``export_format.iso`` text) moved on by whole seconds, in the same format."""
+    return f"(strftime('%Y-%m-%dT%H:%M:%S', {column}, '+{int(by.total_seconds())} seconds') || substr({column}, 20))"
+
+
+def _move_lifetime(conn: sqlite3.Connection, now_s: str) -> int:
+    """Raise text and per-stream deadlines to what ``MAX_TEXT_LIFETIME`` gives; return windows moved.
+
+    Counts, faces and clip titles already due at ``now_s`` stay due, so expiry still sweeps them.
+    """
+    text_due = _plus("ends.end_at", MAX_TEXT_LIFETIME)
+    before = conn.total_changes
+    conn.execute(
+        "WITH ends AS (SELECT w.stream_id, COALESCE(MAX(a.end_at), MAX(w.end_at)) AS end_at FROM windows w"
+        " LEFT JOIN stream_activity a ON a.stream_id = w.stream_id GROUP BY w.stream_id)"
+        f" UPDATE windows SET text_expires_at = {text_due} FROM ends"
+        f" WHERE ends.stream_id = windows.stream_id AND windows.text_state = 'present'"
+        f" AND {text_due} > windows.text_expires_at"
+    )
+    moved = conn.total_changes - before
+    conn.execute(
+        f"UPDATE stream_activity SET expires_at = MAX(expires_at, {_plus('start_at', ACTIVITY_LIFETIME)})"
+        " WHERE expires_at > ?", (now_s,)
+    )
+    conn.execute(
+        "WITH firsts AS (SELECT stream_id, MIN(start_at) AS start_at FROM windows GROUP BY stream_id)"
+        " UPDATE moment_emotes SET expires_at = MAX(moment_emotes.expires_at,"
+        " COALESCE((SELECT a.expires_at FROM stream_activity a WHERE a.stream_id = moment_emotes.stream_id),"
+        f" {_plus('firsts.start_at', ACTIVITY_LIFETIME)})) FROM firsts WHERE firsts.stream_id = moment_emotes.stream_id"
+        " AND moment_emotes.expires_at > ?", (now_s,)
+    )
+    conn.execute(
+        f"UPDATE stream_clips SET expires_at = MAX(stream_clips.expires_at, MIN({_plus('a.end_at', MAX_TEXT_LIFETIME)},"
+        " a.expires_at)) FROM stream_activity a WHERE a.stream_id = stream_clips.stream_id AND stream_clips.expires_at > ?",
+        (now_s,),
+    )
+    return moved
+
+
 def _locked(fn: Callable[Concatenate[Store, P], R]) -> Callable[Concatenate[Store, P], R]:
     """Run a ``Store`` method while holding the store's one ``RLock``."""
 
@@ -415,6 +532,8 @@ class Store:
     Safe to share across threads: every method holds ``lock`` (one ``threading.RLock``).
     """
 
+    moved_text_windows = 0  # windows whose text expiry the last lifetime move pushed out
+
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.lock = threading.RLock()
@@ -424,6 +543,8 @@ class Store:
                 self._configure()
                 self.conn.executescript(SCHEMA)
                 self._add_emote_counts()
+                self._add_text_index()
+                self._move_text_lifetime()
                 self._backfill_emote_names()
             except BaseException:
                 self.conn.close()
@@ -463,6 +584,80 @@ class Store:
                 raise
             else:
                 self.conn.commit()
+
+    @_locked
+    def _add_text_index(self) -> None:
+        """Schema step: give ``messages`` its ``id`` and the text index, filled from the text held.
+
+        A store made before the index had no ``id`` column: its lines are copied, in rowid order and
+        keeping each rowid as the ``id``, into a table that has one, in the same transaction that
+        builds the index, so an interrupted upgrade leaves the old store as it was.
+        """
+        if self._has_text_index():
+            return
+        with self.transaction() as conn:
+            if self._has_text_index():  # another process upgraded it meanwhile
+                return
+            held = conn.execute("SELECT EXISTS (SELECT 1 FROM messages)").fetchone()[0]
+            if "id" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+                conn.execute(_MESSAGES_V2)
+                conn.execute(
+                    "INSERT INTO messages_v2 (id, window_id, message_id, rel_ms, speaker, text, emotes_json)"
+                    " SELECT rowid, window_id, message_id, rel_ms, speaker, text, emotes_json FROM messages"
+                    " ORDER BY rowid"
+                )
+                conn.execute("DROP TABLE messages")
+                conn.execute("ALTER TABLE messages_v2 RENAME TO messages")
+            for statement in _statements(TEXT_INDEX):
+                conn.execute(statement)
+            conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')")
+            for statement in _statements(COMPACT_DUE):
+                conn.execute(statement)
+            if held:  # the old table's freed pages still hold its text: the next expiry rewrites the file once
+                conn.execute("INSERT OR IGNORE INTO compact_due (due) VALUES (1)")
+
+    def _has_text_index(self) -> bool:
+        names = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE name IN"
+                                                  " ('messages_fts_ad', 'compact_due_clips')")}  # fmt: skip
+        return len(names) == 2
+
+    @_locked
+    def _move_text_lifetime(self) -> None:
+        """Schema step: when ``MAX_TEXT_LIFETIME`` grew since this store last opened, move it out.
+
+        ``PRAGMA user_version`` keeps the lifetime in days the store was last brought up to (0 for a
+        store made before it was kept). When the lifetime is longer now, every window whose text is
+        still present gets ``text_expires_at`` = its stream's end + the lifetime (never earlier than
+        it was), and the stream's counts, Moment faces and clip titles get the deadlines this
+        lifetime gives them. Text already deleted stays deleted; a shorter lifetime moves nothing.
+        """
+        days = MAX_TEXT_LIFETIME.days
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] >= days:
+            return
+        with self.transaction() as conn:
+            self.moved_text_windows = _move_lifetime(conn, iso(datetime.now(timezone.utc)))
+            conn.execute(f"PRAGMA user_version = {int(days)}")
+
+    @_locked
+    def compact_due(self) -> bool:
+        """Whether text was deleted or rewritten since the last ``compact``."""
+        return self.conn.execute("SELECT 1 FROM compact_due").fetchone() is not None
+
+    @_locked
+    def compact(self) -> bool:
+        """When text was deleted since the last time, rewrite the text index (FTS5 ``optimize``: one new
+        segment built from the words still held, so no deleted word stays as a page separator) and
+        then the file (``VACUUM``: no stale copy survives in any page), and clear the mark. Returns
+        whether it ran. Outside any transaction. The mark goes only after both finished, so an
+        interrupted run is redone next time."""
+        if not self.compact_due():
+            return False
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('optimize')")
+        self.vacuum()
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM compact_due")
+        return True
 
     @_locked
     def vacuum(self) -> None:
@@ -618,7 +813,7 @@ class Store:
 
         Runs inside a ``transaction()`` the caller already holds, like ``insert_window``, and
         raises ``RuntimeError`` outside one. Every version first lowers the stream's deadline
-        to the earlier of the stored one and ``a.started_at`` + 30 days (E3). Then:
+        to the earlier of the stored one and ``a.started_at`` + ``ACTIVITY_LIFETIME`` (E3). Then:
 
         1. a stream with a marker, or a deadline at or before ``now``: any stored payload is
            deleted, the marker written, and ``"expired"`` returned;
@@ -682,7 +877,7 @@ class Store:
 
         Runs inside a ``transaction()``, after ``put_stream_activity`` wrote that export's line
         (``"written"``: it is the stream's newest). The deadline is the earlier of ``ended_at`` +
-        14 days (chat text's limit) and the stream's activity deadline; a set already past it
+        ``MAX_TEXT_LIFETIME`` (chat text's limit) and the stream's activity deadline; a set already past it
         leaves the stream with no clips.
         """
         if not self.conn.in_transaction:
@@ -827,7 +1022,7 @@ class Store:
 
     def _faces_deadline(self, stream_id: str) -> str:
         """When the stream's faces expire: its activity deadline, or with no counts its earliest
-        window start + 30 days; never later than a face of the stream already stored."""
+        window start + ``ACTIVITY_LIFETIME``; never later than a face of the stream already stored."""
         row = self.conn.execute("SELECT expires_at FROM stream_activity WHERE stream_id = ?", (stream_id,)).fetchone()
         if row is not None:
             deadline = row[0]

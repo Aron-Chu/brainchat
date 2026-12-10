@@ -1157,42 +1157,112 @@ def test_follow_up_may_cite_the_previous_turn_and_the_moment_it_was_asked_from(w
         nr.close()
 
 
-def test_agent_waits_out_a_short_bench_and_answers_with_keywords_during_a_long_one(world, monkeypatch):
+def test_agent_does_not_wait_out_a_bench_it_answers_with_keywords_at_once(world, monkeypatch):
     wid = world.new_moments[0]
-    now_t = [1000.0]
-    nr, _bodies = _scripted_gateway(
+    nr, bodies = _scripted_gateway(
         lambda msgs: _read_then_answer({"messages": msgs}, wid, {
             "action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": [],
         }),
-        clock=lambda: now_t[0],
     )
-    paused: list[float] = []
-
-    def fake_pause(_ev, seconds):
-        paused.append(seconds)
-        now_t[0] += seconds
-        return False
-
-    monkeypatch.setattr(agent_mod, "_pause", fake_pause)
     try:
         c = _agent_client(world, nr)
         assert nr.state(fresh=True).ok
-        # a timeout benches the only model for 15 s: the ask waits it out instead of giving up
+        # a timeout benches the only model for 15 s: a person waiting gets the keyword answer now,
+        # not after sitting out the bench (it used to wait up to 20 s here)
         nr._record_fail("gpt-6.1-terra", "timeout", cooldown=True, cooldown_s=gateway.TIMEOUT_COOLDOWN_S)
-        assert agent_mod.short_cooldown_s(nr) == pytest.approx(gateway.TIMEOUT_COOLDOWN_S)
         _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
-        assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "agent"
+        assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "done"
         article = _run_model(c, ask_id)
-        assert paused == [pytest.approx(gateway.TIMEOUT_COOLDOWN_S + 0.25)]
-        assert "Grounded answer for" in article
-        assert "Waited for a model to come back" in article
+        assert bodies == []  # no model call
+        assert "Grounded answer for" not in article and "keywords" in article
+    finally:
+        nr.close()
 
-        # an error response benches it for a minute: no wait, the keyword answer stands at once
-        nr._record_fail("gpt-6.1-terra", "unreachable", cooldown=True)
-        assert agent_mod.short_cooldown_s(nr) is None
-        _t2, id2, _loc2 = post_ask(c, "what were the biggest moments last stream")
-        assert _ask_row(world, id2)[1]["notes"]["model"]["stage"] == "done"
-        assert len(paused) == 1
+
+# --- A person's ask (9 Dec): one deadline, and the model that just timed out isn't tried first -----
+
+
+def _two_model_gateway(script, slow: set[str], calls: list[str]):
+    """gpt-6.2-sol and gpt-6.1-sol, equally healthy (gpt-6.2-sol ranked first). A model in ``slow``
+    never answers: it holds each request for its whole timeout, then times out."""
+    import time as time_mod
+
+    ids = ["gpt-6.2-sol", "gpt-6.1-sol"]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            rows = [{"model_name": m, "request_count": 50, "success_rate": 99.0, "avg_latency_ms": 900.0,
+                     "avg_tps": 30.0, "recent_error_rates": [0.0, 0.0, 0.0]} for m in ids]  # fmt: skip
+            return httpx.Response(200, json={"data": {"windows": {"24h": {"models": rows}}}})
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": m, "supported_endpoint_types": ["openai", "chat"]} for m in ids]})
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append(body["model"])
+        if body["model"] in slow:
+            time_mod.sleep(float(req.extensions["timeout"]["read"]))
+            raise httpx.ReadTimeout("slow seller")
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(script(body["messages"]))}}]})
+
+    return gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+
+
+def test_an_ask_has_one_deadline_then_the_keyword_answer_stays_marked_as_such(world, monkeypatch):
+    import time as time_mod
+
+    monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    wid = world.new_moments[0]
+    calls: list[str] = []
+    answer = {"action": "answer", "answer": "Grounded answer for [1].", "window_ids": [wid], "follow_ups": []}
+    nr = _two_model_gateway(lambda msgs: _read_then_answer({"messages": msgs}, wid, answer), {"gpt-6.2-sol"}, calls)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        t0 = time_mod.monotonic()
+        article = _run_model(c, ask_id)
+        took = time_mod.monotonic() - t0
+        assert took < 1.5 + 1.0  # the deadline, not 25 s and not a 15 s per-call cap
+        assert calls == ["gpt-6.2-sol"]  # it held the whole budget: no time left for another try
+        agent_notes = _ask_row(world, ask_id)[1]["notes"]["agent"]
+        assert agent_notes["status"] == "fallback" and agent_notes["reason"] == "timeout"
+        assert "No model answer within 2 s; the keyword answer stays" in article
+        assert "keywords" in article and "Grounded answer for" not in article
+
+        # The next ask doesn't start with the model that just timed out: the other one answers.
+        calls.clear()
+        _t2, id2, _loc2 = post_ask(c, "Summarize the biggest moment again")
+        t0 = time_mod.monotonic()
+        article2 = _run_model(c, id2)
+        assert time_mod.monotonic() - t0 < 1.0
+        assert calls == ["gpt-6.1-sol", "gpt-6.1-sol"]  # the tool call, then the answer
+        assert "Grounded answer for" in article2
+    finally:
+        nr.close()
+
+
+def test_the_deadline_covers_the_whole_ask_not_each_model_call(world, monkeypatch):
+    import time as time_mod
+
+    monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    wid = world.new_moments[0]
+    calls: list[str] = []
+    slow: set[str] = set()
+
+    def script(msgs):
+        # the first call picks a tool at once; then every model goes quiet
+        slow.update({"gpt-6.2-sol", "gpt-6.1-sol"})
+        return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read chat lines"}
+
+    nr = _two_model_gateway(script, slow, calls)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
+        t0 = time_mod.monotonic()
+        article = _run_model(c, ask_id)
+        assert time_mod.monotonic() - t0 < 1.5 + 1.0
+        assert calls[0] == "gpt-6.2-sol" and len(calls) >= 2
+        assert "Read chat lines" in article  # the step that ran is shown
+        assert "No model answer within 2 s; the keyword answer stays" in article
+        assert _ask_row(world, ask_id)[1]["notes"]["agent"]["reason"] == "timeout"
     finally:
         nr.close()
 

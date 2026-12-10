@@ -51,15 +51,18 @@ from . import sql as sql_mod
 log = logging.getLogger("chatbrain.ask.agent")
 
 MAX_TOOL_CALLS = 4
-AGENT_TIMEOUT_S = 25.0
+# One deadline for a whole ask while a person waits, every model call and tool in it: past it the
+# keyword answer stays, marked "keywords", with a step saying no model answered in time. It used to
+# be 25 s, after up to 20 s spent waiting for a benched model (live asks took 15-27 s, 9 Dec 2026).
+AGENT_TIMEOUT_S = 12.0
 # the last step of a run that ends with no usable answer, so the page says why the keyword answer shows
 NO_USABLE_ANSWER = "The model gave no usable answer"
+NO_ANSWER_IN_TIME = "No model answer within {s:.0f} s; the keyword answer stays"  # .format(s=AGENT_TIMEOUT_S)
 SQL_DEADLINE_S = 1.5
 SQL_ROW_CAP = 40
 MAX_SQL_CHARS = 1500
 MAX_TOOL_CHARS = 6000
 MAX_OVERVIEW_CHARS = 10000  # the overview and compare_streams list many rows, so they get a larger budget
-AGENT_COOLDOWN_WAIT_S = 20.0  # longest an ask waits for a benched model before answering with keywords
 MAX_LINE_CHARS = 240
 MAX_ANSWER_CHARS = 2000
 MAX_CITED = 5
@@ -1340,7 +1343,6 @@ class AgentOutcome:
     # if a deletion check drops one of them before it's written
     seen_msgs: list[tuple[str, str]] = field(default_factory=list)
     corrections: int = 0  # times the answer was sent back for adding facts the tools never returned
-    waited_ms: int | None = None  # time spent waiting for a benched model before the first call
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1439,23 +1441,6 @@ def _sanitize_answer(text: str) -> str:
     return cleaned
 
 
-def short_cooldown_s(nr: Any) -> float | None:
-    """Seconds until a benched model can run again, when every model is benched for a short while.
-
-    None when waiting wouldn't help: a model can run now, the bench is longer than
-    ``AGENT_COOLDOWN_WAIT_S``, or the provider doesn't bench models (Ollama)."""
-    wait_fn = getattr(nr, "cooldown_wait_s", None)
-    if wait_fn is None:
-        return None
-    left = float(wait_fn())
-    return left if 0.0 < left <= AGENT_COOLDOWN_WAIT_S else None
-
-
-def _pause(ev: threading.Event, seconds: float) -> bool:
-    """Wait ``seconds`` or until Stop; True when Stop came first."""
-    return ev.wait(seconds)
-
-
 class _Steps(list):
     """The run's steps. Each one added is reported to ``on_step`` so the page can show it live."""
 
@@ -1515,25 +1500,14 @@ def run_agent(
         )
 
     st = nr.state()
-    waited_ms: int | None = None
-    if not st.ok and st.problem == "timeout":
-        # Every model is benched after a failure. Wait for a short bench to end rather than answering
-        # with keywords at once; a long one (an HTTP error) still falls back.
-        left = short_cooldown_s(nr)
-        if left is not None:
-            t_wait = time.monotonic()
-            if _pause(ev, left + 0.25):
-                return AgentOutcome(status="stopped")
-            waited_ms = round((time.monotonic() - t_wait) * 1000)
-            if nr.cooldown_wait_s() == 0.0:  # re-probes instead of trusting the cached state
-                st = nr.state()
     if not st.ok:
+        # Every model is benched after failing just now (or there is none): a person waiting gets the
+        # keyword answer at once rather than sitting out a bench on a model that just timed out.
         problem = st.problem or "off"
         return AgentOutcome(
             status="fallback",
             reason=problem,
             gateway_error="all_models_cooling_down" if problem == "timeout" else problem,
-            waited_ms=waited_ms,
         )
 
     notes = stored.get("notes") or {}
@@ -1585,8 +1559,6 @@ def run_agent(
     started = time.monotonic()
     deadline = started + AGENT_TIMEOUT_S
     steps = _Steps(on_step)
-    if waited_ms is not None:
-        steps.append({"text": "Waited for a model to come back", "state": "done", "ms": waited_ms})
     touched: set[str] = set()
     seen: list[tuple[str, str]] = []
     tools_used: list[str] = []
@@ -1611,17 +1583,17 @@ def run_agent(
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
             log.info("agent outcome=timeout tools=%d ms=%d", tool_calls, round((time.monotonic() - started) * 1000))
-            steps.append({"text": "Timed out before finishing", "state": "failed", "ms": None})
+            steps.append({"text": NO_ANSWER_IN_TIME.format(s=AGENT_TIMEOUT_S), "state": "failed", "ms": None})
             return AgentOutcome(status="fallback", reason="timeout", steps=steps, tools_used=tools_used)
 
         call_started = time.monotonic()
         try:
-            doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=min(remaining, 15.0))
+            doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=remaining)
         except nar.Stopped:
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         except nar.StepTimeout:
             nr.note_timeout()
-            steps.append({"text": "Model timed out", "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
+            steps.append({"text": NO_ANSWER_IN_TIME.format(s=AGENT_TIMEOUT_S), "state": "failed", "ms": round((time.monotonic() - call_started) * 1000)})
             return AgentOutcome(
                 status="fallback", reason="timeout", steps=steps, tools_used=tools_used, gateway_error="timeout"
             )
@@ -1723,7 +1695,6 @@ def run_agent(
                 evidence_text=ev_text,
                 seen_msgs=list(dict.fromkeys(seen)),
                 corrections=MAX_CORRECTIONS - corrections_left,
-                waited_ms=waited_ms,
             )
 
         if action == "tool" and tool_calls < MAX_TOOL_CALLS:

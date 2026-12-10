@@ -868,6 +868,8 @@ def test_teacher_suggest_gateway_failover_and_cli(
 
 
 # --- 11. Benching: a bad reply doesn't bench a model; a timeout benches it for 15 s, not 60 ---------
+# (A person's ask also tries the model that last answered first: see section 13. These checks run the
+# batch path, ``suggest_window``, which keeps the provider's ranking.)
 
 
 def test_bad_json_does_not_bench_a_model_and_a_timeout_benches_it_for_15s() -> None:
@@ -893,7 +895,7 @@ def test_bad_json_does_not_bench_a_model_and_a_timeout_benches_it_for_15s() -> N
         return _chat_completion(_valid_query_json())
 
     def ask() -> None:
-        out = nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+        out, _model = nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
         assert out["intent"] == "list_moments"
 
     nr = gateway.GatewayNarrator(
@@ -909,7 +911,7 @@ def test_bad_json_does_not_bench_a_model_and_a_timeout_benches_it_for_15s() -> N
         ask()
         assert attempts == ["gpt-6.2-sol"]  # not benched: tried first again a second later
 
-        nr.note_timeout()  # the page's step timed out on gpt-6.2-sol
+        nr.note_timeout()  # a step timed out on gpt-6.2-sol
         assert nr.cooldown_wait_s() == 0.0  # gpt-6.1-sol can still run
         attempts.clear()
         now_t[0] += 5.0
@@ -972,10 +974,12 @@ def test_a_canned_reply_that_read_a_sliver_of_the_prompt_benches_the_model_for_1
         assert attempts == ["gpt-6.1-sol"]
 
         attempts.clear()
-        now_t[0] += gateway.IGNORED_PROMPT_COOLDOWN_S  # the bench ends: tried first again
+        now_t[0] += gateway.IGNORED_PROMPT_COOLDOWN_S  # the bench ends: runnable again, and tried again
         stubs.clear()
-        assert ask()["intent"] == "list_moments"
-        assert attempts == ["gpt-6.2-sol"]
+        assert {r.model_id for r in nr.ranked_models() if r.runnable} == {"gpt-6.2-sol", "gpt-6.1-sol"}
+        out, _model = nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+        assert out["intent"] == "list_moments"
+        assert attempts == ["gpt-6.2-sol"]  # a batch keeps the provider's ranking: first again
 
         stubs.update({"gpt-6.2-sol", "gpt-6.1-sol"})  # every model canned: the ask fails with that code
         now_t[0] += 1.0
@@ -1018,5 +1022,124 @@ def test_ignored_prompt_needs_both_a_sliver_read_and_an_unparsable_reply(
             with pytest.raises(narrator.StepFailed) as exc_info:
                 nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
             assert exc_info.value.code == code
+    finally:
+        nr.close()
+
+
+# --- 13. A person's ask: models are tried in the order this process just saw them work -------------
+
+
+def _three_model_handler(attempts: list[str], behaviour: dict[str, str]):
+    """gpt-6.2-sol, gpt-6.1-sol and gpt-6.1-terra, all equally healthy (ranked in that order).
+    ``behaviour[model]`` is "ok", "timeout" or "503"; every call is recorded in ``attempts``."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        ids = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({m: _health_entry() for m in ids}))
+        if req.url.path.endswith("/models"):
+            return _models_response(ids)
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        attempts.append(mid)
+        what = behaviour.get(mid, "ok")
+        if what == "timeout":
+            raise httpx.ReadTimeout("slow seller")
+        if what == "503":
+            return httpx.Response(503, json={"error": "overloaded"})
+        return _chat_completion(_valid_query_json())
+
+    return handler
+
+
+def _interpret(nr: gateway.GatewayNarrator) -> dict[str, Any]:
+    return nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
+
+
+def test_a_model_that_just_timed_out_is_not_tried_first_on_the_next_interactive_ask() -> None:
+    attempts: list[str] = []
+    behaviour = {"gpt-6.2-sol": "timeout"}
+    now_t = [100.0]
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, transport=httpx.MockTransport(_three_model_handler(attempts, behaviour)),
+        clock=lambda: now_t[0],
+    )  # fmt: skip
+    try:
+        assert [r.model_id for r in nr.ranked_models() if r.runnable][0] == "gpt-6.2-sol"  # the fixed first pick
+        assert _interpret(nr)["intent"] == "list_moments"
+        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]  # timed out, then the next one answered
+
+        # Its 15 s bench is long over, and it would answer now, but a person's next asks start with
+        # the model that just answered; the one that timed out is tried last.
+        behaviour.clear()
+        for later in (gateway.TIMEOUT_COOLDOWN_S + 1, 60.0, 5 * 60.0):
+            attempts.clear()
+            now_t[0] += later
+            assert _interpret(nr)["intent"] == "list_moments"
+            assert attempts == ["gpt-6.1-sol"]
+        order = nr._interactive_order([r.model_id for r in nr.ranked_models() if r.runnable])
+        assert order == ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"]
+
+        # A batch (suggest/watch) keeps the provider's ranking: no person waits on it.
+        attempts.clear()
+        nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+        assert attempts == ["gpt-6.2-sol"]
+
+        # Health changes hour to hour: after OBSERVED_TTL_S without news, the ranking decides again.
+        now_t[0] += gateway.OBSERVED_TTL_S + 1
+        attempts.clear()
+        assert _interpret(nr)["intent"] == "list_moments"
+        assert attempts == ["gpt-6.2-sol"]
+    finally:
+        nr.close()
+
+
+def test_interactive_order_follows_observed_success_and_latency() -> None:
+    attempts: list[str] = []
+    behaviour: dict[str, str] = {}
+    now_t = [1000.0]
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, transport=httpx.MockTransport(_three_model_handler(attempts, behaviour)),
+        clock=lambda: now_t[0],
+    )  # fmt: skip
+    try:
+        ranking = [r.model_id for r in nr.ranked_models() if r.runnable]
+        assert ranking == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
+        assert nr._interactive_order(ranking) == ranking  # nothing seen yet: the ranking stands
+
+        # This process saw gpt-6.1-terra answer in 1 s and gpt-6.1-sol in 4 s; gpt-6.2-sol failed.
+        nr._record_ok("gpt-6.1-sol", 4000)
+        nr._record_ok("gpt-6.1-terra", 1000)
+        nr._record_fail("gpt-6.2-sol", "http_503", cooldown=False)
+        assert nr._interactive_order(ranking) == ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol"]
+
+        # gpt-6.1-terra now fails: it drops behind; of two failed models the longer-ago failure goes first.
+        now_t[0] += 5.0
+        nr._record_fail("gpt-6.1-terra", "timeout", cooldown=False)
+        assert nr._interactive_order(ranking) == ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"]
+
+        # The ask itself goes in that order, and an answer lifts a model again.
+        behaviour.update({"gpt-6.1-sol": "503"})
+        attempts.clear()
+        assert _interpret(nr)["intent"] == "list_moments"
+        assert attempts == ["gpt-6.1-sol", "gpt-6.2-sol"]
+        assert nr._interactive_order(ranking)[0] == "gpt-6.2-sol"
+
+        # A bad reply (unparsable JSON) is one reply's failure, not the model's: the order keeps it.
+        before = nr._interactive_order(ranking)
+        nr._record_fail("gpt-6.2-sol", "bad_json", cooldown=False)
+        assert nr._interactive_order(ranking) == before
+    finally:
+        nr.close()
+
+
+def test_a_pinned_model_is_not_reordered() -> None:
+    attempts: list[str] = []
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, model="gpt-6.1-terra", transport=httpx.MockTransport(_three_model_handler(attempts, {})),
+    )  # fmt: skip
+    try:
+        nr._record_ok("gpt-6.2-sol", 500)
+        assert _interpret(nr)["intent"] == "list_moments"
+        assert attempts == ["gpt-6.1-terra"]
     finally:
         nr.close()

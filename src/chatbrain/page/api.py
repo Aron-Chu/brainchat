@@ -16,14 +16,20 @@ labels only; the ask route also returns the written answer, which can quote chat
   plus ``accounts``, whether the sign-in routes are on, so Studio asks for them only then;
 - ``GET /api/v1/world/streams?ids=<id>,<id>…``: those streams whole, as ``/api/v1/world`` has them,
   with the ``emotes`` they name (every stream when ``ids`` is left out). Studio reads the stream it
-  opens on, and others only when it shows them;
+  opens on, and others only when it shows them. With ``lines=0`` the Moments come without their
+  chat lines (``"lines": false`` in the reply): Home and the Moments drawer read many streams and
+  show few lines, and the lines are what a stream costs;
+- ``GET /api/v1/world/previews?ids=<window_id>,…``: those Moments' chat lines as the World carries
+  them (``text`` and ``lines``), at most ``MOMENT_IDS_MAX`` a read, for the few cards Home shows;
 - ``POST /api/v1/ask``: a JSON body ``{"q", "thread_id"?, "window_id"?, "stream_id"?}`` runs and
   stores one ask exactly as ``POST /ask`` does (``ask.submit``) and returns the answer's line,
   result window IDs, counts and steps. Times in the line are times into the window's stream
   (``41:20``, ``1:02:30``), as Studio's timeline writes them; the page itself keeps clock times.
   An optional ``progress_key`` (8 to 64 letters, digits, ``-`` or ``_``, made up by Studio) names the ask
   for ``GET /api/v1/ask/progress?key=…``, which returns an agent run's step labels while it runs, so
-  Studio can show them live as the page does.
+  Studio can show them live as the page does. A text answer (first mention, count, search) carries
+  ``hits``: every time it found, each with its stream, offset and link (``HIT_KEYS``), so Studio
+  reads times and links from there and never from the sentence.
 
 Studio is served by this same server (``/studio``), so it shows chat as the page does, under the
 same text expiry (C19): while a Moment's text shows, the world carries up to ``PREVIEW_LINES`` of
@@ -45,12 +51,16 @@ the ask is kept to that stream's channel (``ask.submit``'s ``channel``). ``strea
 says which streams the result windows came from, so Studio can say when an answer covers another
 stream than the one shown.
 
-The three World routes are built from one kept reply (``WorldCache``) and sent gzipped to a client
-that accepts it: the whole World of the owner's real size is 6.2 MB of JSON, its index 46 kB.
+The World routes are built from kept parts (``WorldCache``) and sent gzipped to a client that
+accepts it: the index from each stream's head, each stream when it is first asked for, each
+Moment's chat lines when they are first asked for. So opening Studio costs the index and the one
+stream shown, whatever the store holds; the whole World of the owner's real size is 6.2 MB of JSON,
+its index 46 kB.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import hashlib
 import json
@@ -238,19 +248,24 @@ def _lines(rows: list[tuple], win: app_mod.Win, base: datetime, emotes: _Emotes)
 
 
 # Each Moment's ``PREVIEW_LINES`` lines nearest its anchor, for many Moments in one read: ``i`` is
-# the line's place in its window, as in ``_LINES_SQL``, and ties go to the earlier line.
+# the line's place in its window, as in ``_LINES_SQL``, and ties go to the earlier line. Every line
+# of the window is ranked, so the cost follows the lines in the windows asked for; only the chosen
+# lines' text is read (ranking each line with its text took 1.7 times as long).
 _PREVIEW_SQL = (
     "WITH a(window_id, anchor_ms) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)),"
-    " numbered AS (SELECT m.window_id, ROW_NUMBER() OVER (PARTITION BY m.window_id ORDER BY m.rel_ms, m.message_id) AS i,"
-    " m.rel_ms, m.speaker, m.text, m.emotes_json, a.anchor_ms FROM a JOIN messages m ON m.window_id = a.window_id),"
-    " near AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY window_id ORDER BY ABS(rel_ms - anchor_ms), i) AS k FROM numbered)"
-    " SELECT window_id, i, rel_ms, speaker, text, emotes_json FROM near WHERE k <= ?"
+    " numbered AS (SELECT m.window_id, m.id, m.rel_ms, a.anchor_ms,"
+    " ROW_NUMBER() OVER (PARTITION BY m.window_id ORDER BY m.rel_ms, m.message_id) AS i"
+    " FROM a JOIN messages m ON m.window_id = a.window_id),"
+    " near AS (SELECT window_id, id, i, ROW_NUMBER() OVER (PARTITION BY window_id ORDER BY ABS(rel_ms - anchor_ms), i) AS k"
+    " FROM numbered)"
+    " SELECT n.window_id, n.i, m.rel_ms, m.speaker, m.text, m.emotes_json FROM near n JOIN messages m ON m.id = n.id"
+    " WHERE n.k <= ?"
 )
 
 
-def _previews(page: app_mod.Page, ms: list[app_mod.Moment]) -> dict[str, list[tuple]]:
-    """The preview rows of every Moment in ``ms`` whose text shows and has chat, by window ID."""
-    want = [[m.win.window_id, (m.win.anchor - m.win.start).total_seconds() * 1000] for m in ms if m.visible and m.chat]
+def _previews(page: app_mod.Page, wins: list[app_mod.Win]) -> dict[str, list[tuple]]:
+    """The preview rows of the Moment windows ``wins``, by window ID (one with no lines has none)."""
+    want = [[w.window_id, (w.anchor - w.start).total_seconds() * 1000] for w in wins]
     if not want:
         return {}
     with page.store.lock:
@@ -410,76 +425,33 @@ def moment_lines(page: app_mod.Page, window_id: str) -> dict[str, Any] | None:
 
 def world(page: app_mod.Page) -> dict[str, Any]:
     """Every stream, newest first, with its counts and its Moments: labels, top emotes and, while
-    the text shows, a few chat lines each."""
-    now = page.now()
-    p = page.plan()
-    out = []
-    emotes = _Emotes()
-    streams = page.streams(now)
-    # One read each for every stream's Moments, their shown labels and their preview lines, not
-    # one per stream or per Moment (a store of 3,400 Moments took 2.7 s that way).
-    wins_by: dict[str, list[app_mod.Win]] = {}
-    for w in page.moment_windows():
-        wins_by.setdefault(w.stream_id, []).append(w)
-    ms_by: dict[str, list[app_mod.Moment]] = {}
-    for m in page.moments([w for s in streams for w in wins_by.get(s.stream_id, [])], now, p):
-        ms_by.setdefault(m.win.stream_id, []).append(m)
-    previews = _previews(page, [m for ms in ms_by.values() for m in ms])
-    names_by: dict[str, dict[str, str]] = {}
-    usual_by: dict[str, float | None] = {}
-    for s in streams:
-        state, act = page.counts(s.stream_id, now)
-        base = act.started_at if act is not None else s.start
-        end = max(s.end, act.ended_at) if act is not None else s.end
-        wins = wins_by.get(s.stream_id, [])
-        ms = ms_by.get(s.stream_id, [])
-        app_mod._number(ms, wins, act)
-        people = None
-        if s.channel not in names_by:
-            names_by[s.channel] = _emote_names(page, s.channel)
-        names = names_by[s.channel]
-        if act is not None:
-            lead = round((act.started_at - base).total_seconds())  # 0: the counts set the base
-            people = {"first_s": lead, "bins": list(act.chatters), **_emote_bins(act, names, emotes)}
-            if s.channel not in usual_by:
-                usual_by[s.channel] = page.usual(s.channel, now)
-        moments = []
-        for m in ms:
-            row = _moment(m, base)
-            row["emotes"] = _top_emotes(m, names, emotes)
-            row["text"] = _text_state(m)
-            rows = previews.get(m.win.window_id)
-            row["lines"] = _lines(rows, m.win, base, emotes) if rows else []
-            moments.append(row)
-        out.append(
-            {
-                "stream_id": s.stream_id,
-                "channel": s.channel,
-                "title": act.title if act is not None else None,
-                "started_at": iso(base),
-                "duration_s": round((end - base).total_seconds(), 3),
-                "bin_s": act.bin_s if act is not None else 10,
-                "counts": state,
-                "people": people,
-                "usual": usual_by[s.channel] if act is not None else None,
-                "avatar": page.pictures.get(s.channel),
-                "moments": moments,
-            }
-        )
-    return {
-        "version": API_VERSION,
-        "rev": world_rev(page),
-        "made_up": p.made_up,
-        "model": page.narrator is not None,
-        "model_provider": getattr(page.narrator, "provider", "ollama") if page.narrator is not None else "none",
-        "model_provider_label": _provider_label(page.narrator),
-        "model_name": page.narrator.model if page.narrator is not None else None,
-        "streams": out,
-        "emotes": emotes.out,
-    }
+    the text shows, a few chat lines each (``GET /api/v1/world``, built once, not kept)."""
+    return WorldCache().world(page)
 
 
-WORLD_KEEP = timedelta(minutes=10)  # a kept World reply is built again at least this often
+@dataclasses.dataclass
+class _Head:
+    """One stream's fields every World reply carries (``row``: its counts and Moments still empty),
+    and what building the rest needs."""
+
+    stream: app_mod.Stream
+    row: dict[str, Any]
+    act: StreamActivity | None
+    base: datetime
+
+
+@dataclasses.dataclass
+class _Part:
+    """One stream as the World sends it, its Moments without their chat lines (``row``); the emotes
+    ``row`` names; and its Moments whose text shows and has chat, the ones lines are read for."""
+
+    row: dict[str, Any]
+    emotes: dict[str, dict[str, Any]]
+    base: datetime
+    shown: dict[str, app_mod.Win]
+
+
+WORLD_KEEP = timedelta(minutes=10)  # a kept World part is built again at least this often
 
 # What the World reply reads beyond ``world_rev``: the models in use, the channels' emote names and
 # the Moments' emote tallies.
@@ -494,55 +466,14 @@ _WORLD_TURN_SQL = (
     " WHERE text_state = 'present' AND text_expires_at > ?1"
     " UNION ALL SELECT MIN(expires_at) FROM stream_activity WHERE expires_at > ?1)"
 )
+_STREAM_MOMENTS_WHERE = "w.anchor_kind = 'moment' AND w.stream_id IN (SELECT value FROM json_each(?))"
 
 
 INDEX_LEAVES = ("people", "moments")  # what the index leaves out of each stream: the bulk of the World
 STREAM_IDS_MAX = 1000  # stream IDs one ``/api/v1/world/streams`` read takes at most
+MOMENT_IDS_MAX = 500  # Moment IDs one ``/api/v1/world/previews`` read takes at most
 GZIP_MIN = 1024  # bytes: a smaller reply goes as it is
 GZIP_LEVEL = 6
-
-
-def world_index(full: dict[str, Any], accounts: bool) -> dict[str, Any]:
-    """The World without each stream's counts and Moments: every stream's ID, channel, title, times,
-    counts state, usual pace and picture, with ``moment_count``; ``accounts`` says whether the
-    sign-in routes are on."""
-    streams = [
-        {**{k: v for k, v in s.items() if k not in INDEX_LEAVES}, "moment_count": len(s["moments"])}
-        for s in full["streams"]
-    ]
-    head = {k: v for k, v in full.items() if k not in ("streams", "emotes")}
-    return {**head, "accounts": accounts, "streams": streams}
-
-
-def _stream_emote_ids(s: dict[str, Any]) -> set[str]:
-    """Every emote ID one World stream names: its top emotes per 10 s, its Moments' and their lines'."""
-    ids = set((s.get("people") or {}).get("top_emote_ids") or [])
-    for m in s["moments"]:
-        ids.update(e["id"] for e in m.get("emotes") or [])
-        for ln in m.get("lines") or []:
-            ids.update(ln["emotes"])
-    return ids
-
-
-def world_streams(full: dict[str, Any], ids: list[str] | None) -> dict[str, Any]:
-    """The streams ``ids`` names (all of them for None), whole and newest first, with the emotes they
-    name; ``missing`` lists the IDs the World has no stream for."""
-    if ids is None:
-        streams = full["streams"]
-    else:
-        want = set(ids)
-        streams = [s for s in full["streams"] if s["stream_id"] in want]
-    named: set[str] = set()
-    for s in streams:
-        named |= _stream_emote_ids(s)
-    have = {s["stream_id"] for s in streams}
-    return {
-        "version": full["version"],
-        "rev": full["rev"],
-        "streams": streams,
-        "emotes": {k: v for k, v in full["emotes"].items() if k in named},
-        "missing": [] if ids is None else [i for i in dict.fromkeys(ids) if i not in have],
-    }
 
 
 def _dumps(obj: Any) -> bytes:
@@ -564,23 +495,37 @@ def _json_bytes(request: Request, body: bytes, gz: bytes | None) -> Response:
 
 
 class WorldCache:
-    """The World reply, kept while nothing it reads has changed: building it reads every stream (2 s
-    on 3,400 Moments), so a reload or a second tab gets it at once. The index and each stream's part
-    are cut from the same kept reply, and the whole reply and the index are kept gzipped too.
+    """The World, built in parts as they are asked for and kept while nothing they read has changed.
 
-    It is built again when ``world_rev`` or the models, emote names, emote tallies or channel
-    pictures change, when a Moment's text or a stream's counts expire, when the clock goes back, and
-    at least every ``WORLD_KEEP``."""
+    Opening Studio costs the index and the stream it shows, however much the store holds: the index
+    is every stream's head (no Moments, no chat lines); a stream's Moments are built when a reply
+    names that stream, and kept per stream; a Moment's preview lines (the costly read: it ranks
+    every line of the Moment's window) are read when a reply carries lines for it, and kept per
+    Moment. ``streams(..., lines=False)`` sends streams without them (Home, the Moments drawer and
+    the jump box read many streams and show few lines), and ``previews`` the lines of the Moments
+    named. The whole World (``/api/v1/world``) is every part, built on demand.
+
+    Every part is dropped together, as the whole reply was, when ``world_rev`` or the models, emote
+    names, emote tallies or channel pictures change, when a Moment's text or a stream's counts
+    expire, when the clock goes back, and at least every ``WORLD_KEEP``; parts are built at the
+    time the kept ones started from, so they agree with each other and none shows expired text."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._key: tuple[Any, ...] | None = None
-        self._world: dict[str, Any] = {}
-        self._body = b""
-        self._gz: bytes | None = None
-        self._index: dict[bool, tuple[bytes, bytes | None]] = {}
         self._since: datetime | None = None
         self._until: datetime | None = None
+        self._reset()
+
+    def _reset(self) -> None:
+        self._plan: shown_mod.Plan | None = None
+        self._heads: dict[str, _Head] | None = None
+        self._parts: dict[str, _Part] = {}
+        self._lines: dict[str, tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]] = {}
+        self._index: dict[bool, tuple[bytes, bytes | None]] = {}
+        self._full: tuple[bytes, bytes | None] | None = None
+        self._names: dict[str, dict[str, str]] = {}
+        self._usual: dict[str, float | None] = {}
 
     def _key_now(self, page: app_mod.Page) -> tuple[Any, ...]:
         with page.store.lock:
@@ -588,52 +533,238 @@ class WorldCache:
         return (world_rev(page), extra, page.pictures.known())
 
     def _fresh(self, page: app_mod.Page) -> None:
-        """Build the kept reply again unless it still holds (call with ``_lock`` held)."""
+        """Drop every kept part unless they still hold (call with ``_lock`` held)."""
         now = page.now()
         key = self._key_now(page)
         if key == self._key and self._since is not None and self._until is not None:
             if self._since <= now < self._until:
                 return
-        full = world(page)
-        body = _dumps(full)
         with page.store.lock:
             turn = page.store.conn.execute(_WORLD_TURN_SQL, (iso(now),)).fetchone()[0]
         until = now + WORLD_KEEP
         if turn:
             until = min(until, parse_dt(turn, "expires_at"))
-        self._key, self._world, self._body, self._since, self._until = key, full, body, now, until
-        self._gz = None
-        self._index = {}
+        self._key, self._since, self._until = key, now, until
+        self._reset()
 
-    def get(self, page: app_mod.Page) -> bytes:
-        """The whole World reply's bytes."""
+    # the parts (call each with ``_lock`` held, after ``_fresh``)
+
+    def _now(self) -> datetime:
+        assert self._since is not None
+        return self._since
+
+    def _head(self, page: app_mod.Page) -> dict[str, Any]:
+        if self._plan is None:
+            self._plan = page.plan()
+        nr = page.narrator
+        return {
+            "version": API_VERSION,
+            "rev": self._key[0] if self._key else world_rev(page),
+            "made_up": self._plan.made_up,
+            "model": nr is not None,
+            "model_provider": getattr(nr, "provider", "ollama") if nr is not None else "none",
+            "model_provider_label": _provider_label(nr),
+            "model_name": nr.model if nr is not None else None,
+        }
+
+    def _stream_heads(self, page: app_mod.Page) -> dict[str, _Head]:
+        """Every stream's head, newest first: one read of the streams, and of each one's counts."""
+        if self._heads is None:
+            now = self._now()
+            heads: dict[str, _Head] = {}
+            for s in page.streams(now):
+                state, act = page.counts(s.stream_id, now)
+                base = act.started_at if act is not None else s.start
+                end = max(s.end, act.ended_at) if act is not None else s.end
+                if act is not None and s.channel not in self._usual:
+                    self._usual[s.channel] = page.usual(s.channel, now)
+                row = {
+                    "stream_id": s.stream_id,
+                    "channel": s.channel,
+                    "title": act.title if act is not None else None,
+                    "started_at": iso(base),
+                    "duration_s": round((end - base).total_seconds(), 3),
+                    "bin_s": act.bin_s if act is not None else 10,
+                    "counts": state,
+                    "people": None,
+                    "usual": self._usual[s.channel] if act is not None else None,
+                    "avatar": page.pictures.get(s.channel),
+                    "moments": [],
+                }
+                heads[s.stream_id] = _Head(s, row, act, base)
+            self._heads = heads
+        return self._heads
+
+    def _channel_names(self, page: app_mod.Page, channel: str) -> dict[str, str]:
+        if channel not in self._names:
+            self._names[channel] = _emote_names(page, channel)
+        return self._names[channel]
+
+    def _parts_for(self, page: app_mod.Page, ids: list[str]) -> list[_Part]:
+        """The parts of the streams ``ids`` (known streams only, in that order), building the missing
+        ones together: one read of their Moments and one of their shown labels."""
+        heads = self._stream_heads(page)
+        todo = [i for i in dict.fromkeys(ids) if i in heads and i not in self._parts]
+        if todo:
+            now = self._now()
+            if self._plan is None:
+                self._plan = page.plan()
+            wins_by: dict[str, list[app_mod.Win]] = {}
+            for w in page._wins(_STREAM_MOMENTS_WHERE, (json.dumps(todo),)):
+                wins_by.setdefault(w.stream_id, []).append(w)
+            ms_by: dict[str, list[app_mod.Moment]] = {}
+            for m in page.moments([w for i in todo for w in wins_by.get(i, [])], now, self._plan):
+                ms_by.setdefault(m.win.stream_id, []).append(m)
+            for i in todo:
+                h = heads[i]
+                emotes = _Emotes()
+                names = self._channel_names(page, h.stream.channel)
+                wins, ms = wins_by.get(i, []), ms_by.get(i, [])
+                app_mod._number(ms, wins, h.act)
+                row = dict(h.row)
+                if h.act is not None:
+                    lead = round((h.act.started_at - h.base).total_seconds())  # 0: the counts set the base
+                    row["people"] = {"first_s": lead, "bins": list(h.act.chatters), **_emote_bins(h.act, names, emotes)}
+                moments = []
+                for m in ms:
+                    r = _moment(m, h.base)
+                    r["emotes"] = _top_emotes(m, names, emotes)
+                    r["text"] = _text_state(m)
+                    moments.append(r)
+                row["moments"] = moments
+                shown = {m.win.window_id: m.win for m in ms if m.visible and m.chat}
+                self._parts[i] = _Part(row, emotes.out, h.base, shown)
+        return [self._parts[i] for i in dict.fromkeys(ids) if i in self._parts]
+
+    def _read_lines(self, page: app_mod.Page, parts: list[_Part], only: set[str] | None = None) -> None:
+        """Read and keep the preview lines of the parts' shown Moments (those in ``only``, when set)
+        not kept yet, in one read."""
+        todo = [
+            (wid, w, p.base)
+            for p in parts
+            for wid, w in p.shown.items()
+            if wid not in self._lines and (only is None or wid in only)
+        ]
+        if not todo:
+            return
+        rows = _previews(page, [w for _, w, _ in todo])
+        for wid, w, base in todo:
+            emotes = _Emotes()
+            got = rows.get(wid)
+            self._lines[wid] = (_lines(got, w, base, emotes) if got else [], emotes.out)
+
+    def _with_lines(self, part: _Part) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """The part's stream with each Moment's kept lines (none for a Moment without), and the
+        emotes it names."""
+        emotes = dict(part.emotes)
+        moments = []
+        for m in part.row["moments"]:
+            got, named = self._lines.get(m["window_id"], ([], {}))
+            for k, v in named.items():
+                emotes.setdefault(k, v)
+            moments.append({**m, "lines": got})
+        return {**part.row, "moments": moments}, emotes
+
+    def _streams_reply(self, page: app_mod.Page, ids: list[str] | None, lines: bool) -> dict[str, Any]:
+        heads = self._stream_heads(page)
+        want = list(heads) if ids is None else [i for i in heads if i in set(ids)]  # newest first
+        parts = self._parts_for(page, want)
+        if lines:
+            self._read_lines(page, parts)
+        streams: list[dict[str, Any]] = []
+        emotes: dict[str, dict[str, Any]] = {}
+        for p in parts:
+            row, named = self._with_lines(p) if lines else (p.row, p.emotes)
+            streams.append(row)
+            for k, v in named.items():
+                emotes.setdefault(k, v)
+        return {
+            "version": API_VERSION,
+            "rev": self._head(page)["rev"],
+            "streams": streams,
+            "emotes": emotes,
+            "missing": [] if ids is None else [i for i in dict.fromkeys(ids) if i not in heads],
+            "lines": lines,
+        }
+
+    # what the routes read
+
+    def world(self, page: app_mod.Page) -> dict[str, Any]:
+        """The whole World: every stream with its Moments and their lines."""
         with self._lock:
             self._fresh(page)
-            return self._body
+            got = self._streams_reply(page, None, True)
+            return {**self._head(page), "streams": got["streams"], "emotes": got["emotes"]}
+
+    def warm(self, page: app_mod.Page) -> None:
+        """Build the index and the newest stream with its lines: what Studio's first screen reads."""
+        with self._lock:
+            self._fresh(page)
+            newest = list(self._stream_heads(page))[:1]
+            self._read_lines(page, self._parts_for(page, newest))
 
     def full(self, page: app_mod.Page) -> tuple[bytes, bytes | None]:
         """The whole World reply and its gzip."""
         with self._lock:
             self._fresh(page)
-            if self._gz is None:
-                self._gz = _gzip(self._body)
-            return self._body, self._gz
+            if self._full is None:
+                got = self._streams_reply(page, None, True)
+                body = _dumps({**self._head(page), "streams": got["streams"], "emotes": got["emotes"]})
+                self._full = (body, _gzip(body))
+            return self._full
 
     def index(self, page: app_mod.Page, accounts: bool) -> tuple[bytes, bytes | None]:
-        """The index (``world_index``) and its gzip."""
+        """Every stream without its counts and Moments, with ``moment_count``; ``accounts`` says
+        whether the sign-in routes are on. The reply and its gzip."""
         with self._lock:
             self._fresh(page)
             if accounts not in self._index:
-                body = _dumps(world_index(self._world, accounts))
+                streams = [
+                    {**{k: v for k, v in h.row.items() if k not in INDEX_LEAVES}, "moment_count": h.stream.moments}
+                    for h in self._stream_heads(page).values()
+                ]
+                body = _dumps({**self._head(page), "accounts": accounts, "streams": streams})
                 self._index[accounts] = (body, _gzip(body))
             return self._index[accounts]
 
-    def streams(self, page: app_mod.Page, ids: list[str] | None) -> tuple[bytes, bytes | None]:
-        """Whole streams (``world_streams``) and their gzip."""
+    def streams(self, page: app_mod.Page, ids: list[str] | None, lines: bool = True) -> tuple[bytes, bytes | None]:
+        """The streams ``ids`` names (every stream for None), whole and newest first, with the
+        emotes they name and, unless ``lines`` is False, each Moment's preview lines; ``missing``
+        lists the IDs the World has no stream for. The reply and its gzip."""
         with self._lock:
             self._fresh(page)
-            full = self._world
-        body = _dumps(world_streams(full, ids))
+            reply = self._streams_reply(page, ids, lines)
+        body = _dumps(reply)
+        return body, _gzip(body)
+
+    def previews(self, page: app_mod.Page, ids: list[str]) -> tuple[bytes, bytes | None]:
+        """The preview lines of the Moments ``ids`` names: ``moments``, each one's window ID, stream,
+        text state and lines (none once its text expired), and the ``emotes`` they name;
+        ``missing`` lists the IDs that name no Moment. The reply and its gzip."""
+        with self._lock:
+            self._fresh(page)
+            stream_of = {w.window_id: w.stream_id for w in page.windows(list(dict.fromkeys(ids))) if w.kind == "moment"}
+            parts = self._parts_for(page, list(dict.fromkeys(stream_of.values())))
+            self._read_lines(page, parts, set(stream_of))
+            rows: dict[str, dict[str, Any]] = {m["window_id"]: m for p in parts for m in p.row["moments"]}
+            moments: list[dict[str, Any]] = []
+            emotes: dict[str, dict[str, Any]] = {}
+            for wid in dict.fromkeys(ids):
+                m = rows.get(wid)
+                if m is None:
+                    continue
+                got, named = self._lines.get(wid, ([], {}))
+                for k, v in named.items():
+                    emotes.setdefault(k, v)
+                moments.append({"window_id": wid, "stream_id": stream_of[wid], "text": m["text"], "lines": got})
+            reply = {
+                "version": API_VERSION,
+                "rev": self._head(page)["rev"],
+                "moments": moments,
+                "emotes": emotes,
+                "missing": [i for i in dict.fromkeys(ids) if i not in rows],
+            }
+        body = _dumps(reply)
         return body, _gzip(body)
 
 
@@ -670,6 +801,22 @@ def _finish_model_steps(page: app_mod.Page, ask_id: int) -> None:
         if x.pending not in model_mod.WAITING:
             break
         model_mod.advance(page, ask_id)
+
+
+# What a hits row may carry to Studio (``ask.answer._hit_row``; a search row adds its line count).
+HIT_KEYS = ("stream_id", "channel", "window_id", "at", "when", "offset_s", "offset", "link", "lines")
+
+
+def _hits(blocks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The answer's ``hits`` block (a first mention, a count or a search: the times chat said it),
+    each row cut to ``HIT_KEYS``, or None when it has none. Studio reads links and times from here,
+    never from the sentence."""
+    block = next((b for b in blocks if b.get("kind") == "hits"), None)
+    if block is None:
+        return None
+    rows = [{k: r[k] for k in HIT_KEYS if k in r} for r in block.get("rows") or [] if isinstance(r, dict)]
+    total = block.get("total")
+    return {"rows": rows, "total": total if isinstance(total, int) else len(rows)}
 
 
 def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
@@ -717,6 +864,7 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "steps": [{"label": s.text, "state": s.state, "ms": s.ms} for s in a.steps],
         "suggestions": list(a.suggestions),
         "follow_ups": list(x.agent_follow_ups) if x.agent_follow_ups else [label for label, _toks in a.follow_ups],
+        "hits": _hits(a.blocks),
     }
 
 
@@ -759,12 +907,23 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
         return _json_bytes(request, *cache.index(page, accounts))
 
     @app.get("/api/v1/world/streams")
-    def api_world_streams(request: Request, ids: str | None = None) -> Response:
-        """The streams ``ids`` names (comma-separated), whole; every stream without ``ids``."""
+    def api_world_streams(request: Request, ids: str | None = None, lines: str = "1") -> Response:
+        """The streams ``ids`` names (comma-separated), whole; every stream without ``ids``.
+        ``lines=0`` leaves out each Moment's preview lines (``/api/v1/world/previews`` reads them)."""
         want = None if ids is None else [i for i in (x.strip() for x in ids.split(",")) if i]
         if want is not None and len(want) > STREAM_IDS_MAX:
             return _error(400, f"Ask for at most {STREAM_IDS_MAX} streams at once.")
-        return _json_bytes(request, *cache.streams(page, want))
+        if lines not in ("0", "1"):
+            return _error(400, "lines is 0 or 1.")
+        return _json_bytes(request, *cache.streams(page, want, lines == "1"))
+
+    @app.get("/api/v1/world/previews")
+    def api_world_previews(request: Request, ids: str = "") -> Response:
+        """The preview lines of the Moments ``ids`` names (comma-separated window IDs)."""
+        want = [i for i in (x.strip() for x in ids.split(",")) if i]
+        if not want or len(want) > MOMENT_IDS_MAX:
+            return _error(400, f"Ask for 1 to {MOMENT_IDS_MAX} Moments at once.")
+        return _json_bytes(request, *cache.previews(page, want))
 
     @app.get("/api/v1/moments/{window_id}/lines")
     def api_moment_lines(window_id: str) -> JSONResponse:

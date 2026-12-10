@@ -61,17 +61,21 @@ goes to ModelGateway. The client never sees the chat sent.
 2. `guard.problem` (`src/brainchat_mcp/guard.py`) reads every sentence against the store before it
    leaves: no `@`, no `s`/`S` followed by a digit, no path or URL, no window ID, no kept chat line of
    3 words, no 4 words in a row from any kept line (the asker's own words aside). A model-written
-   sentence also may hold no quotation and no word of 4+ letters that chat used in only 1 or 2
-   windows (a name or a one-off line), with emote names, channels and the question's words allowed.
+   sentence also may hold no kept line of 1 or 2 words (unless it is only emote names), no
+   quotation and no word of 4+ letters that chat used in only 1 or 2 windows (a name or a one-off
+   line), with emote names, channels and the question's words allowed. So no kept line of any
+   length leaves word for word in a model sentence.
    A model sentence that fails is withheld and the keyword answer to the same ask is given, with
    `withheld` saying why; a keyword sentence that fails becomes the refusal `would_repeat_chat`.
 3. The output schema refuses an `@`, a backslash, a line break or `s` + digit anywhere in the
    sentence, and every other string has a fixed shape (below).
 
-Where it stops: a kept line of one or two common words (`lol`, `W`, an emote) can't be told apart
-from ordinary words, so a sentence may hold one unquoted. A model could also paraphrase chat in
-words chat didn't use; that tells what chat said without repeating it. Emote names and the owner's
-cause notes (`Cause note: …`) can appear in the keyword path's sentences.
+Where it stops: a paraphrase. On 9 Dec, ModelGateway wrote "surprise at how huge the boss was" for
+the made-up line "that boss is huge", and it passed: no check on words can tell chat's meaning
+retold in other words. A 1-word line that is also an ordinary word ("how", "no") makes the guard
+withhold many model sentences, which then fall back to the keyword answer. Emote names and the
+owner's cause notes (`Cause note: …`) can appear in the keyword path's sentences. A model sentence
+may cite Moments as `[1]`, `[2]`…, which are `times[0]`, `times[1]`….
 
 ## One prompt: Weekly check
 

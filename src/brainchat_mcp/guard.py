@@ -17,18 +17,23 @@ Every sentence, the keyword path's included:
 
 A model-written sentence also:
 
+- ``short_line``: a kept chat line of 1 or 2 words, word for word, unless every word of it is an
+  emote's name (that message's own emotes, or a stored emote name) or the asker's;
 - ``quote``: anything in quotation marks;
 - ``rare_chat_word``: a word of 4 or more letters that chat used in at most ``RARE_WINDOWS``
   windows, which is how a name or a one-word line shows (a marker, a handle typed without ``@``).
 
-Words, quotes and 4-word runs the asker wrote in the question may come back: they are the asker's
-own. A kept line of one or two common words (``lol``, ``W``, an emote) can't be told apart from
-ordinary words, so it is not blocked unless it is quoted or rare. Viewer clip titles count as chat
-for a model-written sentence (the model can read them).
+So no kept line leaves word for word in a model-written sentence, whatever its length; a keyword
+sentence is BrainChat's own template words, so a 1- or 2-word line is not checked there. Words,
+quotes and runs the asker wrote in the question may come back: they are the asker's own. Viewer
+clip titles count as chat for a model-written sentence (the model can read them). What no check
+here can catch is a paraphrase: chat's meaning in other words ("how huge the boss was" for "that
+boss is huge").
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 
@@ -44,6 +49,15 @@ _QUOTED = re.compile(r"\"[^\"]+\"|“[^”]+”|„[^“”]+[“”]|«[^»]+»
 
 def words(text: str) -> list[str]:
     return [w.casefold() for w in _WORD.findall(text)]
+
+
+def _emote_words(emotes_json: str | None) -> set[str]:
+    """The words of a message's own emote names."""
+    try:
+        found = json.loads(emotes_json or "[]")
+    except ValueError:
+        return set()
+    return {w for e in found if isinstance(e, dict) for w in words(str(e.get("name") or ""))}
 
 
 def _joined(ws: Iterable[str]) -> str:
@@ -71,19 +85,23 @@ def problem(text: str, *, question: str, store: Store, model_written: bool) -> s
         ids = [r[0] for r in store.conn.execute("SELECT window_id FROM windows")]
         if any(wid in text for wid in ids):
             return "window_id"
-        lines = store.conn.execute("SELECT window_id, text FROM messages").fetchall()
+        lines = store.conn.execute("SELECT window_id, text, emotes_json FROM messages").fetchall()
         if model_written:
-            lines += store.conn.execute("SELECT stream_id, title FROM stream_clips").fetchall()
+            lines += store.conn.execute("SELECT stream_id, title, NULL FROM stream_clips").fetchall()
             own = {w for (n,) in store.conn.execute("SELECT DISTINCT name FROM emote_names") for w in words(n)}
             own |= {w for (c,) in store.conn.execute("SELECT DISTINCT channel FROM windows") for w in words(c)}
     rare: dict[str, set[str]] = {}
     if model_written:
         mine = set(words(question)) | own
         rare = {w: set() for w in said if len(w) >= 4 and not w.isdigit() and w not in mine}
-    for where, line in lines:
+    for where, line, emotes in lines:
         ws = words(line or "")
         if len(ws) == 3 and _joined(ws) in whole and _joined(ws) not in asked:
             return "chat_line"
+        if model_written and 0 < len(ws) < 3 and _joined(ws) in whole and _joined(ws) not in asked:
+            named = own | _emote_words(emotes) | set(words(question))
+            if not set(ws) <= named:
+                return "short_line"
         if runs and any(tuple(ws[i : i + RUN]) in runs for i in range(len(ws) - RUN + 1)):
             return "chat_words"
         for w in rare.keys() & set(ws):

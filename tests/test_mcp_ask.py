@@ -235,6 +235,13 @@ def test_the_guard_on_made_up_lines(world):
     line = next(t for t in lines if marker in t)
     words4 = " ".join(line.split()[:4])
     try:
+        with store.transaction() as c:
+            c.executemany(
+                "INSERT INTO messages (window_id, message_id, rel_ms, speaker, text, emotes_json) VALUES (?, ?, 1, 's1', ?, ?)",
+                [(ids[0], "fake-extra-m1", "nice play", "[]"),
+                 (ids[0], "fake-extra-m2", "Clap", '[{"id": "fake-clap", "name": "Clap"}]'),
+                 (ids[0], "fake-extra-m3", "met zqrareone today", "[]")],
+            )  # fmt: skip
         cases = {
             "mention": "Chat pinged @someone.",
             "speaker_label": "S3 led the hype.",
@@ -242,11 +249,17 @@ def test_the_guard_on_made_up_lines(world):
             "window_id": f"See {ids[0]} for more.",
             "chat_words": f"Chat said {words4} a lot.",
             "quote": 'Chat kept saying "wait what".',
-            "rare_chat_word": f"Chat chanted {marker} at the end.",
+            "short_line": f"Chat chanted {marker} at the end.",  # a marker is also a line of its own
+            "rare_chat_word": "Chat chanted zqrareone at the end.",
         }
         for code, text in cases.items():
             assert guard.problem(text, question="what happened", store=store, model_written=True) == code, text
         assert guard.problem("Chat got loud at 7:06:00.", question="x", store=store, model_written=True) is None
+        # a 1- or 2-word line, word for word, unless it is only emote names or the asker's words
+        assert guard.problem("Chat said nice play.", question="x", store=store, model_written=True) == "short_line"
+        assert guard.problem("Chat said nice play.", question="nice play?", store=store, model_written=True) is None
+        assert guard.problem("Chat spammed Clap.", question="x", store=store, model_written=True) is None
+        assert guard.problem("Chat said nice play.", question="x", store=store, model_written=False) is None
         # the asker's own words may come back, and a keyword sentence isn't checked for rare words
         assert guard.problem(f"Chat said {words4}.", question=f"when did chat say {words4}", store=store,
                              model_written=False) is None  # fmt: skip
@@ -344,9 +357,9 @@ def test_a_model_sentence_that_repeats_chat_is_withheld(world, monkeypatch, kind
         assert sent, "the scripted model was never asked"
         assert reply["written_by"] == "keywords", reply
         assert_no_chat(reply, question, env.data, markers)
-        want = {"line": "chat_words", "run": "chat_words", "quote": "quote", "speaker": "speaker_label",
-                "mention": "mention", "marker": "rare_chat_word"}  # fmt: skip
-        assert reply["withheld"] == want[kind], reply
+        want = {"line": {"chat_words", "short_line"}, "run": {"chat_words"}, "quote": {"quote"},
+                "speaker": {"speaker_label"}, "mention": {"mention"}, "marker": {"short_line", "rare_chat_word"}}  # fmt: skip
+        assert reply["withheld"] in want[kind], reply
     finally:
         menv.page.store.close()
 

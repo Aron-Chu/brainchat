@@ -1,24 +1,25 @@
-# BrainChat's private MCP server (Tier 0)
+# BrainChat's private MCP server
 
-`chatbrain mcp` lets an MCP client (Claude Code, Claude Desktop or any other agent) ask BrainChat
-for **counts and status only**, and run BrainChat on made-up chat. It runs on this PC over stdio and
-imports `chatbrain` directly. The README's "MCP server in Claude Code and Claude Desktop" section
-adds it to both clients on the owner's PC.
+`chatbrain mcp` lets an MCP client (Claude Code, Claude Desktop or any other agent) get counts and
+status from BrainChat, run BrainChat on made-up chat, and, since the owner's decision of 9 Dec 2026,
+ask BrainChat questions and get its **answers only**. It runs on this PC over stdio and imports
+`chatbrain` directly. The README's "MCP server in Claude Code and Claude Desktop" section adds it to
+both clients on the owner's PC.
 
-## Why Tier 0 only
+## What may leave: the tiers
 
-An MCP client is another hosted AI. Real chat may reach only ModelGateway, and only through
-BrainChat's own commands (`AGENTS.md`). So the server's replies are counts, status codes, versions,
-numbers and timestamps, the same things `chatbrain` prints for an agent today.
+An MCP client is another hosted AI, and real chat may reach only ModelGateway, only through
+BrainChat's own commands (`AGENTS.md`). Asked on 9 Dec 2026 "Should other AI apps be able to ask
+BrainChat questions through its connector?", the owner chose "Yes, answers only".
 
 | Tier | What | State |
 | --- | --- | --- |
-| 0 | Counts and status, plus anything on made-up chat (this server) | built |
-| 1 | Per-Moment aggregates | waits for the owner's decision M1; nothing built |
-| 2 | Chat lines, speakers, Ask sentences | never offered |
+| 0 | Counts and status, plus anything on made-up chat | built |
+| Answers | BrainChat's answer sentence, counts, stream times, offsets, links to that second of the recording, the channel and stream ID, and the emote or phrase the asker named | built (9 Dec 2026): `brainchat_ask`, `brainchat_find` |
+| 1 | Per-Moment aggregates beyond an answer | waits for the owner's decision M1; nothing built |
+| 2 | Chat lines, speaker labels (`s1`…), viewer names, window IDs, paths | never offered |
 
-There is no tier switch, no confirmation step and no tool that deletes or trains: with nothing
-above Tier 0, there is nothing to gate. Those come with Tier 1, if M1 says yes.
+There is no tool that deletes or trains, runs SQL, reads a window or exports.
 
 ## Tools
 
@@ -28,13 +29,49 @@ above Tier 0, there is nothing to gate. Those come with Tier 1, if M1 says yes.
 | `brainchat_doctor` | yes, no or unknown for each `chatbrain doctor` check | read-only, idempotent |
 | `brainchat_demo_run` | the demo's counts, from a scratch folder outside the data folder, deleted after | writes to scratch only; made-up chat |
 | `brainchat_eval_run` | the Ask evals on made-up questions: pass counts, failure codes, timings | made-up chat; provider `none` (the keyword path) or `ollama` |
+| `brainchat_ask` | `question` (up to 300 characters), optional `stream_id`, optional `from_s`/`to_s` (seconds into that stream). Returns `answered`, `answer` (BrainChat's sentence, or one sentence saying why it can't answer), `refused` (a code), `written_by` (`keywords` or `modelgateway`), `withheld` (why a model sentence was swapped for the keyword answer), `matches`, `looked_at`, `unit`, and `times`: up to 10 of `{channel, stream_id, at_s, time, link}` | writes one ask to the page's history (14-day expiry, as the page's own asks); open-world only when started with `--provider modelgateway` |
+| `brainchat_find` | `phrase` and/or `emote`, `order` (`first`, `last`, `biggest`), `limit` (1-10), optional `channel` or `stream_id`. Returns the same reply as `brainchat_ask`; never calls a model | read-only, idempotent |
 
-`brainchat_eval_run` never reads a stored stream and never writes a report file. It uses no hosted
-provider: ModelGateway waits for the guardrails in item 6 of the 7 Dec brainstorm.
+`brainchat_ask` runs the page's own engine (`ask.submit`, then `ask.one` at stream times, as
+Studio's `POST /api/v1/ask` does), so its sentence is the page's. `brainchat_find` builds the query
+from fields (`query.from_tokens`, as a chip edit does), so "when was X first said" reads as earliest,
+never as biggest. A `link` is `https://www.twitch.tv/videos/<id>?t=<h>h<m>m<s>s` for a stream
+exported from a Twitch VOD (`twvod-<id>`), else null.
 
-Never offered: asking chat a question, searching or reading chat, reading a window, running SQL,
-exporting, importing from a chosen path, expiry, deletion checks and training. Scheduled tasks and
-the CLI already do those jobs.
+Plain refusals: one sentence, `answered` false, no times, never an answer to a nearby question. The
+codes: the engine's own (`identity`, `on_stream`, and the rest), `words_not_understood` (the keyword
+path dropped words of the question), `chat_lines_not_shared` (asks for quotes, messages or what chat
+said), `not_chat` (what the streamer said or did), `no_moment_there`, `time_needs_range` (a time in
+the question about a channel's older stream: send `from_s`/`to_s`), `would_repeat_chat`,
+`unknown_emote`, `unknown_channel`.
+
+## ModelGateway: off unless the server starts with it
+
+By default no model is attached, `brainchat_ask` answers from the keyword path, and nothing leaves
+the PC. `chatbrain mcp --provider modelgateway` attaches ModelGateway the way
+`page --provider modelgateway` does: the agent sends the question and the chat lines it picks
+(speakers `s1`…, never names) to `https://www.modelgateway.co`, and writes a sentence. The server
+reads the key itself (Credential Manager or `MODELGATEWAY_API_KEY`) and says on stderr that chat
+goes to ModelGateway. The client never sees the chat sent.
+
+## No chat line in an answer, and where that stops
+
+1. Only the answer's sentence and fields built here leave. The page's evidence lines, cards,
+   chips, follow-ups and steps are dropped.
+2. `guard.problem` (`src/brainchat_mcp/guard.py`) reads every sentence against the store before it
+   leaves: no `@`, no `s`/`S` followed by a digit, no path or URL, no window ID, no kept chat line of
+   3 words, no 4 words in a row from any kept line (the asker's own words aside). A model-written
+   sentence also may hold no quotation and no word of 4+ letters that chat used in only 1 or 2
+   windows (a name or a one-off line), with emote names, channels and the question's words allowed.
+   A model sentence that fails is withheld and the keyword answer to the same ask is given, with
+   `withheld` saying why; a keyword sentence that fails becomes the refusal `would_repeat_chat`.
+3. The output schema refuses an `@`, a backslash, a line break or `s` + digit anywhere in the
+   sentence, and every other string has a fixed shape (below).
+
+Where it stops: a kept line of one or two common words (`lol`, `W`, an emote) can't be told apart
+from ordinary words, so a sentence may hold one unquoted. A model could also paraphrase chat in
+words chat didn't use; that tells what chat said without repeating it. Emote names and the owner's
+cause notes (`Cause note: …`) can appear in the keyword path's sentences.
 
 ## One prompt: Weekly check
 
@@ -55,7 +92,13 @@ Each tool lists an `outputSchema` (`src/brainchat_mcp/tools.py`, one pydantic mo
 The server checks each reply against its model (strict: no type coercion) before sending it. A
 reply that doesn't match fails the whole call with `output_refused`; nothing is stripped and passed
 on. Errors reach the client as a code alone (`invalid_arguments`, `unknown_tool`,
-`agent_mode_needs_ollama`, `output_refused`, `internal_error`), never an exception's text.
+`agent_mode_needs_ollama`, `no_such_stream`, `range_needs_both_ends`, `range_needs_stream_id`,
+`range_outside_stream`, `give_phrase_or_emote`, `not_asked`, `output_refused`, `internal_error`),
+never an exception's text.
+
+The answer tools' strings: `answer` (no `@`, backslash, line break or `s` + digit, at most 2,000
+characters), `channel` (letters, digits, `_`), `stream_id`, `time` (`H:MM:SS` or `M:SS`) and `link`
+(the Twitch pattern above).
 
 What a pattern can't catch: a single lowercase word is code-shaped, so a pattern alone would let one
 chat word through a code field. Every open code field (`scheme_version`, suggestion error codes,
@@ -72,7 +115,8 @@ Start it like this. It refuses to start unless `CHATBRAIN_DATA` or `--data-dir` 
 folder, the same guard as every `chatbrain` command:
 
 ```powershell
-uv run --extra mcp chatbrain mcp
+uv run --extra mcp chatbrain mcp                              # nothing leaves the PC
+uv run --extra mcp chatbrain mcp --provider modelgateway      # asks may send chat to ModelGateway
 ```
 
 Without the extra, `chatbrain mcp` says so and prints that command.
@@ -98,3 +142,11 @@ stream titles, clip titles and emote names; and rows in every `watch_*` and `pic
 markers in a watch note and a pick body. It plants a reply that breaks its schema and checks the
 call fails with `output_refused`, then starts `chatbrain mcp` over real stdio and lists its tools,
 once with the `initialize` handshake and once with the SDK's own version negotiation.
+
+`tests/test_mcp_ask.py` runs the answer tools on a made-up world with Twitch-shaped stream IDs: the
+four questions (a time, a first mention, the biggest Moment, the most used emote in a stretch) get a
+time and a link; a sweep of 32 calls over both tools fails on any marker, speaker label, `@`,
+window ID, path or 4 kept words in a row; each refusal is one sentence; a scripted ModelGateway
+(`httpx.MockTransport`) that writes a chat line, 4 chat words, a quote, `s3`, `@s2` or a marker
+word is withheld with the right code, and a clean sentence passes; and the default start, with
+transports and sockets that fail the test if called, sends nothing.

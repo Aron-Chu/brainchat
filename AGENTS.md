@@ -15,6 +15,13 @@ below. A coding agent is a hosted AI service too, and it is not one of them.
     and chat annotation) may send both the viewer's question and relevant chat/transcript
     context (speakers as `s1`…, never usernames/logins) and may summarize or annotate
     chat without an artificial 5-line cap or censoring.
+- Owner's decision, 9 Dec 2026 ("Yes, answers only"): another AI app may ask BrainChat
+  questions through `chatbrain mcp` (`brainchat_ask`, `brainchat_find`) and get the answer
+  sentence, counts, stream times, offsets, links, the channel and the emote or phrase it
+  named, never a chat line, speaker label, viewer name, window ID or path. By default no
+  model runs and nothing leaves the PC; `mcp --provider modelgateway` lets asks send chat to
+  ModelGateway as `page --provider modelgateway` does. An agent never starts the server on
+  the data folder: its answers about real chat would reach the agent.
 - Only the owner runs those commands on real chat. Agents run them on made-up
   chat only.
 - Every rule below stands. Agents still never open the data folder.

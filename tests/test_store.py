@@ -715,3 +715,73 @@ def test_schema_step_adds_the_emote_counts_column_to_an_older_store(tmp_path):
     Store(path).close()  # a second open finds the column and changes nothing
     schema = " ".join(r[0] for r in sqlite3.connect(path).execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
     assert "started" not in schema and "chatter" not in schema
+
+
+# --- upgrade in place (9 Dec 2026): the text index and the 60-day lifetime --------------------------
+
+
+def _as_before_the_text_index(path) -> None:
+    """Turn a store into one made before 9 Dec 2026: messages keyed by (window_id, message_id) with an
+    implicit rowid, no text index, no compaction mark, ``user_version`` 0."""
+    c = sqlite3.connect(path)
+    for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        c.execute(f"DROP TRIGGER {name}")
+    c.execute("DROP TABLE messages_fts")
+    c.execute("DROP TABLE compact_due")
+    c.execute(
+        "CREATE TABLE messages_old (window_id TEXT NOT NULL REFERENCES windows (window_id),"
+        " message_id TEXT NOT NULL, rel_ms INTEGER NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL,"
+        " emotes_json TEXT NOT NULL, PRIMARY KEY (window_id, message_id))"
+    )
+    c.execute("INSERT INTO messages_old SELECT window_id, message_id, rel_ms, speaker, text, emotes_json FROM messages")
+    c.execute("DROP TABLE messages")
+    c.execute("ALTER TABLE messages_old RENAME TO messages")
+    c.execute("PRAGMA user_version = 0")
+    c.commit()
+    c.execute("VACUUM")
+    c.close()
+
+
+def test_a_store_from_before_the_text_index_upgrades_in_place(tmp_path):
+    from chatbrain.export_format import MAX_TEXT_LIFETIME
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    end = now - timedelta(days=2)
+    path = tmp_path / "cb.db"
+    s = Store(path)
+    live = [dataclasses.replace(_window(f"w-{i}", n=4, expires=end + timedelta(days=14)), start_at=end - timedelta(
+        seconds=120), anchor_at=end - timedelta(seconds=90), end_at=end) for i in range(3)]  # fmt: skip
+    gone = dataclasses.replace(live[0], window_id="w-gone", messages=())
+    for w in (*live, gone):
+        s.add_window(w, "vod", now)
+    with s.transaction() as conn:
+        conn.execute("UPDATE windows SET text_state = 'expired' WHERE window_id = 'w-gone'")
+    rows = s.conn.execute("SELECT window_id, message_id, rel_ms, speaker, text, emotes_json FROM messages"
+                          " ORDER BY window_id, message_id").fetchall()  # fmt: skip
+    gone_expiry = s.window("w-gone").text_expires_at
+    s.close()
+    _as_before_the_text_index(path)
+    old = sqlite3.connect(path)
+    assert "id" not in {r[1] for r in old.execute("PRAGMA table_info(messages)")}
+    old.close()
+
+    s = Store(path)  # the upgrade
+    assert s.conn.execute("SELECT window_id, message_id, rel_ms, speaker, text, emotes_json FROM messages"
+                          " ORDER BY window_id, message_id").fetchall() == rows  # nothing lost  # fmt: skip
+    indexed = s.conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'lul'").fetchone()[0]
+    assert indexed == sum(1 for r in rows if "LUL" in r[4])
+    assert s.conn.execute("SELECT COUNT(*) FROM messages_fts_docsize").fetchone()[0] == len(rows)
+    assert s.conn.execute("PRAGMA user_version").fetchone()[0] == MAX_TEXT_LIFETIME.days
+    assert s.moved_text_windows == 3
+    for w in live:  # text still present lives to the stream's end + 60 days
+        assert s.window(w.window_id).text_expires_at == end + MAX_TEXT_LIFETIME
+    assert s.window("w-gone").text_expires_at == gone_expiry  # deleted text stays deleted, its date unmoved
+    assert s.compact_due()  # the old table's pages: the next expiry rewrites the file once
+    s.add_window(_window("w-new", n=2, expires=now + timedelta(days=1)), "vod", now)  # the triggers run
+    assert s.conn.execute("SELECT COUNT(*) FROM messages_fts_docsize").fetchone()[0] == len(rows) + 2
+    s.close()
+
+    s = Store(path)  # a second open changes nothing
+    assert s.moved_text_windows == 0
+    assert s.window("w-0").text_expires_at == end + MAX_TEXT_LIFETIME
+    s.close()

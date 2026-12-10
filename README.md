@@ -233,7 +233,7 @@ to private design notes that are not part of this repo.
    ```
    uv run chatbrain page --no-model       # keyword answers only, no model steps (nothing leaves this PC)
    uv run chatbrain page --model qwen3:14b --cpu-captions
-   uv run chatbrain page --provider modelgateway [--show-suggestions]
+   uv run chatbrain page --provider modelgateway [--no-show-suggestions]
    uv run chatbrain ask-eval [--provider modelgateway]    # how well the model reads the 60 test questions
    ```
 
@@ -241,8 +241,9 @@ to private design notes that are not part of this repo.
    or set `MODELGATEWAY_API_KEY`; owner-only on real chat), asking sends your question and
    the chat lines BrainChat picks for it to `https://www.modelgateway.co`, with speakers as
    `s1`… and never usernames; a caption sends up to 5 lines. ModelGateway passes each
-   request to one of its marketplace sellers. `--show-suggestions` lets the page and `/api/v1`
-   Studio bridge display stored teacher suggestions where no owner label or local model exists.
+   request to one of its marketplace sellers. Stored teacher suggestions show on the page and in
+   Studio where no owner label or local model exists, marked as a model's suggestion;
+   `--no-show-suggestions` hides them.
 
    `http://127.0.0.1:14612/` opens Studio, the design lab's page, at `/studio`:
    your streams and Moments from the store, and Ask through `/api/v1/ask`. Its built bundle

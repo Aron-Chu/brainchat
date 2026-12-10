@@ -380,7 +380,9 @@ class Page:
         # the local model (Task 10c): ``narrator.Narrator`` or None (``page --no-model``)
         self.narrator = narrator
         self.cpu_captions = cpu_captions  # captions even while the model runs on the CPU
-        self.show_suggestions = show_suggestions  # opt-in fallback to teacher/ModelGateway suggestions
+        # stored teacher/ModelGateway suggestions where no label or model reads a Moment; ``page`` turns
+        # it on unless --no-show-suggestions (Aron, 10 Dec 2026), and Studio marks them as a model's suggestion
+        self.show_suggestions = show_suggestions
         self.ask_mode = ask_mode  # "classic" (fixed intents) or "agent" (open-ended streaming/ReplayForge analyst)
         # channel picture URLs for Studio (``pictures``); one without a fetch never asks Twitch
         self.pictures = pictures if pictures is not None else Pictures()

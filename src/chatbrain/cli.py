@@ -323,8 +323,11 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     p.add_argument("--cpu-captions", action="store_true", help="write captions even while the model runs on the CPU")
     p.add_argument(
-        "--show-suggestions", action="store_true",
-        help=f"show teacher/{hosted_labels} suggestions on unlabeled Moments (opt-in)",
+        "--show-suggestions", action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            f"show stored teacher/{hosted_labels} suggestions on Moments no person tagged, marked as a model's "
+            "suggestion (default on since 10 Dec 2026; --no-show-suggestions hides them)"
+        ),
     )  # fmt: skip
     p.add_argument(
         "--ask-mode", default="auto", choices=("auto", "agent", "classic"),
@@ -2193,7 +2196,7 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     else:
         model_name = args.model or narrator.DEFAULT_MODEL
         nr = narrator.Narrator(_ollama_client(), model=model_name)  # asks nothing yet
-    show_sug = bool(getattr(args, "show_suggestions", False))
+    show_sug = bool(getattr(args, "show_suggestions", True))
     raw_mode = getattr(args, "ask_mode", "auto")
     if raw_mode == "auto":
         ask_mode = "agent" if (nr is not None and entry is not None) else "classic"
@@ -2222,7 +2225,8 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
             ).fetchone()[0]
         if n_sug and not n_lab and not n_mod:
             print(
-                f"page: {n_sug} model suggestion(s) stored; pass --show-suggestions to display them on unlabeled Moments"
+                f"page: {n_sug} model suggestion(s) stored and hidden by --no-show-suggestions; "
+                "leave it out to show them, marked as a model's suggestion"
             )
     try:
         page_app.serve(app, host=args.host, port=args.port)

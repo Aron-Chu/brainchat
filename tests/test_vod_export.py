@@ -257,6 +257,13 @@ def test_export_from_local_json_standalone_cli(
     assert "viewer clip" not in stdout
 
 
+def test_page_shows_stored_suggestions_unless_told_not_to():
+    parse = cli._parser().parse_args
+    assert parse(["page"]).show_suggestions is True
+    assert parse(["page", "--show-suggestions"]).show_suggestions is True
+    assert parse(["page", "--no-show-suggestions"]).show_suggestions is False
+
+
 # --- 4. Full offline product loop: export-vod --import -> suggest --all-moments -> page --show-suggestions ---
 
 

@@ -546,6 +546,26 @@ def mentions(
     return Mentions(int(total or 0), hits, int(streams or 0))
 
 
+def text_match(intent: str, phrase: str) -> str | None:
+    """The FTS5 query a text answer (``first_mention`` / ``search_chat``) reads ``phrase`` with."""
+    if intent == "first_mention":
+        return fts_phrase(phrase)
+    terms = search_terms(phrase)
+    return " OR ".join(f'"{t}"' for t in terms) or None
+
+
+def matched_text_expires(ro: ReadOnly, match: str, now: datetime) -> str | None:
+    """The earliest text expiry among windows with kept text holding a line ``match`` finds, through
+    the text index (a LIKE over every line took 1.2 s at 3.2 million lines)."""
+    row = ro.one(
+        "SELECT MIN(w.text_expires_at) FROM windows w WHERE w.text_state = 'present' AND w.text_expires_at > ?"
+        " AND w.window_id IN (SELECT m.window_id FROM messages_fts f JOIN messages m ON m.id = f.rowid"
+        " WHERE messages_fts MATCH ?)",
+        [iso(now), match],
+    )
+    return row[0] if row and row[0] else None
+
+
 @dataclass
 class Match:
     """A window ranked by what chat said in it: ``lines`` matched any word, ``all_words`` every word."""

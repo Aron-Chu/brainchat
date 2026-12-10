@@ -55,6 +55,7 @@ BY = ("value", "channel", "stream", "period", "day")
 TREND_BY = ("day", "stream")
 REASONS = (
     "identity", "traits", "single_message", "as_streamer", "outbound", "off_topic", "on_stream", "unresolved_ref",
+    "streamer_said", "line_count",
 )  # fmt: skip
 LIMIT_DEFAULT, LIMIT_MIN, LIMIT_MAX = 5, 1, 20
 POSTERS_MAX = 10000

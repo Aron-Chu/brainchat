@@ -174,6 +174,35 @@ def refusal(question: str) -> str | None:
     return None
 
 
+# Questions BrainChat can't answer from chat, answered in one sentence instead of a nearby question:
+# what the streamer said (chat is all it reads), a request to write something, and a count of chat
+# lines (it counts Moments).
+_STREAMER_SAID = re.compile(
+    r"\b(?:streamer|broadcaster|host|he|she)\s+(?:(?:just|actually|first|ever|really|even)\s+)?"
+    r"(?:say|said|says|saying|talk|talked|talking|mention|mentioned|tell|told|announce|announced)\b"
+)
+_WRITE_ME = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+|please\s+)?(?:write|compose|draw|sing|generate|create|tell)\s+(?:me\s+|us\s+)?"
+    r"(?:a|an|some|another)\s+(?:poem|song|story|joke|jokes|essay|haiku|rap|limerick|tweet|picture|image)\b"
+)
+_LINE_COUNT = re.compile(
+    r"^how\s+many\s+(?:chat\s+)?(?:messages|msgs|lines|comments|chat\s+lines)\b"
+    r"(?!.*\b(?:moment|moments|that\s+one|this\s+one|joining)\b)"
+)
+
+
+def cant_read(question: str) -> str | None:
+    """The can't-answer reason for a question chat can't answer, or None (after ``refusal``)."""
+    t = " ".join(_norm(question).split())
+    if _STREAMER_SAID.search(t):
+        return "streamer_said"
+    if _WRITE_ME.search(t):
+        return "off_topic"
+    if _LINE_COUNT.search(t):
+        return "line_count"
+    return None
+
+
 # --- times and numbers ---------------------------------------------------------------------------
 
 _HMS = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)\s*(am|pm)?\b")
@@ -373,10 +402,14 @@ _MENTION_RES = tuple(
     re.compile(p + _WHERE + r"(?:\s+first)?$")
     for p in (
         rf"^(?:when|where)\s+(?:was|were|did|is)\s+(?P<s>.+?)\s+(?:first\s+)?{_SAID}(?:\s+first)?",
-        rf"^when\s+did\s+{_SPEAKERS}\s+(?:first\s+)?{_SAY}\s+(?P<s>.+?)",
+        rf"^(?:when|where)\s+did\s+{_SPEAKERS}\s+(?:first\s+)?{_SAY}\s+(?P<s>.+?)",
+        rf"^(?:(?:show|tell)\s+(?:me\s+)?|find\s+)?(?:when|where)\s+{_SPEAKERS}\s+(?:first\s+)?{_SAID}\s+(?P<s>.+?)",
+        r"^(?:(?:find|search\s+for|search|look\s+for|show\s+(?:me\s+)?)\s+)?[\"“](?P<s>[^\"“”]+)[\"”]",  # a bare quote
         rf"^(?:find\s+|show\s+(?:me\s+)?)?(?:the\s+|chat['’]s\s+)?first\s+(?:mention|time\s+{_SPEAKERS}\s+{_SAID})\s+(?:of\s+)?(?P<s>.+?)",
         rf"^how\s+(?:many\s+times|often)\s+(?:was|were|did|has|have|is)\s+(?P<s>.+?)\s+(?:been\s+)?{_SAID}",
         rf"^how\s+(?:many\s+times|often)\s+(?:did|has|have|does|do)\s+{_SPEAKERS}\s+(?:{_SAY}|{_SAID})\s+(?P<s>.+?)",
+        rf"^(?:did|has|have|does)\s+{_SPEAKERS}\s+(?:ever\s+)?(?:{_SAY}|{_SAID})\s+(?P<s>.+?)",
+        rf"^(?:was|were|has|have)\s+(?P<s>.+?)\s+(?:ever\s+)?(?:been\s+)?{_SAID}",
     )
 )
 _SEARCH_RES = tuple(
@@ -421,7 +454,7 @@ def text_question(question: str, held: Held) -> dict[str, Any] | None:
                 continue  # "in the pizza place": part of the subject, not a channel
             if intent == "search_chat":
                 flags = load().flags["on_stream"]
-                if any(re.search(rf"{re.escape(f)}", subject) for f in flags):
+                if any(re.search(rf"\b{re.escape(f)}\b", subject) for f in flags):
                     q["reason"] = "on_stream"  # chat alone can't show it: the answer says so
             return q
     return None
@@ -450,6 +483,10 @@ def parse(
     if reason is not None:
         at, _, _ = _times(_norm(question), stream_time=stream_time)
         return Parsed(blank() | {"intent": "cant_answer", "reason": reason, "at": at}, refused=reason)
+
+    cant = cant_read(question)
+    if cant is not None:
+        return Parsed(blank() | {"intent": "cant_answer", "reason": cant})
 
     if window_id is None and previous is None:
         tq = text_question(question, held)

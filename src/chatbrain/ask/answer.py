@@ -165,7 +165,7 @@ def run(
     if q["intent"] not in PER_WINDOW:
         window_id = None
     a = Answer(query=q, window_id=window_id, made_up=p.made_up)
-    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref"):
+    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref", "streamer_said", "line_count"):
         a.refused = q["reason"] if q["reason"] in REFUSALS else None
     else:
         a.chips = q_mod.chips(
@@ -751,6 +751,8 @@ CANT = {
     "as_streamer": "BrainChat speaks only about chat as a crowd, never as the streamer.",
     "outbound": "Nothing leaves this PC: BrainChat can't post, send or share anything.",
     "off_topic": "BrainChat only answers questions about chat in your Moments.",
+    "streamer_said": "BrainChat reads chat, not the stream, so it can't tell what the streamer said.",
+    "line_count": "BrainChat counts Moments, not chat messages, so it can't say how many messages were sent.",
     "unresolved_ref": "There's no earlier answer to point at. Ask about a time, or open a Moment and ask there.",
     None: "BrainChat couldn't turn that into a search. Try one of these:",
 }

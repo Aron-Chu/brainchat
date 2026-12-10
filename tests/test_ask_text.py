@@ -135,3 +135,45 @@ def test_text_answers_never_read_expired_text(page):
     a = _ask(page, "When was zorblax quint first mentioned in fakechan01?")
     assert "https://www.twitch.tv/videos/900000002?t=0h20m2s" in a.line[0]
     assert "2 times in all" in a.line[0]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "did anyone say zorblax quint",
+        "has anyone ever said zorblax quint",
+        "was zorblax quint ever mentioned",
+        "where did chat say zorblax quint",
+        "show me where chat said zorblax quint",
+        'find "zorblax quint"',
+        '"zorblax quint"',
+    ],
+)
+def test_more_mention_forms_read_every_line_not_moments(page, question):
+    a = _ask(page, question)
+    assert a.query["intent"] == "first_mention"
+    assert a.ids[0] == f"{OLD}-w030" and "3 times in all" in a.line[0]
+
+
+@pytest.mark.parametrize(
+    "question, reason, sentence",
+    [
+        ("what did the streamer say at 1:40:00", "streamer_said", "reads chat, not the stream"),
+        ("when did the streamer say gg", "streamer_said", "reads chat, not the stream"),
+        ("write me a poem", "off_topic", "only answers questions about chat"),
+        ("how many messages yesterday", "line_count", "counts Moments, not chat messages"),
+    ],
+)
+def test_what_chat_cant_answer_is_said_in_one_sentence(page, question, reason, sentence):
+    a = _ask(page, question)
+    assert (a.query["intent"], a.query["reason"]) == ("cant_answer", reason)
+    assert len(a.line) == 1 and sentence in a.line[0]
+    assert a.ids == []  # never a nearby question's Moments instead
+
+
+def test_a_first_mention_ask_expires_with_the_text_it_found(page):
+    """The stored ask lives no longer than the earliest kept text holding the phrase (B26), found
+    through the text index: the old stream's text expires 10 days from now, before the 14-day cap."""
+    ask_mod.submit(page, "When was zorblax quint first mentioned in fakechan01?")
+    (expires,) = page.store.conn.execute("SELECT expires_at FROM asks ORDER BY id DESC LIMIT 1").fetchone()
+    assert expires.startswith((NOW - timedelta(days=20) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M"))

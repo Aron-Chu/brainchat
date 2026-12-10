@@ -22,6 +22,11 @@ All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or loc
     routing docs say apps "request a model, not a seller", and a weighted lottery among
     sellers picks the route. No ModelGateway privacy policy or terms page was found (its
     `/privacy` returned 404 on 6 Dec 2026).
+  - `mcp`: by owner decision (9 Dec 2026, "Yes, answers only"), another AI app connected to
+    BrainChat's MCP server gets BrainChat's answer sentence, counts, stream times, links,
+    channels and stream IDs, never a chat line, speaker label, viewer name or window ID.
+    By default it answers from the keyword path and sends nothing off the PC;
+    `mcp --provider modelgateway` lets asks send chat to ModelGateway as `page` does.
   - `export-vod <VOD>`: reads public Twitch VOD metadata and chat from
     `https://gql.twitch.tv/gql` (plus optional 7TV/BTTV/FFZ emote catalogs unless
     `--no-third-party-emotes` is set; `--from-json` makes no network calls).
@@ -304,10 +309,13 @@ Coding agents never open the data folder; see `AGENTS.md`.
 
 ## MCP server in Claude Code and Claude Desktop
 
-`chatbrain mcp` is BrainChat's private MCP server. It runs on this PC over stdio and answers with
-counts and status only, never chat text, speakers, channels or IDs. It has four tools:
-`brainchat_status`, `brainchat_doctor`, `brainchat_demo_run` and `brainchat_eval_run` (both runs
-use made-up chat). It also has one prompt, Weekly check. See `docs/mcp.md`.
+`chatbrain mcp` is BrainChat's private MCP server. It runs on this PC over stdio. Four tools give
+counts and status only: `brainchat_status`, `brainchat_doctor`, `brainchat_demo_run` and
+`brainchat_eval_run` (both runs use made-up chat). Two give BrainChat's answers only (9 Dec 2026):
+`brainchat_ask` and `brainchat_find` return the answer sentence, counts, channels, stream times and
+Twitch links, never chat lines, speakers, names or window IDs, and their asks don't join the page's
+history. It also has one prompt, Weekly
+check. See `docs/mcp.md`.
 
 The commands below expect the checkout at `$env:USERPROFILE\brainchat` and `CHATBRAIN_DATA`
 set for your user to the data folder the server should report on.

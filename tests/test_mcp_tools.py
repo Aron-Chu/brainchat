@@ -1,4 +1,6 @@
-"""The private MCP server's four Tier 0 tools and their output schemas, called without the server.
+"""The private MCP server's tools and their output schemas, called without the server.
+
+The answer tools' own checks are in ``test_mcp_ask.py``.
 
 These run without the ``mcp`` extra; ``test_mcp_server.py`` drives the same tools through the server.
 """
@@ -22,8 +24,9 @@ from chatbrain.doctor import Probes, WindowsState
 from chatbrain.store import Store
 
 TIER0 = {"brainchat_status", "brainchat_doctor", "brainchat_demo_run", "brainchat_eval_run"}
-NEVER_OFFERED = {  # chat, SQL, export, import, and anything that deletes or trains
-    "brainchat_ask", "brainchat_search_chat", "brainchat_read_window_chat", "brainchat_run_sql", "brainchat_export",
+ANSWERS = {"brainchat_ask", "brainchat_find"}  # the owner's decision of 9 Dec 2026: answers only
+NEVER_OFFERED = {  # chat lines, SQL, export, import, and anything that deletes or trains
+    "brainchat_search_chat", "brainchat_read_window_chat", "brainchat_run_sql", "brainchat_export",
     "brainchat_import", "brainchat_expire_run", "brainchat_deletions_apply", "brainchat_train_run",
 }  # fmt: skip
 
@@ -52,15 +55,18 @@ def world(tmp_path, monkeypatch):
 # --- the tool set and its schemas ---------------------------------------------------------------------
 
 
-def test_the_tool_set_is_the_four_tier_0_tools():
-    assert set(tools.BY_NAME) == TIER0 and len(tools.TOOLS) == len(TIER0)
+def test_the_tool_set_is_tier_0_and_the_two_answer_tools():
+    assert set(tools.BY_NAME) == TIER0 | ANSWERS and len(tools.TOOLS) == len(TIER0 | ANSWERS)
     assert not set(tools.BY_NAME) & NEVER_OFFERED
     for t in tools.TOOLS:
         assert t.name.startswith("brainchat_") and not t.destructive
         assert t.description and "\n" not in t.description
         for name in t.args.model_json_schema().get("properties", {}):
-            assert not re.search(r"path|sql|query|question|window|stream|channel|file", name), (t.name, name)
-    assert {t.name for t in tools.TOOLS if t.read_only} == {"brainchat_status", "brainchat_doctor"}
+            assert not re.search(r"path|sql|query|window|file", name), (t.name, name)
+            if t.name in TIER0:
+                assert not re.search(r"question|stream|channel", name), (t.name, name)
+    assert {t.name for t in tools.TOOLS if t.read_only} == {"brainchat_status", "brainchat_doctor", "brainchat_find"}
+    assert [t.name for t in tools.TOOLS if t.uses_model] == ["brainchat_ask"]
 
 
 def _walk(node, where="$"):
@@ -73,7 +79,7 @@ def _walk(node, where="$"):
             yield from _walk(v, f"{where}[{i}]")
 
 
-@pytest.mark.parametrize("name", sorted(TIER0))
+@pytest.mark.parametrize("name", sorted(TIER0 | ANSWERS))
 def test_every_output_schema_is_closed_and_every_string_has_a_shape(name):
     schema = tools.BY_NAME[name].output.model_json_schema()
     objects = strings = 0
@@ -194,6 +200,9 @@ def test_bad_arguments_fail_with_a_code_only(world):
         ("brainchat_eval_run", {"provider": "modelgateway"}),  # no hosted provider here
         ("brainchat_eval_run", {"limit": 0}),
         ("brainchat_ask", {}),
+        ("brainchat_ask", {"question": "x" * 301}),
+        ("brainchat_find", {"phrase": "hype", "limit": 11}),
+        ("brainchat_run_sql", {}),
     ):
         with pytest.raises(ToolFailed) as info:
             tools.call(env, name, args)

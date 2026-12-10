@@ -21,7 +21,20 @@ def test_ask_reply_carries_each_time_chat_said_it(page):  # noqa: F811
     assert [r["offset_s"] for r in hits["rows"]] == [3602, 1202, 4802]
     assert hits["rows"][0]["link"] == "https://www.twitch.tv/videos/900000001?t=1h0m2s"
     assert all(set(r) <= set(api.HIT_KEYS) for r in hits["rows"])
+    # what it searched: fakechan01's chat, all of it still kept; the matches are in 2 streams
+    assert hits["reach"] == {"channels": ["fakechan01"], "time": "all", "stream_id": None}
+    assert (hits["asked"], hits["streams"]) == ("first", 2)
     json.dumps(hits)  # it goes out as JSON
+
+
+def test_reach_reads_how_far_back_as_the_text_answer_does():
+    # the words don't carry a time into a text ask yet; the reach follows ``_text_reach`` for each
+    rows = [{"stream_id": NEW}]
+    assert api._reach({"channel": [], "time": "7d"}, rows) == {"channels": [], "time": "7d", "stream_id": None}
+    assert api._reach({"channel": ["fakechan01"], "time": "last_stream"}, rows) == {
+        "channels": ["fakechan01"], "time": "last_stream", "stream_id": NEW,
+    }  # fmt: skip
+    assert api._reach({"channel": ["fakechan01"], "time": "today"}, rows)["time"] == "all"
 
 
 def test_an_answer_without_times_carries_no_hits(page):  # noqa: F811

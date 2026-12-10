@@ -139,18 +139,20 @@ ACTIVITY_LIFETIME = MAX_TEXT_LIFETIME + MAX_STREAM_SPAN
 # the text itself from messages). Triggers keep it in step with every insert, delete and update, and
 # ``secure-delete`` makes a delete rewrite the index pages at once instead of leaving tombstones, so a
 # deleted line's words leave the index when the line leaves messages.
-TEXT_INDEX = """
+TEXT_INDEX_TABLE = """
 CREATE VIRTUAL TABLE messages_fts USING fts5(
     text, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
 );
 INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1);
-CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
+"""
+TEXT_INDEX = """
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
 END;
-CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
-CREATE TRIGGER messages_fts_au AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
     INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
 END;
@@ -608,9 +610,12 @@ class Store:
                 )
                 conn.execute("DROP TABLE messages")
                 conn.execute("ALTER TABLE messages_v2 RENAME TO messages")
+            fresh = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").fetchone() is None
+            for statement in _statements(TEXT_INDEX_TABLE if fresh else ""):
+                conn.execute(statement)
             for statement in _statements(TEXT_INDEX):
                 conn.execute(statement)
-            conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')")
+            conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')")  # in step with every line
             for statement in _statements(COMPACT_DUE):
                 conn.execute(statement)
             if held:  # the old table's freed pages still hold its text: the next expiry rewrites the file once

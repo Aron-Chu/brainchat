@@ -177,3 +177,17 @@ def test_committed_bundle_leaves_out_the_labs_mock_ups():
         assert not re.search(rf"[`\"']{test_id}[`\"']", js), test_id
     # The first load reads the World's index; a stream's counts and Moments come when a screen needs them.
     assert "/api/v1/world/index" in js and "/api/v1/world/streams" in js
+
+
+def test_committed_bundle_drops_the_labs_words_where_a_person_reads_them():
+    # Lines the lab writes about its own demo clips, scenarios, lab bar, design sources and test data
+    # are folded out of the engine build where a person would read them on a real stream.
+    committed()
+    js = "".join(f.read_text(encoding="utf-8") for f in (studio.STUDIO_DIR / "assets").glob("*.js"))
+    for words in ("The demo clip is switched off in this scenario.", "Fresh start in the lab bar clears it.",
+                  "Test data from the BrainChat lab.", "Has a demo clip", "no lab word for it",
+                  "Speech waits on authored transcripts in the lab", "Per-minute counts wait on real counts",
+                  "A Moment not in this scenario"):
+        assert words not in js, words
+    # What it says instead while a screen's streams load: the page's own loading line.
+    assert js.count("Loading streams from BrainChat on this PC") >= 2

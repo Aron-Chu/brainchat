@@ -25,6 +25,7 @@ Security, privacy, and anti-abuse boundaries enforced in Python:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -34,7 +35,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -78,6 +79,14 @@ MAX_OVERVIEW_CLIPS = 12
 MAX_COMPARE_STREAMS = 20
 MAX_COMPARE_CHANNELS = 15
 MAX_CORRECTIONS = 1  # one re-ask when an answer adds facts the tools never returned
+# A model that asks for a tool once all MAX_TOOL_CALLS are used is told once to answer with what it
+# read, instead of the run failing and the keyword answer showing (it failed until 11 Dec 2026).
+MAX_CAP_NUDGES = 1
+# Every model call a run may make: each tool, the answer, a re-ask and a nudge at the tool cap.
+MAX_MODEL_CALLS = MAX_TOOL_CALLS + 1 + MAX_CORRECTIONS + MAX_CAP_NUDGES
+# Room for one JSON action. It was 700 until 11 Dec 2026; a reasoning model spends part of it before
+# the JSON starts, and a reply cut off at the limit now shows as ``cut_off`` in the Run tab's tries.
+AGENT_MAX_TOKENS = 1200
 TIME_TOLERANCE_S = 90  # a cited time may sit inside a window the tools returned
 FREE_SMALL_INT = 10  # small counts of what the model can see in the sample
 
@@ -133,7 +142,8 @@ _WRITE_SQL_RE = re.compile(
 )
 
 _KEPT_HANDLE = re.compile(r"s\d+|someone|user")  # @s3, @someone, @user name nobody
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# control characters, and the bidi overrides that make text read in another order than it is stored
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 _FRAME_TAG_RE = re.compile(r"<\s*/?\s*untrusted_chat_data", re.IGNORECASE)  # viewer text never opens or closes a frame
 
 
@@ -286,6 +296,9 @@ AGENT_SYSTEM = "\n".join((
     '{"action":"answer","answer":"<grounded answer with [1] citations>","window_ids":["..."],"follow_ups":["...","..."]}',
     '{"action":"refuse","reason":"off_topic"|"identity"|"outbound"|"as_streamer"|"abuse"|"read_only","message":"<short neutral refusal>"}',
 ))
+# Which agent prompt a run or an eval used: the first 12 hex digits of its SHA-256, so an eval report
+# says when two runs were asked differently.
+AGENT_PROMPT_VERSION = hashlib.sha256(AGENT_SYSTEM.encode("utf-8")).hexdigest()[:12]
 
 
 # --- Dedicated read-only SQLite sandbox for agent run_sql (excludes messages) -------------------
@@ -1361,6 +1374,22 @@ STRETCH_NOTE = (
     " Call a tool only for what it doesn't show (another stream, a search across the whole stream,"
     " exact totals). Reply with one JSON action."
 )
+
+
+def _budget_note(tool_calls: int, deadline: float) -> str:
+    """What the run has left, after every tool result: the model can't see the clock or count its
+    calls, and a model that is shown how much time is left uses it better (Anthropic's prompting
+    guide, Dec 2026). BrainChat's own read of a picked part counts as one of the tool calls."""
+    left_s = max(0, int(deadline - time.monotonic()))
+    if tool_calls >= MAX_TOOL_CALLS:
+        return (
+            f"\nTool budget reached: all {MAX_TOOL_CALLS} tool calls used, {left_s} s of {AGENT_TIMEOUT_S:.0f} s left."
+            " Return action='answer' now using only the gathered tool outputs (or action='refuse' if out of scope)."
+        )
+    n = MAX_TOOL_CALLS - tool_calls
+    return f"\nBudget: {n} tool call{'' if n == 1 else 's'} left, {left_s} s of {AGENT_TIMEOUT_S:.0f} s left."
+
+
 _SPEAKER_LABEL = re.compile(r"s\d+")
 
 
@@ -1597,6 +1626,9 @@ class AgentOutcome:
     # What the run gave the model and how far it got, in counts and codes only (never chat text), for
     # the page's view of the run: see ``run_agent``.
     context: dict[str, Any] = field(default_factory=dict)
+    # Each model try a hosted gateway made for the run, as ``{"model", "code", "ms"}`` (``code`` is
+    # ``ok`` or why the try failed): names and codes only.
+    attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _thread_context(page: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1731,13 +1763,24 @@ def run_agent(
     The outcome's ``context`` says what the run gave the model, in counts: ``budget_s``,
     ``model_calls``, ``previous_turns``, ``tagged_emotes``, ``lines_seen`` (chat lines shown to the
     model in all) and, for a picked part or Moment, ``part`` (``range`` or ``moment``), ``windows``,
-    ``windows_read``, ``lines_read``, ``clip_titles``, ``emotes``, ``stream_title`` and ``chars``.
+    ``windows_read``, ``lines_read``, ``clip_titles``, ``emotes``, ``stream_title`` and ``chars``;
+    ``calls_max`` (the model calls a run may make), ``corrections`` (answers sent back for adding
+    facts), ``cap_nudges`` (tool requests past the cap answered with "answer now") and ``tool_ms``
+    (time in BrainChat's own reads, apart from the model). Its ``attempts`` are the gateway's tries.
     """
-    context: dict[str, Any] = {"budget_s": AGENT_TIMEOUT_S, "model_calls": 0}
+    context: dict[str, Any] = {
+        "budget_s": AGENT_TIMEOUT_S, "model_calls": 0, "calls_max": MAX_MODEL_CALLS,
+        "corrections": 0, "cap_nudges": 0, "tool_ms": 0,
+    }  # fmt: skip
     seen: list[tuple[str, str]] = []
-    out = _run_agent(page, nr, row, stored, ev, on_step=on_step, context=context, seen=seen)
+    # A hosted gateway lists each model it tries on this thread (``Gateway.attempt_log``); looked up on
+    # the class so a stand-in narrator without one runs as before.
+    track = getattr(type(nr), "attempt_log", None)
+    with track(nr) if callable(track) else nullcontext([]) as attempts:
+        out = _run_agent(page, nr, row, stored, ev, on_step=on_step, context=context, seen=seen)
     context["lines_seen"] = len(set(seen))
     out.context = context
+    out.attempts = list(attempts)
     return out
 
 
@@ -1870,7 +1913,11 @@ def _run_agent(
         tools_used.append(STRETCH_TOOL)
         touched.update(st_wids)
         evidence.append(st_text)
-        messages.append({"role": "user", "content": f"Tool result ({STRETCH_TOOL}): {st_text}\n{STRETCH_NOTE}"})
+        messages.append({
+            "role": "user",
+            # the note and the budget share the last line, after the read's JSON
+            "content": f"Tool result ({STRETCH_TOOL}): {st_text}\n{STRETCH_NOTE} {_budget_note(tool_calls, deadline).strip()}",
+        })
         what = "the picked part of the stream" if "from_s" in st_doc["selected"] else "the Moment"
         context.update({
             "part": "range" if "from_s" in st_doc["selected"] else "moment",
@@ -1882,10 +1929,13 @@ def _run_agent(
             "stream_title": "stream_title" in st_doc,
             "chars": len(st_text),
         })  # fmt: skip
-        steps.append({"text": f"Read the chat in {what}", "state": "done", "ms": round((time.monotonic() - t0) * 1000)})
+        st_ms = round((time.monotonic() - t0) * 1000)
+        context["tool_ms"] += st_ms
+        steps.append({"text": f"Read the chat in {what}", "state": "done", "ms": st_ms})
         log.info("agent step=stretch windows=%d lines=%d chars=%d", st_doc["windows_in_selection"], st_doc.get("lines_shown", 0), len(st_text))
 
-    for _turn in range(MAX_TOOL_CALLS + 1 + MAX_CORRECTIONS):
+    nudges_left = MAX_CAP_NUDGES
+    for _turn in range(MAX_MODEL_CALLS):
         if ev.is_set():
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         remaining = deadline - time.monotonic()
@@ -1897,7 +1947,7 @@ def _run_agent(
         call_started = time.monotonic()
         context["model_calls"] += 1
         try:
-            doc = nr.chat_json(messages, step="agent", max_tokens=700, stop=ev, timeout_s=remaining)
+            doc = nr.chat_json(messages, step="agent", max_tokens=AGENT_MAX_TOKENS, stop=ev, timeout_s=remaining)
         except nar.Stopped:
             return AgentOutcome(status="stopped", steps=steps, tools_used=tools_used)
         except nar.StepTimeout:
@@ -1949,6 +1999,7 @@ def _run_agent(
             if problems:
                 if corrections_left > 0:
                     corrections_left -= 1
+                    context["corrections"] = MAX_CORRECTIONS - corrections_left
                     steps.append({"text": "Rechecked the answer against the chat data", "state": "done", "ms": call_ms})
                     log.info("agent step=recheck problems=%d tools=%d", len(problems), tool_calls)
                     retry = " Call a tool to check, or answer" if tool_calls < MAX_TOOL_CALLS else " Answer"
@@ -2012,8 +2063,9 @@ def _run_agent(
             tool_name = str(doc.get("tool") or "").strip()
             tool_args = doc.get("args") if isinstance(doc.get("args"), dict) else {}
             why = doc.get("why")
+            # The model writes this label, so it is cleaned like an answer: no control characters, no @names.
             step_label = (
-                " ".join(str(why).split())[:80]
+                _sanitize_answer(" ".join(why.split()))[:80]
                 if isinstance(why, str) and why.strip()
                 else _default_step_label(tool_name, tool_args)
             )
@@ -2036,6 +2088,7 @@ def _run_agent(
             else:
                 res, used_wids = {"error": f"Unknown tool: {tool_name}"}, []
             t_ms = round((time.monotonic() - t0) * 1000)
+            context["tool_ms"] += t_ms
             touched.update(used_wids)
             ok_tool = "error" not in res
             # the step's time is the model call that chose the tool plus the tool, so the answer's
@@ -2044,20 +2097,29 @@ def _run_agent(
             log.info("agent step=tool tool=%s ok=%s ms=%d", tool_name[:32], ok_tool, t_ms)
 
             messages.append({"role": "assistant", "content": json.dumps(doc, ensure_ascii=False)})
-            budget_note = (
-                "\nTool budget reached. Return action='answer' now using only the gathered tool outputs"
-                " (or action='refuse' if out of scope)."
-                if tool_calls >= MAX_TOOL_CALLS
-                else ""
-            )
             tool_text = _truncate_tool_result(
                 res, MAX_OVERVIEW_CHARS if tool_name in ("get_stream_overview", "compare_streams") else MAX_TOOL_CHARS
             )
             evidence.append(tool_text)
-            messages.append({"role": "user", "content": f"Tool result ({tool_name}): {tool_text}{budget_note}"})
+            messages.append({
+                "role": "user", "content": f"Tool result ({tool_name}): {tool_text}{_budget_note(tool_calls, deadline)}",
+            })  # fmt: skip
             continue
 
-        # Malformed action or exceeded tool budget without answering
+        if action == "tool" and nudges_left > 0:
+            # A tool asked for past the cap: answer with what was read, rather than lose the run.
+            nudges_left -= 1
+            context["cap_nudges"] = MAX_CAP_NUDGES - nudges_left
+            steps.append({"text": "Asked the model to answer with what it read", "state": "done", "ms": call_ms})
+            log.info("agent step=cap_nudge tools=%d", tool_calls)
+            messages.append({"role": "assistant", "content": json.dumps(doc, ensure_ascii=False)})
+            messages.append({
+                "role": "user",
+                "content": _budget_note(tool_calls, deadline).strip() + " No more tools. Reply with one JSON action.",
+            })  # fmt: skip
+            continue
+
+        # Malformed action, or a tool asked for past the cap again, without answering
         log.info("agent outcome=bad_action tools=%d", tool_calls)
         steps.append({"text": NO_USABLE_ANSWER, "state": "failed", "ms": call_ms})
         return AgentOutcome(status="fallback", reason="failed", steps=steps, tools_used=tools_used)

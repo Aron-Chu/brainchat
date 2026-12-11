@@ -27,7 +27,9 @@ labels only; the ask route also returns the written answer, which can quote chat
   (``41:20``, ``1:02:30``), as Studio's timeline writes them; the page itself keeps clock times.
   An optional ``progress_key`` (8 to 64 letters, digits, ``-`` or ``_``, made up by Studio) names the ask
   for ``GET /api/v1/ask/progress?key=…``, which returns an agent run's step labels while it runs, so
-  Studio can show them live as the page does. A text answer (first mention, count, search) carries
+  Studio can show them live as the page does. Studio's Stop aborts the request: an ask whose request
+  goes away before its answer is stopped as the page's Stop does, model call and all.
+  A text answer (first mention, count, search) carries
   ``hits``: every time it found, each with its stream, offset and link (``HIT_KEYS``), and what it
   searched (``reach``: which channels, how far back), so Studio reads times, links and what it
   says it checked from there and never from the sentence. With a model asking in agent mode the
@@ -63,6 +65,7 @@ its index 46 kB.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import gzip
 import hashlib
@@ -88,6 +91,7 @@ ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes", "progre
 _ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id", "progress_key")
 _PROGRESS_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
 PROGRESS_KEYS_MAX = 64  # the newest progress keys kept; an older key reads as not running
+DISCONNECT_POLL_S = 0.25  # how often an ask checks that whoever sent it is still waiting
 _EMOTE_PROVIDER_RANK = {"7TV": 0, "BTTV": 1, "FFZ": 2, "Twitch": 3, "Emote": 4}
 PREVIEW_LINES = 6  # chat lines per Moment in the world: the ones nearest its anchor
 LINES_MAX = 2000  # chat lines the lines route returns at most, from the window's start
@@ -806,6 +810,27 @@ def _finish_model_steps(page: app_mod.Page, ask_id: int) -> None:
         model_mod.advance(page, ask_id)
 
 
+async def _finish_unless_gone(request: Request, page: app_mod.Page, ask_id: int) -> bool:
+    """Run the ask's model steps. Studio's Stop aborts its request: when the request goes away first,
+    the ask is stopped as the page's Stop does (``model.stop``), which ends the model call in flight.
+    True when it went away."""
+    from ..ask import model as model_mod
+
+    work = asyncio.ensure_future(run_in_threadpool(_finish_model_steps, page, ask_id))
+    while True:
+        done, _ = await asyncio.wait({work}, timeout=DISCONNECT_POLL_S)
+        if done:
+            work.result()
+            return False
+        if await request.is_disconnected():
+            try:
+                await run_in_threadpool(model_mod.stop, page, ask_id)
+            except app_mod.Refused:
+                pass  # gone or expired meanwhile: nothing left to stop
+            await work
+            return True
+
+
 # What a hits row may carry to Studio (``ask.answer._hit_row``; a search row adds its line count).
 HIT_KEYS = ("stream_id", "channel", "window_id", "at", "when", "offset_s", "offset", "link", "lines")
 
@@ -879,10 +904,28 @@ RUN_WHY = {
 }
 # What ``ask.agent.run_agent`` counts about a run (its outcome's ``context``) that the reply passes on.
 RUN_CONTEXT_KEYS = (
-    "budget_s", "model_calls", "previous_turns", "tagged_emotes", "lines_seen", "part", "windows",
-    "windows_read", "lines_read", "clip_titles", "emotes", "stream_title", "chars",
+    "budget_s", "model_calls", "calls_max", "corrections", "cap_nudges", "tool_ms", "previous_turns",
+    "tagged_emotes", "lines_seen", "part", "windows", "windows_read", "lines_read", "clip_titles", "emotes",
+    "stream_title", "chars",
 )  # fmt: skip
 RUN_TOOLS_MAX = 12
+RUN_ATTEMPTS_MAX = 12
+_RUN_CODE = re.compile(r"[a-z0-9_]{1,32}")
+_RUN_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
+
+
+def _run_attempts(raw: Any) -> list[dict[str, Any]]:
+    """The model tries a run stored (``ask.agent.AgentOutcome.attempts``): a model name, a code and ms each."""
+    out: list[dict[str, Any]] = []
+    for a in raw if isinstance(raw, list) else []:
+        if len(out) >= RUN_ATTEMPTS_MAX:
+            break
+        if not isinstance(a, dict):
+            continue
+        model, code, ms = a.get("model"), a.get("code"), a.get("ms")
+        if isinstance(model, str) and _RUN_MODEL.fullmatch(model) and isinstance(code, str) and _RUN_CODE.fullmatch(code):
+            out.append({"model": model, "code": code, "ms": ms if isinstance(ms, int) and ms >= 0 else None})
+    return out
 
 
 def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
@@ -890,8 +933,9 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
     ``answered``, ``refused``, ``stopped``, ``fell_back``: the model gave no usable answer, so the
     keyword answer stands, or ``skipped``: the model wasn't asked), ``reason`` (a code) and ``why``
     (it in words), the gateway's ``error`` code, ``provider``, ``model``, ``ms``, ``budget_s``,
-    ``tools``, ``context`` (counts of what it read) and how many records it ``cited``. Codes, counts
-    and names only, never chat. None without a model, or for a page that asks in classic mode."""
+    ``tools``, ``context`` (counts of what it read, the calls it may make and made), each model try in
+    ``attempts`` (model, code, ms) and how many records it ``cited``. Codes, counts and names only,
+    never chat. None without a model, or for a page that asks in classic mode."""
     from ..ask import agent as agent_mod
     from ..ask.answer import ms_of
     from ..ask.model import WAITING
@@ -941,6 +985,7 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
         "context": {
             k: ctx[k] for k in RUN_CONTEXT_KEYS if isinstance(ctx.get(k), (bool, int, float, str))
         },
+        "attempts": _run_attempts(ag.get("attempts")),
         "cited": len(ag.get("cited") or []),
     }
 
@@ -1139,7 +1184,8 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
                 keys[progress_key] = ask_id
                 while len(keys) > PROGRESS_KEYS_MAX:
                     keys.pop(next(iter(keys)))
-            await run_in_threadpool(_finish_model_steps, page, ask_id)
+            if await _finish_unless_gone(request, page, ask_id):
+                return Response(status_code=204)  # nobody is reading: the ask is stored as stopped
             return JSONResponse(await run_in_threadpool(asked, page, thread_id, ask_id))
         except app_mod.Refused as e:
             return _error(e.status, e.message)

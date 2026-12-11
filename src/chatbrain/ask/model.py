@@ -581,6 +581,7 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             "model": res.model,
             "tools": res.tools_used,
             "context": res.context,
+            "attempts": res.attempts,
         }
         return _Write(
             stored | {"notes": notes}, row["question"], list(res.cited), res.answer, "agent", "agent",
@@ -599,6 +600,7 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             "model": res.model,
             "tools": res.tools_used,
             "context": res.context,
+            "attempts": res.attempts,
         }
         return _Write(
             stored | {"notes": notes}, row["question"], [], res.answer, f"agent_{res.status}", f"agent:{res.status}"
@@ -617,6 +619,7 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
         "follow_ups": [],
         "tools": res.tools_used,
         "context": res.context,
+        "attempts": res.attempts,  # each model try: its name, a code and ms
     }
     return _Write(stored | {"notes": notes}, row["question"], ids0, row["summary"], reason, q0["intent"])
 

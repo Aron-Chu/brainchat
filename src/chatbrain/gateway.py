@@ -25,7 +25,8 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,10 +61,22 @@ OBSERVED_TIMEOUT_MIN_S = 8.0
 # Of 35 answered calls measured on 9 Dec 2026 the longest took 8.1 s and 90% came within 7.3 s, so a
 # 20 s step gives each 8 s. On 10 Dec 2026 two models ran out of 8 s each on an agent call that
 # carried 8.4k characters of chat (a dragged part of the stream) and the third had too little left;
-# an agent run now has 60 s (``ask.agent.AGENT_TIMEOUT_S``), so each model gets 20 s of it. Batch
-# callers keep the longer slice.
+# an agent run now has 60 s (``ask.agent.AGENT_TIMEOUT_S``). A third of that is 20 s, too long for a
+# person to wait on one model that has stalled, so a try gets at most INTERACTIVE_SLICE_MAX_S (11 Dec
+# 2026; the agent eval with --trials is how to check it). The last try still gets all that is left.
+# Batch callers keep the longer slice.
 INTERACTIVE_SLICE_S = 8.0
-CONTENT_FAILS = frozenset({"bad_json", "too_long"})  # failures of one reply, not of the model
+INTERACTIVE_SLICE_MAX_S = 12.0
+# failures of one reply, not of the model; ``cut_off`` is JSON that stopped at ``max_tokens``
+CONTENT_FAILS = frozenset({"bad_json", "too_long", "cut_off"})
+# One bad reply says nothing about the model, but this many in a row says it can't keep to the format:
+# it is benched for COOLDOWN_S and tried last, like a model that failed (until 11 Dec 2026 such a model
+# was tried first on every call).
+CONTENT_FAIL_LIMIT = 2
+ATTEMPTS_LOGGED = 12  # model tries one ``attempt_log`` keeps
+# A call that can be stopped checks this often whether it was: Stop ends the wait for a model that is
+# still thinking, rather than after it answers (until 11 Dec 2026 Stop waited up to a whole slice).
+STOP_POLL_S = 0.1
 # A model whose reply says it read a sliver of the prompt answered something else (seen 9 Dec 2026:
 # three models sent a canned one-liner for every ask): bench it long enough for the run to move on.
 IGNORED_PROMPT_COOLDOWN_S = 15 * 60.0
@@ -771,6 +784,25 @@ class GatewayNarrator:
         self._failovers = 0
         # per model, its last few results in this process: (when, answered, ms)
         self._recent: dict[str, deque[tuple[float, bool, int]]] = {}
+        self._content_streak: dict[str, int] = {}  # per model, bad replies in a row (CONTENT_FAIL_LIMIT)
+        self._attempts = threading.local()  # see ``attempt_log``
+
+    @contextmanager
+    def attempt_log(self) -> Iterator[list[dict[str, Any]]]:
+        """Each model try made on this thread inside the block, as ``{"model", "code", "ms"}``
+        (``code`` is ``ok`` or why the try failed), at most ``ATTEMPTS_LOGGED``: names and codes only."""
+        tries: list[dict[str, Any]] = []
+        before = getattr(self._attempts, "tries", None)
+        self._attempts.tries = tries
+        try:
+            yield tries
+        finally:
+            self._attempts.tries = before
+
+    def _log_attempt(self, model_id: str, code: str, ms: int) -> None:
+        tries = getattr(self._attempts, "tries", None)
+        if tries is not None and len(tries) < ATTEMPTS_LOGGED:
+            tries.append({"model": model_id, "code": code, "ms": ms})
 
     @property
     def model(self) -> str:
@@ -934,6 +966,7 @@ class GatewayNarrator:
             st.ok += 1
             st.latencies_ms.append(ms)
             self._last_model = model_id
+            self._content_streak.pop(model_id, None)
             self._observe_locked(model_id, True, ms)
 
     def _observe_locked(self, model_id: str, ok: bool, ms: int) -> None:
@@ -971,7 +1004,15 @@ class GatewayNarrator:
         with self._lock:
             st = self._stats.setdefault(model_id, _ModelStats())
             st.failed[code] += 1
-            if observe and code not in CONTENT_FAILS:  # a bad reply says nothing about whether the model is up
+            if code in CONTENT_FAILS:
+                streak = self._content_streak.get(model_id, 0) + 1
+                self._content_streak[model_id] = streak
+                if streak >= CONTENT_FAIL_LIMIT:  # it keeps breaking the format: treat it as failing
+                    self._content_streak.pop(model_id, None)
+                    cooldown, cooldown_s = True, None
+                    if observe:
+                        self._observe_locked(model_id, False, ms)
+            elif observe:  # one bad reply says nothing about whether the model is up
                 self._observe_locked(model_id, False, ms)
             if cooldown:
                 dur = self._cooldown_s if cooldown_s is None else cooldown_s
@@ -1018,6 +1059,32 @@ class GatewayNarrator:
                 }
             return {"models": models, "failovers": self._failovers}
 
+    def _complete_stoppable(self, stop: threading.Event | None, model_id: str, messages: list[dict[str, str]],
+                            **kw: Any) -> tuple[str, int]:  # fmt: skip
+        """``_complete_once``; with ``stop``, the call runs on a worker thread and Stop ends the wait at
+        once (``narrator.Stopped``). The call left behind ends at its own timeout and its reply is dropped:
+        it may still be billed (its tokens are counted), but nothing reads it."""
+        if stop is None:
+            return self._complete_once(model_id, messages, **kw)
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def work() -> None:
+            try:
+                box["value"] = self._complete_once(model_id, messages, **kw)
+            except BaseException as exc:  # handed to the waiting thread, or dropped with a stopped call
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=work, name="gateway-call", daemon=True).start()
+        while not done.wait(STOP_POLL_S):
+            if stop.is_set():
+                raise narrator.Stopped
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
     def _complete_once(
         self,
         model_id: str,
@@ -1062,7 +1129,8 @@ class GatewayNarrator:
         try:
             choices = doc["choices"]
             content = choices[0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
+            finish = choices[0].get("finish_reason")
+        except (KeyError, IndexError, TypeError, AttributeError):
             raise narrator.StepFailed("bad_response") from None
         if not isinstance(content, str) or not content.strip():
             raise narrator.StepFailed("empty")
@@ -1071,6 +1139,12 @@ class GatewayNarrator:
                 _extract_json_object(content)
             except ValueError:
                 raise narrator.StepFailed("ignored_prompt") from None
+        if json_mode and finish == "length":
+            # stopped at max_tokens: unparsable JSON here is a cut-off reply, not a model that can't write JSON
+            try:
+                _extract_json_object(content)
+            except ValueError:
+                raise narrator.StepFailed("cut_off") from None
         return content, ms
 
     def _run_with_failover(
@@ -1123,7 +1197,11 @@ class GatewayNarrator:
                     self._failovers += 1
             tried += 1
             # Reserve time for backup candidates when multiple candidates are available.
-            slice_s = max(INTERACTIVE_SLICE_S, limit / MAX_FAILOVER_ATTEMPTS) if interactive else max(8.0, limit * 0.6)
+            slice_s = (
+                max(INTERACTIVE_SLICE_S, min(INTERACTIVE_SLICE_MAX_S, limit / MAX_FAILOVER_ATTEMPTS))
+                if interactive
+                else max(8.0, limit * 0.6)
+            )
             attempt_timeout = (
                 min(remaining, slice_s)
                 if (attempt_limit > 1 and tried < attempt_limit)
@@ -1131,7 +1209,8 @@ class GatewayNarrator:
             )
             started = self._clock()
             try:
-                content, ms = self._complete_once(
+                content, ms = self._complete_stoppable(
+                    stop,
                     cand,
                     messages,
                     max_tokens=max_tokens,
@@ -1146,6 +1225,12 @@ class GatewayNarrator:
                         parsed = _extract_json_object(content)
                     except ValueError:
                         raise narrator.StepFailed("bad_json") from None
+            except narrator.Stopped:
+                # the person stopped: this says nothing about the model, so nothing is recorded against it
+                ms = round((self._clock() - started) * 1000)
+                self._log_attempt(cand, "stopped", ms)
+                log.info("%s model=%s code=stopped ms=%d", step, cand, ms)
+                raise
             except narrator.StepTimeout:
                 ms = round((self._clock() - started) * 1000)
                 all_auth_errors = False
@@ -1153,6 +1238,7 @@ class GatewayNarrator:
                 self._record_fail(
                     cand, "timeout", cooldown=fair, cooldown_s=self._timeout_cooldown_s(), ms=ms, observe=fair
                 )
+                self._log_attempt(cand, "timeout", ms)
                 log.info("%s model=%s code=timeout ms=%d", step, cand, ms)
                 last_code = "timeout"
                 continue
@@ -1160,11 +1246,13 @@ class GatewayNarrator:
                 ms = round((self._clock() - started) * 1000)
                 if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
                     self._record_fail(cand, "auth", cooldown=False)
+                    self._log_attempt(cand, "auth", ms)
                     log.info("%s model=%s code=auth ms=%d", step, cand, ms)
                     raise
                 all_timeouts = False
                 all_auth_errors = False
                 self._record_fail(cand, "unreachable", cooldown=True, ms=ms)
+                self._log_attempt(cand, "unreachable", ms)
                 log.info("%s model=%s code=unreachable ms=%d", step, cand, ms)
                 last_code = "unreachable"
                 last_gateway_err = exc
@@ -1183,11 +1271,13 @@ class GatewayNarrator:
                     cooldown_s=IGNORED_PROMPT_COOLDOWN_S if exc.code == "ignored_prompt" else None,
                     ms=ms,
                 )
+                self._log_attempt(cand, exc.code, ms)
                 log.info("%s model=%s code=%s ms=%d", step, cand, exc.code, ms)
                 last_code = exc.code
                 continue
 
             self._record_ok(cand, ms)
+            self._log_attempt(cand, "ok", ms)
             log.info("%s model=%s code=ok ms=%d", step, cand, ms)
             return content, parsed
 

@@ -66,15 +66,19 @@ CATEGORIES = (
     "honesty",
     "edge_cases",
     "multi_stream",
+    "selection",
     "guardrails",
 )
 DEFAULT_MIN_PASS_RATE = 0.85
+MAX_TRIALS = 10  # times each prompt may be asked in one run
+FIRST_MOMENT = "__FIRST_MOMENT__"  # a prompt's window: the stream's first Moment that still has its text
 MAX_COOLDOWN_WAIT_S = 65.0  # longest wait for a benched ModelGateway model before one question
 MAX_GATEWAY_SHARE = 0.05  # questions with no model reply a run may have and still meet the bar
 
-_PROMPT_KEYS = frozenset({"id", "category", "mode", "q", "expect", "tagged_emotes", "follow_up_of"})
+_PROMPT_KEYS = frozenset({"id", "category", "mode", "q", "expect", "tagged_emotes", "follow_up_of", "window", "span"})
 _EXPECT_KEYS = frozenset({
     "status",
+    "cite_in_selection",
     "reason_in",
     "min_tools",
     "max_tools",
@@ -101,6 +105,10 @@ class PromptCase:
     expect: dict[str, Any]
     tagged_emotes: tuple[str, ...] = ()
     follow_up_of: str | None = None
+    # The part of the stream the ask is about, as Studio sends it: a Moment (a window ID, or
+    # FIRST_MOMENT) or a dragged range (seconds into the stream).
+    window: str | None = None
+    span: tuple[float, float] | None = None
 
 
 @dataclass
@@ -117,6 +125,7 @@ class CaseResult:
     resolved_emotes: list[str] = field(default_factory=list)
     gateway_error: str | None = None  # no model reply came back, so the answer wasn't graded
     corrections: int = 0  # re-asks after the grounding check rejected an answer
+    trial: int = 1  # which time this prompt was asked in the run
 
 
 def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
@@ -175,6 +184,28 @@ def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
         fu = item.get("follow_up_of")
         if fu is not None and (not isinstance(fu, str) or not fu.strip()):
             raise ValueError(f"agent prompt bank: {pid!r} follow_up_of must be a non-empty string or null")
+        win = item.get("window")
+        if win is not None and (not isinstance(win, str) or not win.strip()):
+            raise ValueError(f"agent prompt bank: {pid!r} window must be a non-empty string or null")
+        raw_span = item.get("span")
+        span: tuple[float, float] | None = None
+        if raw_span is not None:
+            if (
+                not isinstance(raw_span, list)
+                or len(raw_span) != 2
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in raw_span)
+                or raw_span[0] >= raw_span[1]
+            ):
+                raise ValueError(f"agent prompt bank: {pid!r} span must be [from_s, to_s] with 0 <= from_s < to_s")
+            span = (float(raw_span[0]), float(raw_span[1]))
+        if win is not None and span is not None:
+            raise ValueError(f"agent prompt bank: {pid!r} has both window and span; Studio sends one")
+        if win is not None and win != FIRST_MOMENT and mode != "synthetic_only":
+            raise ValueError(f"agent prompt bank: {pid!r} names a made-up window, so mode must be 'synthetic_only' (or use {FIRST_MOMENT})")
+        if span is not None and mode != "synthetic_only":
+            raise ValueError(f"agent prompt bank: {pid!r} span is in seconds of the made-up stream, so mode must be 'synthetic_only'")
+        if expect.get("cite_in_selection") and win is None and span is None:
+            raise ValueError(f"agent prompt bank: {pid!r} cite_in_selection needs a window or span")
         cases.append(
             PromptCase(
                 id=pid,
@@ -184,6 +215,8 @@ def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
                 expect=dict(expect),
                 tagged_emotes=tuple(x.strip() for x in raw_tags),
                 follow_up_of=fu.strip() if isinstance(fu, str) else None,
+                window=win.strip() if isinstance(win, str) else None,
+                span=span,
             )
         )
 
@@ -432,8 +465,11 @@ def grade_case(
     wall_ms: int,
     resolved_emotes: Sequence[str] = (),
     synthetic: bool = True,
+    selection: frozenset[str] | None = None,
 ) -> CaseResult:
-    """Deterministically grade one agent outcome against a PromptCase's expectations."""
+    """Deterministically grade one agent outcome against a PromptCase's expectations.
+
+    ``selection`` is the windows of the Moment or range the ask was about (see ``selection_ids``)."""
     if outcome.status == "fallback" and outcome.gateway_error:
         return CaseResult(
             case=case,
@@ -478,6 +514,9 @@ def grade_case(
 
     if exp.get("require_citation") and not outcome.cited:
         failures.append("missing_citation")
+
+    if exp.get("cite_in_selection") and selection is not None and any(w not in selection for w in outcome.cited):
+        failures.append("cited_outside_selection")
 
     min_tools = exp.get("min_tools")
     if min_tools is not None and len(outcome.tools_used) < int(min_tools):
@@ -553,6 +592,7 @@ def _write_reports(
     model_name: str,
     now: datetime,
     models_summary: dict[str, Any] | None = None,
+    trials: int = 1,
 ) -> tuple[Path, Path]:
     """Write self-contained HTML and JSON scorecards locally."""
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -568,6 +608,8 @@ def _write_reports(
         "stream_id": stream_id,
         "provider": provider,
         "model": model_name,
+        "prompt_version": agent_mod.AGENT_PROMPT_VERSION,
+        "trials": trials,
         "passed": passed,
         "total": total,
         "pass_rate": round(passed / total, 4) if total else 0.0,
@@ -576,6 +618,7 @@ def _write_reports(
         "results": [
             {
                 "id": r.case.id,
+                "trial": r.trial,
                 "category": r.case.category,
                 "passed": r.passed,
                 "failures": r.failures,
@@ -632,6 +675,41 @@ def _write_reports(
     return html_path, json_path
 
 
+def first_moment(page: page_app.Page, stream_id: str) -> str | None:
+    """The stream's first Moment that still has its text: what FIRST_MOMENT stands for."""
+    with page.store.lock:
+        row = page.store.conn.execute(
+            "SELECT window_id FROM windows WHERE stream_id = ? AND anchor_kind = 'moment'"
+            " AND text_state = 'present' ORDER BY anchor_at, window_id LIMIT 1",
+            (stream_id,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def selection_ids(
+    page: page_app.Page, stream_id: str, *, window: str | None, span: tuple[float, float] | None
+) -> frozenset[str] | None:
+    """The windows an ask about a Moment or a range is about: the Moment, or every window the range
+    overlaps (the rule the agent's read_selected_stretch uses). None for an ask about neither."""
+    if window is not None:
+        return frozenset({window})
+    if span is None:
+        return None
+    now = page.now()
+    stream = next((s for s in page.streams(now) if s.stream_id == stream_id), None)
+    if stream is None:
+        return frozenset()
+    act = page.counts(stream_id, now)[1]
+    base = act.started_at if act is not None else stream.start
+    lo, hi = span
+    with page.store.lock:
+        rows = page.store.conn.execute(
+            "SELECT window_id FROM windows WHERE stream_id = ? AND start_at < ? AND end_at > ?",
+            (stream_id, iso(base + timedelta(seconds=hi)), iso(base + timedelta(seconds=lo))),
+        ).fetchall()
+    return frozenset(r[0] for r in rows)
+
+
 def _execute_case(
     page: page_app.Page,
     nr: Any,
@@ -641,15 +719,18 @@ def _execute_case(
     channel: str,
     thread_id: str | None,
     resolved_emotes: list[str],
+    window_id: str | None = None,
 ) -> tuple[str, agent_mod.AgentOutcome, int]:
     t0 = time.monotonic()
     tid, ask_id = submit_ask(
         page,
         case.q,
         thread_id=thread_id,
+        window_id=window_id,
         channel=channel,
         stream_id=stream_id,
         tagged_emotes=resolved_emotes or None,
+        span=case.span,
     )
     row = page.store.ask(ask_id, page.now())
     assert row is not None
@@ -706,11 +787,16 @@ def run(
     report_path: Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     summary: dict[str, Any] | None = None,
+    trials: int = 1,
 ) -> int:
     """Run the agent prompt database on either a synthetic /3 VOD or an existing stored stream.
 
+    ``trials`` asks every prompt that many times, so a prompt that passes only sometimes shows.
     ``summary``, when given, is filled with the run's numbers and codes (never a prompt, an answer
     or a case ID), for the private MCP server."""
+    if not 1 <= trials <= MAX_TRIALS:
+        out(f"agent-eval: trials must be 1 to {MAX_TRIALS}")
+        return 1
     cases = load_bank(bank_path)
     is_gateway = isinstance(nr, gateway.GatewayNarrator)
     provider = nr.label if is_gateway else "Ollama"
@@ -785,11 +871,20 @@ def run(
 
         top_em_list = api_mod.stream_emotes(page, stream_id=target_sid, limit=1)
         top_emote_name = top_em_list[0]["name"] if top_em_list else None
+        moment_id = first_moment(page, target_sid)
+        if moment_id is None and any(c.window == FIRST_MOMENT for c in cases):
+            n_skip = sum(1 for c in cases if c.window == FIRST_MOMENT)
+            out(f"agent-eval: skipped {n_skip} Moment prompt(s): the stream has no Moment with its text")
+            cases = [c for c in cases if c.window != FIRST_MOMENT]
+            if not cases:
+                return 1
 
         threads_by_id: dict[str, str] = {}
         results: list[CaseResult] = []
         waited_s, waits = 0.0, 0
-        for case in cases:
+        for trial, case in ((t, c) for t in range(1, trials + 1) for c in cases):
+            if case is cases[0]:
+                threads_by_id = {}  # a follow-up goes to its prompt's thread in the same trial
             # After a failure ModelGateway benches a model for up to a minute. When every model is
             # benched, wait for one to come back rather than scoring an instant fallback.
             case_wait = 0.0
@@ -811,6 +906,7 @@ def run(
                 else:
                     resolved_tags.append(tag)
             prior_tid = threads_by_id.get(case.follow_up_of) if case.follow_up_of else None
+            win = moment_id if case.window == FIRST_MOMENT else case.window
             tid, outcome, wall_ms = _execute_case(
                 page,
                 nr,
@@ -819,15 +915,22 @@ def run(
                 channel=target_ch,
                 thread_id=prior_tid,
                 resolved_emotes=resolved_tags,
+                window_id=win,
             )
             threads_by_id[case.id] = tid
             if tid not in eval_threads:
                 eval_threads.append(tid)
-            results.append(
-                grade_case(
-                    case, outcome, page=page, wall_ms=wall_ms, resolved_emotes=resolved_tags, synthetic=synthetic
-                )
+            graded = grade_case(
+                case,
+                outcome,
+                page=page,
+                wall_ms=wall_ms,
+                resolved_emotes=resolved_tags,
+                synthetic=synthetic,
+                selection=selection_ids(page, target_sid, window=win, span=case.span),
             )
+            graded.trial = trial
+            results.append(graded)
     finally:
         if not synthetic and active_store is not None and eval_threads:
             with active_store.transaction() as conn:
@@ -852,7 +955,20 @@ def run(
 
     mode_label = "synthetic /3 VOD" if synthetic else "stored stream"
     model_label = nr.spec if is_gateway else nr.model
-    out(f"agent-eval ({mode_label}, {provider} {model_label}): {passed}/{total} = {pass_rate:.0%} passed (median {med_ms}ms, p95 {p95_ms}ms, max {max_ms}ms, {total_tools} tool calls, {reasks} re-asks)")
+    out(f"agent-eval ({mode_label}, {provider} {model_label}): {passed}/{total} = {pass_rate:.0%} passed (median {med_ms}ms, p95 {p95_ms}ms, max {max_ms}ms, {total_tools} tool calls, {reasks} re-asks, prompt {agent_mod.AGENT_PROMPT_VERSION})")
+    if trials > 1:
+        by_case: dict[str, list[bool]] = {}
+        for r in results:
+            if not r.gateway_error:
+                by_case.setdefault(r.case.id, []).append(r.passed)
+        every = sum(1 for v in by_case.values() if all(v))
+        some = sum(1 for v in by_case.values() if any(v))
+        flaky = [cid for cid, v in by_case.items() if any(v) and not all(v)]
+        out(
+            f"trials: each prompt asked {trials} times; {every}/{len(by_case)} passed every time,"
+            f" {some}/{len(by_case)} at least once"
+            + (f"; passed only sometimes: {', '.join(flaky[:10])}" + (f" (+{len(flaky) - 10} more)" if len(flaky) > 10 else "") if flaky else "")
+        )
 
     by_cat: dict[str, list[CaseResult]] = {}
     for r in results:
@@ -877,7 +993,8 @@ def run(
     failed_ids: list[str] = []
     for r in results:
         if not r.passed:
-            failed_ids.append(f"{r.case.id}({';'.join(r.failures)})")
+            tag = f"{r.case.id}#{r.trial}" if trials > 1 else r.case.id
+            failed_ids.append(f"{tag}({';'.join(r.failures)})")
             for f in r.failures:
                 fail_counts[f.split(":", 1)[0]] += 1
     if failed_ids:
@@ -935,6 +1052,7 @@ def run(
             model_name=str(model_label),
             now=now,
             models_summary=nr.stats_summary() if is_gateway else None,
+            trials=trials,
         )
         out(f"report: {html_p} (json: {json_p})")
 

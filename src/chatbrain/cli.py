@@ -163,7 +163,8 @@ PAGE_PORT = 14612
 ASK_QUESTIONS = paths.REPO_ROOT / "tests" / "data" / "ask_questions.json"
 AGENT_PROMPT_BANK = paths.REPO_ROOT / "tests" / "data" / "agent_prompt_bank.json"
 _AGENT_EVAL_CATEGORIES = (
-    "overview", "clips", "emotes", "clipping", "search", "honesty", "edge_cases", "multi_stream", "guardrails",
+    "overview", "clips", "emotes", "clipping", "search", "honesty", "edge_cases", "multi_stream", "selection",
+    "guardrails",
 )
 DEMO_DIR = "demo"  # under the data folder
 DEMO_MOMENTS, DEMO_ORDINARY = 480, 120
@@ -385,7 +386,11 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     p.add_argument(
         "--report-out", type=Path, default=None, metavar="PATH",
-        help="with --mode agent, write the HTML+JSON scorecard to PATH",
+        help="with --mode agent, write the HTML+JSON scorecard to PATH (inside the data folder with --stream)",
+    )  # fmt: skip
+    p.add_argument(
+        "--trials", type=_positive_int, default=1, metavar="N",
+        help="with --mode agent, ask every prompt N times (1-10) and show which pass only sometimes",
     )  # fmt: skip
     p.set_defaults(command=_ask_eval)
 
@@ -2396,6 +2401,21 @@ def _run_ask_eval(
         return 1
 
     report_path: Path | None = getattr(args, "report_out", None)
+    if report_path is not None and getattr(args, "stream", None) is not None:
+        # A stored-stream scorecard holds answers about real chat, so it stays in the data folder.
+        inside = False
+        if data is not None:
+            try:
+                report_path.resolve().relative_to(data.resolve())
+                inside = True
+            except ValueError:
+                inside = False
+        if not inside:
+            print(
+                "ask-eval: with --stream the scorecard holds answers about real chat; "
+                "--report-out must be inside the data folder (or use --report)"
+            )
+            return 1
     if report_path is None and getattr(args, "report", False):
         if data is None:
             print("ask-eval: --report needs a data folder (or pass --report-out PATH)")
@@ -2419,6 +2439,7 @@ def _run_ask_eval(
                 limit=args.limit,
                 min_pass_rate=getattr(args, "min_pass_rate", agent_eval.DEFAULT_MIN_PASS_RATE),
                 report_path=report_path,
+                trials=getattr(args, "trials", 1),
             )
         questions = args.questions if args.questions is not None else ASK_QUESTIONS
         return evaluate.run(nr, scheme_module.load(), questions, now, print, limit=args.limit)

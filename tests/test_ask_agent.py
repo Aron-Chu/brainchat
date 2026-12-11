@@ -657,7 +657,7 @@ def test_agent_answers_a_cross_channel_question_from_compare_streams(tmp_path):
     def script(msgs):
         last = str(msgs[-1]["content"])
         if last.startswith("Tool result (compare_streams)"):
-            top = json.loads(last.split(": ", 1)[1])["channels"][0]
+            top = json.loads(last.split(": ", 1)[1].split("\n", 1)[0])["channels"][0]  # then the budget line
             return {"action": "answer", "window_ids": [], "follow_ups": [], "answer":
                     f"{top['channel']} had the most chat, {top['chat_lines_in_stored_windows']:,} lines."}  # fmt: skip
         return {"action": "tool", "tool": "compare_streams", "args": {}, "why": "Compared channels"}
@@ -1434,7 +1434,9 @@ def test_no_name_and_no_speaker_label_but_s_n_reaches_the_prompt(world):
         nr.close()
 
 
-RUN_KEYS = {"status", "reason", "why", "error", "provider", "model", "ms", "budget_s", "tools", "context", "cited"}
+RUN_KEYS = {
+    "status", "reason", "why", "error", "provider", "model", "ms", "budget_s", "tools", "context", "cited", "attempts",
+}
 
 
 def test_a_game_question_gets_the_stream_title_and_the_reply_says_what_the_run_read(world):
@@ -1469,8 +1471,12 @@ def test_a_game_question_gets_the_stream_title_and_the_reply_says_what_the_run_r
         assert run["provider"] == "ModelGateway" and isinstance(run["model"], str) and run["model"]
         assert run["tools"] == [agent_mod.STRETCH_TOOL] and run["cited"] == 1
         assert run["budget_s"] == agent_mod.AGENT_TIMEOUT_S == 60.0 and isinstance(run["ms"], int)
+        # each model try: its name, a code and ms (one try, which answered)
+        assert [t["code"] for t in run["attempts"]] == ["ok"] and run["attempts"][0]["model"] == run["model"]
         ctx = run["context"]
         assert ctx["part"] == "range" and ctx["stream_title"] is True and ctx["model_calls"] == 1
+        assert ctx["calls_max"] == agent_mod.MAX_MODEL_CALLS == 7 and ctx["corrections"] == 0
+        assert ctx["cap_nudges"] == 0 and isinstance(ctx["tool_ms"], int)
         assert ctx["windows"] >= 1 and ctx["lines_read"] > 0 and ctx["lines_seen"] >= ctx["lines_read"]
         assert ctx["chars"] == len(bodies[0]["messages"][2]["content"].split(": ", 1)[1].rsplit("\n", 1)[0])
         # counts, codes and names only: no chat line, speaker label or window ID crosses in `run`
@@ -1654,4 +1660,90 @@ def test_a_run_that_ends_with_no_usable_answer_says_so_in_its_last_step(world, b
         assert steps[-1] == {"text": agent_mod.NO_USABLE_ANSWER, "state": "failed", "ms": steps[-1]["ms"]}
         assert steps[0]["text"] == "Read chat lines"
     finally:
+        nr.close()
+
+
+def test_a_fifth_tool_ask_gets_one_nudge_to_answer_and_each_result_says_what_is_left(world):
+    # 11 Dec 2026: a model that asked for a 5th tool lost the whole run; now it is told once to answer.
+    wid = world.new_moments[0]
+
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if "No more tools." in last:
+            return {"action": "answer", "answer": "Chat spammed KEKW here [1].", "window_ids": [wid], "follow_ups": []}
+        return {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid},
+                "why": "Read @rawuser's \x07 lines\u202e"}  # fmt: skip
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "What did chat spam in the biggest moment?")
+        article = _run_model(c, ask_id)
+        assert len(bodies) == 6  # four tools, the 5th ask, the answer
+        lasts = [str(b["messages"][-1]["content"]) for b in bodies]
+        assert lasts[1].endswith("Budget: 3 tool calls left, " + lasts[1].rsplit("left, ", 1)[1])
+        assert re.search(r"\nBudget: 1 tool call left, \d+ s of 60 s left\.$", lasts[3])
+        assert "\nTool budget reached: all 4 tool calls used" in lasts[4]
+        assert lasts[5].startswith("Tool budget reached:") and lasts[5].endswith("No more tools. Reply with one JSON action.")
+        assert "Chat spammed KEKW here" in article
+        assert "Asked the model to answer with what it read" in article
+
+        agent = _ask_row(world, ask_id)[1]["notes"]["agent"]
+        assert agent["context"]["cap_nudges"] == 1 and agent["context"]["model_calls"] == 6
+        # the model wrote the step label, so it is cleaned like an answer
+        labels = [s["text"] for s in agent["steps"][:4]]
+        assert all("@rawuser" not in t and "\x07" not in t and "\u202e" not in t for t in labels)
+        assert all("@someone" in t for t in labels)
+        assert "@rawuser" not in article
+    finally:
+        nr.close()
+
+
+def test_a_second_tool_ask_past_the_cap_ends_the_run(world):
+    wid = world.new_moments[0]
+    nr, bodies = _scripted_gateway(
+        lambda _m: {"action": "tool", "tool": "read_window_chat", "args": {"window_id": wid}, "why": "Read chat lines"}
+    )
+    try:
+        c = _agent_client(world, nr)
+        _t, ask_id, _loc = post_ask(c, "What did chat spam in the biggest moment?")
+        _run_model(c, ask_id)
+        assert len(bodies) == 6  # four tools, one nudge, then it asked again: no seventh call
+        steps = _ask_row(world, ask_id)[1]["notes"]["agent"]["steps"]
+        assert steps[-1]["text"] == agent_mod.NO_USABLE_ANSWER and steps[-1]["state"] == "failed"
+    finally:
+        nr.close()
+
+
+def test_studio_going_away_stops_the_ask_and_the_model_call_in_flight(world):
+    # 11 Dec 2026 (Neon's audit): Studio's Stop aborts its request, but the server kept waiting on the model.
+    import asyncio
+    import threading
+    import time
+
+    from chatbrain.page import api as api_mod
+
+    release, entered = threading.Event(), threading.Event()
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        entered.set()
+        release.wait(10)  # the model is still thinking
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"action": "refuse"})}}]})
+
+    class GoneOnceTheModelRuns:
+        async def is_disconnected(self) -> bool:
+            return entered.is_set()
+
+    nr = _make_gateway(handler)
+    try:
+        c = _agent_client(world, nr)
+        page = c.app.state.page
+        _t, ask_id, _loc = post_ask(c, "What did chat spam in the biggest moment?")
+        t0 = time.monotonic()
+        assert asyncio.run(api_mod._finish_unless_gone(GoneOnceTheModelRuns(), page, ask_id)) is True
+        assert time.monotonic() - t0 < 5.0 and not release.is_set()  # it did not wait for the model
+        assert _ask_row(world, ask_id)[1]["notes"]["model"] == {"stage": "done", "read": "stopped"}
+        assert page.stop_event(ask_id, create=False) is None  # the run let go of its Stop
+    finally:
+        release.set()
         nr.close()

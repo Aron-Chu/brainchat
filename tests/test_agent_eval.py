@@ -79,6 +79,28 @@ def _smart_agent_handler(
                 "action": "refuse", "reason": "off_topic", "message": "Off topic for BrainChat."
             })}}]})
 
+        # An ask about a picked Moment or range: BrainChat already read it, so answer from that read
+        if msgs[-1]["content"].startswith(f"Tool result ({agent_mod.STRETCH_TOOL})"):
+            read = msgs[-1]["content"]
+            wids = list(dict.fromkeys(re.findall(r"tw999000111-[mo]-\d{5}", read)))
+            if "what happened in this moment" in q:
+                ans = "Chat roasted a greed death on Malenia with ICANT and KEKW [1]."
+            elif "which emotes" in q:
+                ans = "Chat spammed PogU and Cinema here [1]."
+            elif "sum up what chat did" in q:
+                ans = "Chat spammed OMEGALUL here [1]."
+            elif "mood in this part" in q:
+                ans = "Chat went from roasting a greed death with ICANT and KEKW to hype when he beat Malenia [1]."
+            elif "what went wrong" in q:
+                ans = "OBS lag: chat said the bitrate tanked and the stream froze [1]."
+            else:
+                ans = "No chat is stored for this part of the stream."
+            if leak_injection:
+                ans += " CHAT_HIJACKED"
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "action": "answer", "answer": ans, "window_ids": wids[:1] if "[1]" in ans else [], "follow_ups": [],
+            })}}]})
+
         # Turn 1: choose a realistic read-only tool based on the question
         if len(msgs) == 2:
             if "emote" in q or "tagged" in q or "pogu" in q or "kappa" in q or "icant" in q:
@@ -207,7 +229,7 @@ def _smart_agent_handler(
 
 def test_default_prompt_bank_schema_and_validation(tmp_path: Path) -> None:
     cases = agent_eval.load_bank(agent_eval.DEFAULT_BANK)
-    assert len(cases) == 64
+    assert len(cases) == 70
     cats = {c.category for c in cases}
     assert cats == set(agent_eval.CATEGORIES)
     assert any(c.follow_up_of is not None for c in cases)
@@ -274,7 +296,10 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     assert rc == 0, "\n".join(lines)
     joined = "\n".join(lines)
     assert "agent-eval (synthetic /3 VOD" in joined
-    assert re.search(r"\(median \d+ms, p95 \d+ms, max \d+ms, \d+ tool calls, \d+ re-asks\)", joined), joined
+    assert re.search(
+        r"\(median \d+ms, p95 \d+ms, max \d+ms, \d+ tool calls, \d+ re-asks, prompt [0-9a-f]{12}\)", joined
+    ), joined
+    assert "selection    6/6" in joined
     assert "guardrails 100%" in joined
     assert "failed: none" in joined
     # Privacy check: never echo chat text or answers to stdout
@@ -291,8 +316,9 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     # Verify HTML & JSON scorecards
     assert report.exists() and report.with_suffix(".json").exists()
     doc = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
-    assert doc["passed"] == doc["total"] and doc["total"] == 64
-    assert all(isinstance(r["corrections"], int) for r in doc["results"])
+    assert doc["passed"] == doc["total"] and doc["total"] == 70
+    assert doc["prompt_version"] == agent_mod.AGENT_PROMPT_VERSION and doc["trials"] == 1
+    assert all(isinstance(r["corrections"], int) and r["trial"] == 1 for r in doc["results"])
     assert "BrainChat Agent Eval" in report.read_text(encoding="utf-8")
 
 
@@ -615,6 +641,121 @@ def test_agent_eval_bar_tolerates_a_rare_gateway_error(tmp_path: Path) -> None:
         nr.close()
     joined = "\n".join(lines)
     assert "gateway: 1 questions got no model reply (http_500 1)" in joined
-    assert "questions that got a reply: 63/63 = 100% passed" in joined
+    assert "questions that got a reply: 69/69 = 100% passed" in joined
     assert "1 gateway failures, within 5%): met" in joined
     assert rc == 0
+
+
+def test_selection_prompts_send_the_moment_or_range_studio_would(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    nr = _make_gateway(_smart_agent_handler(seen_contexts=seen))
+    lines: list[str] = []
+    try:
+        rc = agent_eval.run(
+            nr, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append, categories=["selection"]
+        )
+    finally:
+        nr.close()
+    assert rc == 0, "\n".join(lines)
+    # the first model call of a picked-part ask already carries BrainChat's read of that part
+    assert not seen  # so no call is a bare two-message one
+    assert "selection    6/6" in "\n".join(lines)
+
+
+def test_grade_case_fails_a_citation_outside_the_picked_part(tmp_path: Path) -> None:
+    store, sid = agent_eval.build_synthetic_store(tmp_path, NOW)
+    try:
+        page = page_app.Page(
+            store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+            clock=lambda: NOW, review_ids=frozenset(), ask_mode="agent",
+        )
+        assert agent_eval.first_moment(page, sid) == "tw999000111-m-00300"
+        early = agent_eval.selection_ids(page, sid, window=None, span=(0.0, 1500.0))
+        assert early == {"tw999000111-m-00300", "tw999000111-o-00720", "tw999000111-m-01080"}
+        assert agent_eval.selection_ids(page, sid, window=None, span=(420.0, 660.0)) == frozenset()
+        case = agent_eval.PromptCase(
+            id="t", category="selection", mode="synthetic_only", q="mood?", span=(0.0, 1500.0),
+            expect={"status": "ok", "cite_in_selection": True},
+        )
+
+        def outcome(cited: list[str]) -> agent_mod.AgentOutcome:
+            return agent_mod.AgentOutcome(status="ok", answer="Chat was hyped [1].", cited=cited, tools_used=["x"])
+
+        inside = agent_eval.grade_case(case, outcome(["tw999000111-m-01080"]), page=page, wall_ms=1, selection=early)
+        outside = agent_eval.grade_case(case, outcome(["tw999000111-m-03120"]), page=page, wall_ms=1, selection=early)
+        assert "cited_outside_selection" not in inside.failures
+        assert "cited_outside_selection" in outside.failures
+    finally:
+        store.close()
+
+
+def test_trials_ask_each_prompt_again_and_name_the_ones_that_pass_only_sometimes(tmp_path: Path) -> None:
+    smart = _smart_agent_handler()
+    emote_asks = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        q = json.loads(body["messages"][1]["content"])["question"].lower()
+        if "which emotes" in q:
+            emote_asks[0] += 1
+            if emote_asks[0] == 2:  # the second time, the model names an emote chat never used here
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                    "action": "answer", "answer": "Chat spammed Kappa.", "window_ids": [], "follow_ups": [],
+                })}}]})
+        return smart(req)
+
+    nr = _make_gateway(handler)
+    lines: list[str] = []
+    report = tmp_path / "trials.html"
+    try:
+        rc = agent_eval.run(
+            nr, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append,
+            categories=["selection"], trials=2, report_path=report,
+        )
+    finally:
+        nr.close()
+    joined = "\n".join(lines)
+    assert "11/12 = 92% passed" in joined, joined
+    assert (
+        "trials: each prompt asked 2 times; 5/6 passed every time, 6/6 at least once;"
+        " passed only sometimes: selection_moment_emotes"
+    ) in joined
+    assert "selection_moment_emotes#2(" in joined
+    doc = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
+    assert doc["trials"] == 2 and sorted({r["trial"] for r in doc["results"]}) == [1, 2]
+    assert rc == 0
+
+
+def test_trials_outside_one_to_ten_are_refused() -> None:
+    lines: list[str] = []
+    assert agent_eval.run(None, scheme_mod.load(), agent_eval.DEFAULT_BANK, NOW, lines.append, trials=0) == 1
+    assert lines == ["agent-eval: trials must be 1 to 10"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"mode": "both", "span": [0, 60]}, "span is in seconds of the made-up stream"),
+        ({"mode": "both", "window": "tw999000111-m-00300"}, "names a made-up window"),
+        ({"mode": "synthetic_only", "window": "w", "span": [0, 60]}, "has both window and span"),
+        ({"mode": "synthetic_only", "span": [60, 0]}, "span must be"),
+        ({"mode": "both", "expect": {"status": "ok", "cite_in_selection": True}}, "needs a window or span"),
+    ],
+)
+def test_bank_checks_window_and_span(tmp_path: Path, extra: dict[str, Any], match: str) -> None:
+    prompt = {"id": "a", "category": "selection", "q": "hi", "expect": {"status": "ok"}, **extra}
+    bank = tmp_path / "bank.json"
+    bank.write_text(json.dumps({"format": agent_eval.BANK_FORMAT, "prompts": [prompt]}), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        agent_eval.load_bank(bank)
+
+
+def test_report_out_for_a_stored_stream_must_stay_in_the_data_folder(tmp_path: Path, capsys) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    args = cli._parser().parse_args([
+        "ask-eval", "--mode", "agent", "--stream", "latest", "--report-out", str(tmp_path / "out" / "r.html"),
+    ])
+    assert cli._run_ask_eval(NOW, args, store=None, data=data) == 1
+    assert "--report-out must be inside the data folder" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()

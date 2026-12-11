@@ -1132,6 +1132,61 @@ def test_interactive_order_follows_observed_success_and_latency() -> None:
         nr.close()
 
 
+def test_two_bad_replies_in_a_row_bench_a_model_and_send_it_to_the_back() -> None:
+    # 11 Dec 2026: a model that kept sending broken JSON was tried first on every call of a run.
+    now_t = [100.0]
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, transport=httpx.MockTransport(_three_model_handler([], {})), clock=lambda: now_t[0]
+    )
+    try:
+        ranking = [r.model_id for r in nr.ranked_models() if r.runnable]
+        nr._record_ok("gpt-6.2-sol", 500)
+        nr._record_fail("gpt-6.2-sol", "bad_json", cooldown=False)
+        nr._record_ok("gpt-6.2-sol", 500)  # an answer in between starts the count again
+        nr._record_fail("gpt-6.2-sol", "cut_off", cooldown=False)
+        assert nr._interactive_order(ranking)[0] == "gpt-6.2-sol"
+        assert "gpt-6.2-sol" in [r.model_id for r in nr.ranked_models() if r.runnable]
+
+        nr._record_fail("gpt-6.2-sol", "bad_json", cooldown=False)  # the second in a row
+        assert nr._interactive_order(ranking)[-1] == "gpt-6.2-sol"
+        assert "gpt-6.2-sol" not in [r.model_id for r in nr.ranked_models() if r.runnable]
+        now_t[0] += gateway.COOLDOWN_S + 1
+        assert "gpt-6.2-sol" in [r.model_id for r in nr.ranked_models() if r.runnable]
+    finally:
+        nr.close()
+
+
+def test_json_cut_off_at_max_tokens_is_its_own_code_and_every_try_is_logged() -> None:
+    attempts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url) or req.url.path.endswith("/models"):
+            return _three_model_handler([], {})(req)
+        mid = json.loads(req.content.decode("utf-8"))["model"]
+        attempts.append(mid)
+        if mid == "gpt-6.2-sol":  # stopped at the limit halfway through the JSON
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"action": "ans'},
+                                                          "finish_reason": "length"}]})  # fmt: skip
+        if mid == "gpt-6.1-sol":
+            raise httpx.ReadTimeout("slow seller")
+        return _chat_completion('{"action": "answer"}')
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        with nr.attempt_log() as tries:
+            assert nr.chat_json([{"role": "user", "content": "u"}], timeout_s=60.0) == {"action": "answer"}
+        assert [(t["model"], t["code"]) for t in tries] == [
+            ("gpt-6.2-sol", "cut_off"), ("gpt-6.1-sol", "timeout"), ("gpt-6.1-terra", "ok"),
+        ]
+        assert all(set(t) == {"model", "code", "ms"} and isinstance(t["ms"], int) for t in tries)
+        # outside the block nothing is logged, and the block's list is left as it was
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=60.0)
+        assert len(tries) == 3
+        assert nr.stats_summary()["models"]["gpt-6.2-sol"]["failed"] == {"cut_off": 1}
+    finally:
+        nr.close()
+
+
 def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> None:
     # Late in an ask only a few seconds remain: a model that can't answer in 3 s is not a slow model,
     # and treating it as one pushed every healthy model to the back on 9 Dec.
@@ -1160,7 +1215,7 @@ def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> N
         nr.close()
 
 
-def test_a_persons_ask_gives_each_model_but_the_last_20_s_of_60_and_batch_keeps_12() -> None:
+def test_a_persons_ask_gives_each_model_but_the_last_12_s_of_60_and_batch_keeps_12() -> None:
     from chatbrain.ask import agent as agent_mod
 
     slices: list[tuple[str, float]] = []
@@ -1171,15 +1226,17 @@ def test_a_persons_ask_gives_each_model_but_the_last_20_s_of_60_and_batch_keeps_
             slices.append((json.loads(req.content.decode("utf-8"))["model"], float(req.extensions["timeout"]["read"])))
         return inner(req)
 
-    assert gateway.INTERACTIVE_SLICE_S == 8.0 and agent_mod.AGENT_TIMEOUT_S == 60.0
+    assert gateway.INTERACTIVE_SLICE_S == 8.0 and gateway.INTERACTIVE_SLICE_MAX_S == 12.0
+    assert agent_mod.AGENT_TIMEOUT_S == 60.0
     nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
     try:
         nr.chat_json([{"role": "user", "content": "u"}], timeout_s=agent_mod.AGENT_TIMEOUT_S)
         assert [m for m, _ in slices] == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
-        # a hung model holds a waiting person 20 s of the run's 60; the last try gets what is left
-        assert slices[0][1] == pytest.approx(20.0, abs=0.05)
-        assert slices[1][1] == pytest.approx(20.0, abs=0.05)
-        assert slices[2][1] > 20.0  # these mocks time out at once
+        # a hung model holds a waiting person 12 s of the run's 60 (a third would be 20); the last
+        # try gets what is left
+        assert slices[0][1] == pytest.approx(12.0, abs=0.05)
+        assert slices[1][1] == pytest.approx(12.0, abs=0.05)
+        assert slices[2][1] > 30.0  # these mocks time out at once
     finally:
         nr.close()
 
@@ -1211,4 +1268,34 @@ def test_a_pinned_model_is_not_reordered() -> None:
         assert _interpret(nr)["intent"] == "list_moments"
         assert attempts == ["gpt-6.1-terra"]
     finally:
+        nr.close()
+
+
+def test_stop_ends_the_wait_for_a_model_still_thinking_and_holds_nothing_against_it() -> None:
+    # 11 Dec 2026 (Neon's audit): Stop was checked only between tries, so it waited on a stalled model.
+    import time
+
+    release, entered = threading.Event(), threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url) or req.url.path.endswith("/models"):
+            return _three_model_handler([], {})(req)
+        entered.set()
+        release.wait(10)  # the model is still thinking
+        return _chat_completion('{"action": "answer"}')
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    stop = threading.Event()
+    threading.Thread(target=lambda: entered.wait(5) and stop.set(), daemon=True).start()
+    try:
+        t0 = time.monotonic()
+        with nr.attempt_log() as tries, pytest.raises(narrator.Stopped):
+            nr.chat_json([{"role": "user", "content": "u"}], stop=stop, timeout_s=60.0)
+        assert time.monotonic() - t0 < 3.0 and not release.is_set()  # the wait ended, not the call
+        assert [(t["model"], t["code"]) for t in tries] == [("gpt-6.2-sol", "stopped")]
+        assert nr.stats_summary()["models"].get("gpt-6.2-sol", {}).get("failed", {}) == {}
+        ranking = [r.model_id for r in nr.ranked_models() if r.runnable]
+        assert ranking[0] == "gpt-6.2-sol" and nr._interactive_order(ranking)[0] == "gpt-6.2-sol"
+    finally:
+        release.set()
         nr.close()

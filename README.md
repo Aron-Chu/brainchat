@@ -110,7 +110,7 @@ to private design notes that are not part of this repo.
    ```
    uv run chatbrain watch add <channel>... [--full-chat | --no-full-chat] [--history | --no-history]
    uv run chatbrain watch add --from-streampulse [--top 50]
-   uv run chatbrain watch run [--max-vods 30] [--fetch-workers 1] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
+   uv run chatbrain watch run [--max-vods 30] [--max-minutes 120] [--fetch-workers 1] [--top-moments 2] [--max-calls 300] [--daily-calls 1000]
    uv run chatbrain watch list
    powershell -ExecutionPolicy Bypass -File scripts\schedule-watch.ps1 [-DataDir PATH] [-DailyCalls N] [-Remove]
    ```
@@ -136,6 +136,11 @@ to private design notes that are not part of this repo.
    strongest Moments (the most people posting). Then it asks about the rest, newest stream
    first, while calls last, keeping `--top-moments` calls per watched channel of the day's
    `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on.
+   After `--max-minutes` (120 by default) a run starts no new stream read and asks about no
+   new stream; the read under way is still imported, picks are still sent, and the rest wait
+   for the next run. So a long history load is spread over several runs, with new streams on
+   every channel read in each, and every run ends inside the scheduled task's 3 hours (past
+   them Windows closes only the task's console window, and the run goes on unseen).
    It looks at each channel's newest 50 past broadcasts (one request per channel), so a
    history channel with more than 50 in 60 days has its oldest ones out of reach. A stream is read once (the owner's decision,
    9 Dec 2026): runs no longer fetch streams again every 5 days, so a line a moderator

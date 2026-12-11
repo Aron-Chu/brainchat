@@ -444,6 +444,58 @@ def test_fetches_run_ahead_of_the_import_being_asked_about(env, monkeypatch, cap
     _no_chat(out)
 
 
+def test_a_run_past_its_minutes_starts_no_new_read_and_the_rest_wait_for_the_next_run(env, monkeypatch, capsys):
+    """After --max-minutes a run starts no read and asks about no new stream, so it ends inside the
+    scheduled task's 3 hours (10 Dec 2026: a 60-day history load ran past them, Windows closed only
+    the task's console window, and new streams waited behind the run), and no stream is read twice."""
+    clock = {"s": 0.0}
+    real_import, real_fetch = cli._quiet_import, cli._fetch_vod
+    fetches: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def import_50_minutes(*a, **k):  # each import takes 50 minutes on the run's clock
+        try:
+            return real_import(*a, **k)
+        finally:
+            clock["s"] += 50 * 60
+
+    def fetch(now, args):
+        with lock:
+            fetches[args.vod] = fetches.get(args.vod, 0) + 1
+        return real_fetch(now, args)
+
+    monkeypatch.setattr(cli, "_watch_clock", lambda: clock["s"])
+    monkeypatch.setattr(cli, "_quiet_import", import_50_minutes)
+    monkeypatch.setattr(cli, "_fetch_vod", fetch)
+    assert env("watch", "add", *CHANNELS) == 0
+    capsys.readouterr()
+
+    # reads start at 0, 0, 50 and 100 minutes; at 150 none starts, and the one fetched meanwhile is imported
+    assert env.at(env.now, "--max-vods", "12", "--top-moments", "1") == 0
+    out = capsys.readouterr().out
+    assert "import 4/12:" in out and "import 5/12:" not in out
+    assert "watch: 8 stream(s) not read: this run's 120 minutes are up; they wait for the next run" in out
+    assert re.search(r"ask: \d+ Moment\(s\) wait for the next run: this run's 120 minutes are up", out)
+    assert "ask (rest)" not in out and "picks: off for every watched channel" in out  # picks still run
+    assert "watch: 4 imported, 0 done, 0 failed" in out
+    assert len(fetches) == 4 and set(fetches.values()) == {1}
+    _no_chat(out)
+
+    assert env.at(env.now + timedelta(minutes=15), "--max-vods", "12", "--top-moments", "1") == 0
+    out = capsys.readouterr().out
+    assert "import 4/8:" in out and "watch: 4 stream(s) not read" in out
+    assert env.at(env.now + timedelta(minutes=30), "--max-vods", "12", "--top-moments", "1") == 0
+    out = capsys.readouterr().out
+    assert "import 4/4:" in out and "not read" not in out
+    assert len(fetches) == 12 and set(fetches.values()) == {1}  # every stream read once, none started over
+
+    assert env.at(env.now + timedelta(minutes=45), "--top-moments", "1") == 0  # a run with time asks the rest
+    out = capsys.readouterr().out
+    assert "minutes are up" not in out and "watch: 0 imported, 12 done, 0 failed" in out
+    assert all(r.state == "done" for r in _vods(env).values()) and len(fetches) == 12
+    _no_chat(out)
+
+
 def test_channels_import_every_line_unless_switched_to_windows_only(env, monkeypatch, capsys):
     real = cli._fetch_vod
     full: dict[str, bool] = {}

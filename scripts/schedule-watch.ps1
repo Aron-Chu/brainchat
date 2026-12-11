@@ -77,7 +77,9 @@ $argLine = "--headless `"$uv`" " + ($runArgs -join ' ')
 $action = New-ScheduledTaskAction -Execute $conhost -Argument $argLine -WorkingDirectory $repo
 # Every $EveryMinutes minutes from 2 minutes from now, with no end.
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
-# A missed run (PC off or asleep) runs at the next chance; one run at a time; stop after 3 hours.
+# A missed run (PC off or asleep) runs at the next chance; one run at a time; stop after 3 hours
+# (watch run's --max-minutes, 120 by default, ends a run well before that; Windows' stop closes
+# only conhost, and the run would go on unseen).
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 3) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RunOnlyIfNetworkAvailable

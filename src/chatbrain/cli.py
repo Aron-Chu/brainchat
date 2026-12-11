@@ -552,6 +552,12 @@ def _parser() -> argparse.ArgumentParser:
         f" (1 to {WATCH_FETCH_WORKERS_MAX}, default {WATCH_FETCH_WORKERS})",
     )  # fmt: skip
     w.add_argument(
+        "--max-minutes", type=_positive_int, default=WATCH_MAX_MINUTES, metavar="N",
+        help=f"after N minutes no new stream is read from Twitch and no new stream is asked about; what is under"
+        f" way finishes and the rest wait for the next run, so a long history load leaves room for new streams"
+        f" and a run ends inside the scheduled task's 3 hours (default {WATCH_MAX_MINUTES})",
+    )  # fmt: skip
+    w.add_argument(
         "--top-moments", type=_positive_int, default=WATCH_TOP_MOMENTS, metavar="K",
         help=f"each stream's K strongest Moments (most people posting) are asked first; the rest follow, newest"
         f" stream first, while calls last, keeping K per watched channel of today's calls for new streams"
@@ -1815,10 +1821,16 @@ def _quiet_import(
     return rc, rep, fetch_s + time.monotonic() - t0, why
 
 
-def _prefetch(args: argparse.Namespace, now: datetime, items: list[tuple[str, bool]], workers: int) -> Iterator[Ahead]:
+def _prefetch(
+    args: argparse.Namespace, now: datetime, items: list[tuple[str, bool]], workers: int, *,
+    until: float | None = None,
+) -> Iterator[Ahead]:  # fmt: skip
     """For each (VOD, full chat) in turn: its ``export-vod`` namespace, its fetch (or why it
     failed) and the fetch's seconds. While the caller imports and asks about one, the next
-    ``workers`` VODs are fetched at the same time; at most ``workers`` + 1 fetches are held."""
+    ``workers`` VODs are fetched at the same time; at most ``workers`` + 1 fetches are held.
+
+    From ``until`` on (``_watch_clock``'s seconds) no fetch starts: the ones under way are still
+    given, and the items not started are not, so the caller learns how far it got by counting."""
 
     def fetch(ns: argparse.Namespace) -> tuple[Fetched, float]:
         t0 = time.monotonic()
@@ -1831,6 +1843,8 @@ def _prefetch(args: argparse.Namespace, now: datetime, items: list[tuple[str, bo
         rest = iter(items)
 
         def submit() -> None:
+            if until is not None and _watch_clock() >= until:
+                return  # out of time: what isn't fetched yet waits for the next run
             for vod_id, full in rest:
                 ns = _export_ns(args, vod_id, full)
                 pending.append((ns, pool.submit(fetch, ns)))
@@ -1850,6 +1864,16 @@ def _prefetch(args: argparse.Namespace, now: datetime, items: list[tuple[str, bo
 WATCH_RECENT = 50  # past broadcasts looked up per channel and run, in one request (Twitch's most per page):
 # a history channel's 60 days for up to 50 broadcasts in that time; a busier channel's older ones are out of reach
 WATCH_MAX_VODS = 30  # --max-vods's default
+WATCH_MAX_MINUTES = 120  # --max-minutes's default: scripts/schedule-watch.ps1 gives a run 3 hours, and past
+# them Windows ends only the task's console window, so the run goes on where the scheduler can't see it and
+# every channel's new streams wait behind it (10 Dec 2026: a 60-day history load). The hour left covers the
+# read under way (about 100,000 lines per 5 minutes, so a 1,000,000-line stream is under an hour), its
+# import and its asks
+
+
+def _watch_clock() -> float:
+    """Seconds on a clock that only goes forward, for ``watch run --max-minutes`` (tests move it)."""
+    return time.monotonic()
 WATCH_FETCH_WORKERS = 1  # --fetch-workers's default: Twitch caps chat reads per machine, so more draws push-back
 WATCH_FETCH_WORKERS_MAX = 8
 WATCH_TOP_MOMENTS = 2  # --top-moments's default: each stream's strongest Moments, asked first
@@ -2046,8 +2070,14 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
        ``--top-moments`` per watched channel of today's calls for new streams. All asking stays
        within ``--max-calls`` and ``--daily-calls``.
     5. ``picks send`` when ReplayForge is set up and a watched channel's picks are on.
+
+    After ``--max-minutes`` no fetch in step 3 starts and no stream is asked about in step 4;
+    the fetch under way is still imported and asked about, and step 5 still runs, so the run
+    ends inside the scheduled task's 3 hours and a long history load is spread over runs, with
+    new streams (newest first) read in each.
     """
     started = time.monotonic()
+    until = _watch_clock() + args.max_minutes * 60
     watch.prune(store, now)
     entry = providers.get(args.provider)
     used = watch.calls_since(store, now - timedelta(hours=24))
@@ -2141,17 +2171,22 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     gw: gateway.GatewayNarrator | None = None
     no_more = False  # the model is down, or SCALE_STOP_AFTER streams in a row stopped
     in_a_row = 0
+    out_of_time = False  # --max-minutes ran out before every stream was asked about
 
     def ask(vod_id: str, *, rest: bool = False) -> None:
         """Ask about one imported stream's strongest Moments not yet answered, up to ``--top-moments``
-        answered in all; with ``rest``, about the others. Within this run's calls."""
-        nonlocal gw, no_more, in_a_row, code
+        answered in all; with ``rest``, about the others. Within this run's calls and, for ``rest``,
+        its ``--max-minutes``."""
+        nonlocal gw, no_more, in_a_row, code, out_of_time
         sid = f"twvod-{vod_id}"
         left = teacher.moments_to_ask(store, now, sid)
         if not rest:
             left = min(left, max(0, top_k - teacher.moments_asked(store, sid)))
         limit = rest_cap if rest else budget
         if not left or no_more or limit <= 0 or (gw is not None and _calls(gw) >= limit):
+            return
+        if rest and _watch_clock() >= until:
+            out_of_time = True
             return
         if gw is None:
             gw = _hosted_narrator(entry, args)
@@ -2182,13 +2217,15 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         rows = (r for r in watch.vods(store).values() if r.state == "imported")
         return sorted(rows, key=lambda r: r.ended_at, reverse=True)
 
-    imported = failed = calls = 0
+    imported = failed = calls = reached = 0
     try:
         for r in unfinished():  # the strongest Moments of streams an earlier run imported, then each new one's
             ask(r.vod_id)
         items = [(vod_id, ch in full) for vod_id, ch, _ in todo]
-        with contextlib.closing(_prefetch(args, now, items, args.fetch_workers)) as ahead_all:
-            for i, ((vod_id, ch, end), ahead) in enumerate(zip(todo, ahead_all, strict=True), 1):
+        with contextlib.closing(_prefetch(args, now, items, args.fetch_workers, until=until)) as ahead_all:
+            # past --max-minutes ahead_all ends early: the streams not fetched yet wait for the next run
+            for i, ((vod_id, ch, end), ahead) in enumerate(zip(todo, ahead_all, strict=False), 1):
+                reached = i
                 rc, rep, took, why = _quiet_import(store, data, now, args, vod_id, ahead=ahead)
                 head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
                 if rc == 0 and "added" in rep and not int(rep.get("comments", 0)):  # type: ignore[call-overload]
@@ -2207,6 +2244,9 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
                 print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
                       f" {rep['added']} window(s) added{cap}")  # fmt: skip
                 ask(vod_id)
+        if late := len(todo) - reached:
+            print(f"watch: {late} stream(s) not read: this run's {args.max_minutes} minutes are up;"
+                  f" they wait for the next run")  # fmt: skip
         for r in unfinished():  # then the rest of every stream's Moments, newest stream first
             ask(r.vod_id, rest=True)
     finally:
@@ -2217,7 +2257,9 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     asking = unfinished()
     waiting = sum(teacher.moments_to_ask(store, now, f"twvod-{r.vod_id}") for r in asking)
     if waiting and not no_more:
-        if budget <= 0:
+        if out_of_time:
+            print(f"ask: {waiting} Moment(s) wait for the next run: this run's {args.max_minutes} minutes are up")
+        elif budget <= 0:
             print(f"ask: {waiting} Moment(s) wait: the {args.daily_calls} calls for today are used up")
         elif calls >= budget:
             print(f"ask: {waiting} Moment(s) wait for the next run: this run's {budget} call(s) are used up")

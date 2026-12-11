@@ -356,7 +356,11 @@ def _one_window(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> Any | None:
     a.scope_n = sql_mod.found(ctx.ro, sc, "posters", 0).scope_n
     ids = sql_mod.nearest(ctx.ro, sc, 1) if sc.instants else sql_mod.found(ctx.ro, sc, q["sort"], 1).ids
     if not ids:
-        a.line = [f"No Moment near {q['at']}." if q.get("at") else "No Moments in reach."]
+        a.line = [
+            f"No Moment near {q['at']}." if q.get("at")
+            else "No Moment in the picked part of the stream." if ctx.span is not None
+            else "No Moments in reach."
+        ]  # fmt: skip
         return None
     m = ctx.moments(ids)[0]
     if sc.at_fallback:

@@ -124,6 +124,7 @@ import getpass
 import hashlib
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -2306,6 +2307,24 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     return code
 
 
+# What the page prints for each ask while it runs: the ask, the agent's steps and each model call
+# (which model, ok or timeout, how long). These lines carry codes, counts and times, never chat.
+PAGE_LOGGERS = ("chatbrain.ask", "chatbrain.gateway", "chatbrain.narrator")
+
+
+def _log_model_steps() -> None:
+    """Print the page's ask and model lines to the terminal, once per process."""
+    for name in PAGE_LOGGERS:
+        lg = logging.getLogger(name)
+        if any(getattr(h, "_brainchat_page", False) for h in lg.handlers):
+            continue
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s", "%H:%M:%S"))
+        h._brainchat_page = True  # type: ignore[attr-defined]
+        lg.addHandler(h)
+        lg.setLevel(logging.INFO)
+
+
 def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
     from .page import app as page_app  # FastAPI, Jinja and uvicorn load only for this command
 
@@ -2320,6 +2339,8 @@ def _page(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> 
     else:
         model_name = args.model or narrator.DEFAULT_MODEL
         nr = narrator.Narrator(_ollama_client(), model=model_name)  # asks nothing yet
+    if nr is not None:
+        _log_model_steps()
     show_sug = bool(getattr(args, "show_suggestions", True))
     raw_mode = getattr(args, "ask_mode", "auto")
     if raw_mode == "auto":

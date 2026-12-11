@@ -1160,7 +1160,9 @@ def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> N
         nr.close()
 
 
-def test_a_persons_ask_gives_each_model_but_the_last_8_s_and_batch_keeps_12() -> None:
+def test_a_persons_ask_gives_each_model_but_the_last_20_s_of_60_and_batch_keeps_12() -> None:
+    from chatbrain.ask import agent as agent_mod
+
     slices: list[tuple[str, float]] = []
     inner = _three_model_handler([], {"gpt-6.2-sol": "timeout", "gpt-6.1-sol": "timeout"})
 
@@ -1169,14 +1171,24 @@ def test_a_persons_ask_gives_each_model_but_the_last_8_s_and_batch_keeps_12() ->
             slices.append((json.loads(req.content.decode("utf-8"))["model"], float(req.extensions["timeout"]["read"])))
         return inner(req)
 
+    assert gateway.INTERACTIVE_SLICE_S == 8.0 and agent_mod.AGENT_TIMEOUT_S == 60.0
     nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
     try:
-        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=agent_mod.AGENT_TIMEOUT_S)
         assert [m for m, _ in slices] == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
-        # a hung model holds a waiting person 8 s, not 12; the last try gets what is left
+        # a hung model holds a waiting person 20 s of the run's 60; the last try gets what is left
+        assert slices[0][1] == pytest.approx(20.0, abs=0.05)
+        assert slices[1][1] == pytest.approx(20.0, abs=0.05)
+        assert slices[2][1] > 20.0  # these mocks time out at once
+    finally:
+        nr.close()
+
+    slices.clear()
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        # a 20 s interactive step (a question's translation) still gives each model 8 s
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
         assert slices[0][1] == pytest.approx(gateway.INTERACTIVE_SLICE_S, abs=0.05)
-        assert slices[1][1] == pytest.approx(gateway.INTERACTIVE_SLICE_S, abs=0.05)
-        assert slices[2][1] > gateway.INTERACTIVE_SLICE_S  # these mocks time out at once
     finally:
         nr.close()
 

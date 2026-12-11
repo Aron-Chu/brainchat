@@ -1434,6 +1434,86 @@ def test_no_name_and_no_speaker_label_but_s_n_reaches_the_prompt(world):
         nr.close()
 
 
+RUN_KEYS = {"status", "reason", "why", "error", "provider", "model", "ms", "budget_s", "tools", "context", "cited"}
+
+
+def test_a_game_question_gets_the_stream_title_and_the_reply_says_what_the_run_read(world):
+    # 10 Dec 2026: "what games were played in this moment" had no stream title to go on, and Studio
+    # couldn't show what the model did. The title carries the game a VOD import filed it under.
+    with world.store.lock:
+        world.store.conn.execute(
+            "UPDATE stream_activity SET title = ? WHERE stream_id = ?", ("[Fake Game One] fakechan night", world.new)
+        )
+        world.store.conn.commit()
+
+    def script(msgs):
+        doc = _stretch_doc(msgs)
+        wid = next(r["window_id"] for r in doc["windows"] if "lines" in r)
+        return {"action": "answer", "answer": "Chat cheered while the stream was filed under Fake Game One [1].",
+                "window_ids": [wid], "follow_ups": []}  # fmt: skip
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        part, _inside = _span_around_first_moment(c, world.new)
+        a = _ask_api(c, {"q": "WHAT games were played in this moment", "stream_id": world.new,
+                         "from_s": part[0], "to_s": part[1]})  # fmt: skip
+        doc = _stretch_doc(bodies[0]["messages"])
+        assert doc["stream_title"] == "[Fake Game One] fakechan night"
+        assert "stream_title" in agent_mod.AGENT_SYSTEM and "[Name]" in agent_mod.AGENT_SYSTEM
+        assert a["intent"] == "agent" and "Fake Game One" in a["line"]
+
+        run = a["run"]
+        assert set(run) == RUN_KEYS
+        assert run["status"] == "answered" and run["reason"] is None and run["why"] is None
+        assert run["provider"] == "ModelGateway" and isinstance(run["model"], str) and run["model"]
+        assert run["tools"] == [agent_mod.STRETCH_TOOL] and run["cited"] == 1
+        assert run["budget_s"] == agent_mod.AGENT_TIMEOUT_S == 60.0 and isinstance(run["ms"], int)
+        ctx = run["context"]
+        assert ctx["part"] == "range" and ctx["stream_title"] is True and ctx["model_calls"] == 1
+        assert ctx["windows"] >= 1 and ctx["lines_read"] > 0 and ctx["lines_seen"] >= ctx["lines_read"]
+        assert ctx["chars"] == len(bodies[0]["messages"][2]["content"].split(": ", 1)[1].rsplit("\n", 1)[0])
+        # counts, codes and names only: no chat line, speaker label or window ID crosses in `run`
+        flat = json.dumps(run)
+        assert not re.search(r"\bs\d+:", flat) and not any(w in flat for w in world.windows)
+    finally:
+        nr.close()
+
+
+def test_a_run_that_runs_out_of_time_says_so_and_the_keyword_line_names_the_picked_part(world, monkeypatch):
+    import math
+
+    monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(gateway, "OBSERVED_TIMEOUT_MIN_S", 1.0)
+    calls: list[str] = []
+    nr = _two_model_gateway(lambda _m: {"action": "refuse"}, {"gpt-6.2-sol", "gpt-6.1-sol"}, calls)
+    try:
+        c = _agent_client(world, nr)
+        s = next(s for s in c.get("/api/v1/world").json()["streams"] if s["stream_id"] == world.new)
+        ms = sorted(s["moments"], key=lambda m: m["from_s"])
+        # a part on 10 s edges between two Moments, with none in it
+        gap = next(
+            (math.ceil(a["to_s"] / 10) * 10 + 10, math.floor(b["from_s"] / 10) * 10 - 10)
+            for a, b in zip(ms, ms[1:]) if math.floor(b["from_s"] / 10) * 10 - math.ceil(a["to_s"] / 10) * 10 >= 60
+        )  # fmt: skip
+        a = _ask_api(c, {"q": "WHAT games were played in this moment", "stream_id": world.new,
+                         "from_s": gap[0], "to_s": gap[1]})  # fmt: skip
+        assert calls == ["gpt-6.2-sol"]  # it held the whole budget
+        assert a["intent"] == "moment_detail" and a["ids"] == []
+        assert a["line"] == "No Moment in the picked part of the stream."  # not "No Moments in reach."
+        run = a["run"]
+        assert run["status"] == "fell_back" and run["reason"] == "timeout" and run["error"] == "timeout"
+        assert run["why"] == "No model answered within 2 s"
+        assert run["context"]["part"] == "range" and run["context"]["model_calls"] == 1 and run["cited"] == 0
+    finally:
+        nr.close()
+
+
+def test_a_page_without_a_model_sends_no_run(world):
+    a = _ask_api(pagekit.client(world), {"q": "What happened here?", "stream_id": world.new})
+    assert a["run"] is None
+
+
 # --- Live steps on the page ---------------------------------------------------------------------
 
 

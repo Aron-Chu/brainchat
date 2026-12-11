@@ -30,7 +30,9 @@ labels only; the ask route also returns the written answer, which can quote chat
   Studio can show them live as the page does. A text answer (first mention, count, search) carries
   ``hits``: every time it found, each with its stream, offset and link (``HIT_KEYS``), and what it
   searched (``reach``: which channels, how far back), so Studio reads times, links and what it
-  says it checked from there and never from the sentence.
+  says it checked from there and never from the sentence. With a model asking in agent mode the
+  reply carries ``run`` (``_run``): whether the model answered or the keyword answer stands, why,
+  which provider and model, how long, which tools and how much chat it read, in counts and codes.
 
 Studio is served by this same server (``/studio``), so it shows chat as the page does, under the
 same text expiry (C19): while a Moment's text shows, the world carries up to ``PREVIEW_LINES`` of
@@ -859,6 +861,90 @@ def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | N
     }
 
 
+# A run's reason code in plain words, for Studio's Run panel ({s}: the run's budget, {label}: the model's provider).
+RUN_WHY = {
+    "timeout": "No model answered within {s} s",
+    "busy": "{label} didn't answer in time a moment ago, so it wasn't asked yet",
+    "failed": "The model's reply couldn't be used",
+    "unusable": "The model's reply couldn't be used",
+    "ungrounded": "The model's answer named things the chat it read doesn't show, so it isn't shown",
+    "unreachable": "{label} couldn't be reached",
+    "rate_limited": "Too many questions in a minute; wait a moment",
+    "no_key": "No {label} key is set",
+    "off": "No model is running",
+    "old": "No model is running",
+    "missing": "No model is running",
+    "not_loopback": "No model is running",
+    "stopped": "Stopped before the model answered",
+}
+# What ``ask.agent.run_agent`` counts about a run (its outcome's ``context``) that the reply passes on.
+RUN_CONTEXT_KEYS = (
+    "budget_s", "model_calls", "previous_turns", "tagged_emotes", "lines_seen", "part", "windows",
+    "windows_read", "lines_read", "clip_titles", "emotes", "stream_title", "chars",
+)  # fmt: skip
+RUN_TOOLS_MAX = 12
+
+
+def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
+    """What the model did for one ask, as Studio's Run panel shows it: ``status`` (``working``,
+    ``answered``, ``refused``, ``stopped``, ``fell_back``: the model gave no usable answer, so the
+    keyword answer stands, or ``skipped``: the model wasn't asked), ``reason`` (a code) and ``why``
+    (it in words), the gateway's ``error`` code, ``provider``, ``model``, ``ms``, ``budget_s``,
+    ``tools``, ``context`` (counts of what it read) and how many records it ``cited``. Codes, counts
+    and names only, never chat. None without a model, or for a page that asks in classic mode."""
+    from ..ask import agent as agent_mod
+    from ..ask.answer import ms_of
+    from ..ask.model import WAITING
+
+    nr = page.narrator
+    if nr is None or getattr(page, "ask_mode", "classic") != "agent":
+        return None
+    row = page.store.ask(ask_id, page.now())
+    if row is None:
+        return None
+    notes = json.loads(row["query_json"]).get("notes") or {}
+    m = notes.get("model") or {}
+    ag = notes.get("agent") or {}
+    stage, read, ag_status = m.get("stage"), m.get("read"), ag.get("status")
+    error = ag.get("error") if isinstance(ag.get("error"), str) else None
+    if stage in WAITING:
+        status, reason = "working", None
+    elif ag_status == "ok":
+        status, reason = "answered", None
+    elif ag_status in ("refused", "rate_limited"):
+        status, reason = "refused", ag.get("reason") or ag_status
+    elif read == "stopped":
+        status, reason = "stopped", "stopped"
+    elif ag_status == "fallback":
+        # every model benched after timing out just now: it wasn't asked this time
+        status, reason = "fell_back", "busy" if error == "all_models_cooling_down" else (ag.get("reason") or "failed")
+    elif stage == "done":
+        status, reason = "skipped", read or "off"
+    else:
+        return None
+    entry = providers.hosted(nr)
+    label = entry.label if entry is not None else "The local model"
+    budget = agent_mod.AGENT_TIMEOUT_S
+    why = RUN_WHY[reason].format(s=f"{budget:.0f}", label=label) if reason in RUN_WHY else None
+    ctx = ag.get("context") if isinstance(ag.get("context"), dict) else {}
+    model = ag.get("model") if isinstance(ag.get("model"), str) else None
+    return {
+        "status": status,
+        "reason": reason,
+        "why": why[0].upper() + why[1:] if why else None,
+        "error": error,
+        "provider": entry.label if entry is not None else "Local model",
+        "model": model,
+        "ms": ms_of((notes.get("ms") or {}).get("agent")),
+        "budget_s": budget,
+        "tools": [t for t in ag.get("tools") or [] if isinstance(t, str)][:RUN_TOOLS_MAX],
+        "context": {
+            k: ctx[k] for k in RUN_CONTEXT_KEYS if isinstance(ctx.get(k), (bool, int, float, str))
+        },
+        "cited": len(ag.get("cited") or []),
+    }
+
+
 def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
     """One stored ask, re-run now, as the reply to ``POST /api/v1/ask``."""
     from .. import ask as ask_mod  # here: ``ask`` builds on ``page.app``
@@ -905,6 +991,7 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "suggestions": list(a.suggestions),
         "follow_ups": list(x.agent_follow_ups) if x.agent_follow_ups else [label for label, _toks in a.follow_ups],
         "hits": _hits(a.blocks, q),
+        "run": _run(page, ask_id),
     }
 
 

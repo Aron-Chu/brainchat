@@ -579,6 +579,8 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             "touched": res.touched,
             "follow_ups": res.follow_ups,
             "model": res.model,
+            "tools": res.tools_used,
+            "context": res.context,
         }
         return _Write(
             stored | {"notes": notes}, row["question"], list(res.cited), res.answer, "agent", "agent",
@@ -595,6 +597,8 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             "touched": [],
             "follow_ups": [],
             "model": res.model,
+            "tools": res.tools_used,
+            "context": res.context,
         }
         return _Write(
             stored | {"notes": notes}, row["question"], [], res.answer, f"agent_{res.status}", f"agent:{res.status}"
@@ -606,10 +610,13 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
     notes["agent"] = {
         "status": "fallback",
         "reason": reason,
+        "error": res.gateway_error,  # a code ("timeout", "unreachable", ...), never chat text
         "steps": res.steps,
         "cited": [],
         "touched": [],
         "follow_ups": [],
+        "tools": res.tools_used,
+        "context": res.context,
     }
     return _Write(stored | {"notes": notes}, row["question"], ids0, row["summary"], reason, q0["intent"])
 

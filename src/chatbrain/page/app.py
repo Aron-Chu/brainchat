@@ -2,9 +2,13 @@
 
 FastAPI with Jinja templates, served by uvicorn on ``127.0.0.1:14612`` only (``serve``
 refuses any other host, and the app answers only to the Host names ``127.0.0.1`` and
-``localhost``). It makes no outbound requests: fonts, CSS and JS come from ``static/``. The one
-exception is off by default: with ``CHATBRAIN_ACCOUNTS=1`` the sign-in routes (``account_api``)
-call Twitch, Kick and StreamPulse for the viewer's sign-ins and channel list (``chatbrain.accounts``).
+``localhost``). The classic page loads its fonts, CSS and JS locally from ``static/``.
+The channel-picture worker asks Twitch's public GQL for the pictures of the
+store's channels (``pictures``; ``page --no-pictures`` turns it off), Studio's pages load emote and
+channel pictures from ``studio.IMAGE_HOSTS``, and, off by default, with ``CHATBRAIN_ACCOUNTS=1`` the
+sign-in routes (``account_api``) call Twitch, Kick and StreamPulse for the viewer's sign-ins and
+channel list (``chatbrain.accounts``). With ``--provider modelgateway``, Ask may send the question
+and selected chat to ModelGateway independently of the picture and account settings.
 
 Routes:
 
@@ -1523,7 +1527,7 @@ def create_app(
             return refused(e)
         return Response(status_code=204)
 
-    from . import api as api_mod  # the JSON routes Studio reads (numbers and labels only)
+    from . import api as api_mod  # the JSON routes Studio reads (see api.py for the chat lines they carry)
 
     api_mod.add_routes(app, page)
     from . import studio as studio_mod  # Studio's committed bundle at /studio, reading the routes above

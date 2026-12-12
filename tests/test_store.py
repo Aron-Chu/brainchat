@@ -548,7 +548,7 @@ def test_marker_holds_only_stream_id(tmp_path):
     assert {r[1] for r in s.conn.execute("PRAGMA table_info(imported_streams)")} == {"path", "stream_id", "exported_at"}
     assert {r[1] for r in s.conn.execute("PRAGMA table_info(stream_activity)")} == {
         "stream_id", "channel", "start_at", "end_at", "title", "bin_s", "counts_json", "exported_at",
-        "imported_at", "expires_at", "emotes_json",
+        "imported_at", "expires_at", "emotes_json", "games_json",
     }  # fmt: skip
     # The schema text is in the database file, and P0's ask tests check those bytes for a refused
     # question's words, "started" and "chatter" among them.
@@ -556,7 +556,7 @@ def test_marker_holds_only_stream_id(tmp_path):
     assert "started" not in schema and "chatter" not in schema
     with pytest.raises(sqlite3.IntegrityError), s.conn:
         s.conn.execute(
-            "INSERT INTO stream_activity VALUES ('fs-09', 'fakechan01', 'a', 'b', NULL, 60, '[]', 'c', 'd', 'e', NULL)"
+            "INSERT INTO stream_activity VALUES ('fs-09', 'fakechan01', 'a', 'b', NULL, 60, '[]', 'c', 'd', 'e', NULL, NULL)"
         )
 
 
@@ -708,9 +708,10 @@ def test_schema_step_adds_the_emote_counts_column_to_an_older_store(tmp_path):
         )
     old.close()
     s = Store(path)
-    assert [r[1] for r in s.conn.execute("PRAGMA table_info(stream_activity)")][-1] == "emotes_json"
+    cols = [r[1] for r in s.conn.execute("PRAGMA table_info(stream_activity)")]
+    assert cols[-2:] == ["emotes_json", "games_json"]  # format /5's games come after
     got = s.stream_activity("fs-01", now=S0 + timedelta(days=1))
-    assert got.chatters == (1, 2) and got.emote_people is None
+    assert got.chatters == (1, 2) and got.emote_people is None and got.games is None
     s.close()
     Store(path).close()  # a second open finds the column and changes nothing
     schema = " ".join(r[0] for r in sqlite3.connect(path).execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))

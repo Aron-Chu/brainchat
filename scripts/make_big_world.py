@@ -3,7 +3,8 @@
     uv run python scripts/make_big_world.py C:/path/to/empty-folder
 
 Builds, in that folder only: 57 channels (fakechan01...), about 230 streams, about 3,400
-Moments and about 1,000 stored model answers, with emote counts per 10 s on most streams.
+Moments and about 1,000 stored model answers, with emote counts per 10 s and made-up games
+played on most streams.
 Everything comes from ``chatbrain.fake``: speakers s1..., emote IDs fake-<name>. It never reads
 CHATBRAIN_DATA. Then run the page on it:
 
@@ -20,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from chatbrain import fake, ingest, scheme
-from chatbrain.export_format import EXPORT_FORMAT_V4, Emote, Export, dump_export, iso, parse_export
+from chatbrain.export_format import EXPORT_FORMAT_V5, Emote, Export, dump_export, iso, parse_export
 from chatbrain.store import Store
 
 SEEDS = ((101, 57, 1700, 200), (102, 35, 1700, 100))  # seed, channels, Moments, ordinary windows
@@ -29,7 +30,8 @@ NO_EMOTES_EVERY = 5  # 1 stream in 5 has no emote counts (an older export)
 
 
 def _with_emote_counts(raw: bytes, seed: int) -> bytes:
-    """The export as /4: who used an emote per 10 s and the top emote, made up from the bins."""
+    """The export as /5: who used an emote per 10 s and the top emote, made up from the bins, and
+    the games played (``fake.games``)."""
     ex = parse_export(raw)
     emotes = list(fake._EMOTES.values())
     streams = []
@@ -42,11 +44,13 @@ def _with_emote_counts(raw: bytes, seed: int) -> bytes:
             people.append(n)
             tops.append(r.choice(emotes).id if n else None)
         used = {t for t in tops if t}
+        span_s = int((s.ended_at - s.started_at).total_seconds())
         streams.append(
             replace(s, emote_people=tuple(people), top_emotes=tuple(tops),
-                    emote_names=tuple(Emote(e.id, e.name) for e in emotes if e.id in used))
+                    emote_names=tuple(Emote(e.id, e.name) for e in emotes if e.id in used),
+                    games=fake.games(s.stream_id, span_s))
         )  # fmt: skip
-    return dump_export(Export(format=EXPORT_FORMAT_V4, exported_at=ex.exported_at, source=ex.source,
+    return dump_export(Export(format=EXPORT_FORMAT_V5, exported_at=ex.exported_at, source=ex.source,
                               windows=ex.windows, streams=tuple(streams)))  # fmt: skip
 
 
@@ -63,7 +67,7 @@ def main(folder: Path) -> int:
     truths: dict[str, dict] = {}
     for n, (seed, channels, n_moment, n_ordinary) in enumerate(SEEDS):
         raw = fake.make_export(seed, n_moment, n_ordinary, now, channels=channels)
-        if n == 0:  # the first export carries emote counts, the second is older (none)
+        if n == 0:  # the first export carries emote counts and games, the second is older (none)
             raw = _with_emote_counts(raw, seed)
         truths.update(fake.truth(raw))
         path = folder / f"made-up-{seed}.json"
@@ -88,11 +92,12 @@ def main(folder: Path) -> int:
             "SELECT (SELECT COUNT(DISTINCT channel) FROM windows), (SELECT COUNT(DISTINCT stream_id) FROM windows),"
             " (SELECT COUNT(*) FROM windows WHERE anchor_kind = 'moment'), (SELECT COUNT(*) FROM messages),"
             " (SELECT COUNT(*) FROM stream_activity), (SELECT COUNT(emotes_json) FROM stream_activity),"
+            " (SELECT COUNT(games_json) FROM stream_activity),"
             " (SELECT COUNT(*) FROM suggestions)"
         ).fetchone()
     store.close()
     print("made-up world: {} channels, {} streams, {} Moments, {} lines, {} streams with counts "
-          "({} with emote counts), {} stored answers".format(*row))  # fmt: skip
+          "({} with emote counts, {} with games), {} stored answers".format(*row))  # fmt: skip
     return 0
 
 

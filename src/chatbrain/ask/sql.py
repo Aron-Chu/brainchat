@@ -45,6 +45,8 @@ APPROVED: dict[str, frozenset[str]] = {
          "text_state")  # fmt: skip
     ),
     "features": frozenset(("window_id", "json")),
+    "stream_activity": frozenset(("stream_id", "channel", "expires_at", "games_json", "start_at", "bin_s", "counts_json")),
+    "stream_activity_expired": frozenset(("stream_id",)),
     "labels": frozenset(
         ("id", "window_id", "origin", "labels_version", "answers_json", "not_sure_json", "provenance", "cause_note",
          "created_at")  # fmt: skip
@@ -64,7 +66,7 @@ APPROVED: dict[str, frozenset[str]] = {
 FUNCTIONS = frozenset(
     ("json_extract", "json_type", "json_each", "json", "json_array_length", "->", "->>", "row_number", "coalesce",
      "count", "sum", "max", "min", "total", "avg", "abs", "julianday", "date", "like", "lower", "ifnull", "iif",
-     "nullif", "length", "round", "match", "bm25")  # fmt: skip
+     "nullif", "length", "round", "match", "bm25", "highlight")  # fmt: skip
 )
 PRAGMAS = frozenset(("data_version",))  # FTS5 reads it before each MATCH
 
@@ -288,7 +290,7 @@ def scope(
         t = query.get("time", "last_stream")
         if span is not None:
             stream_id = span[0]
-            time_sql, time_p = "w.stream_id = ? AND w.start_at <= ? AND w.end_at >= ?", [stream_id, iso(span[2]), iso(span[1])]
+            time_sql, time_p = "w.stream_id = ? AND w.start_at < ? AND w.end_at > ?", [stream_id, iso(span[2]), iso(span[1])]
         elif t == "last_stream":
             stream_id = last_stream(ro, channels)
             time_sql, time_p = ("w.stream_id = ?", [stream_id]) if stream_id else ("0", [])
@@ -490,12 +492,16 @@ def search_terms(text: str, *, strict: bool = False) -> list[str]:
 
 
 def _kept_where(
-    channels: Sequence[str], since: datetime | None, stream_id: str | None, until: datetime | None = None
+    channels: Sequence[str], since: datetime | None, stream_id: str | None, until: datetime | None = None,
+    window_id: str | None = None,
 ) -> tuple[str, list[Any]]:
     """Kept lines (``m``) of windows (``w``) whose text is still kept, in ``channels`` (all when
     empty), from ``since``, in ``stream_id``. With ``until`` (a range someone picked) only the lines
     said from ``since`` to ``until`` count, not the rest of a window that crosses either end."""
     where, params = ["w.text_state = 'present'"], []
+    if window_id is not None:
+        where.append("w.window_id = ?")
+        params.append(window_id)
     if channels:
         where.append("w.channel IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(list(channels)))
@@ -508,7 +514,9 @@ def _kept_where(
     if until is not None:
         where.append("w.start_at <= ?")
         params.append(iso(until))
-        where.append("julianday(w.start_at) + m.rel_ms / 86400000.0 BETWEEN julianday(?) AND julianday(?)")
+        # Compare whole milliseconds so an exact edge is stable under Julian-day rounding.
+        where.append("m.rel_ms >= ROUND((julianday(?) - julianday(w.start_at)) * 86400000)"
+                     " AND m.rel_ms < ROUND((julianday(?) - julianday(w.start_at)) * 86400000)")
         params += [iso(since or datetime.min.replace(tzinfo=until.tzinfo)), iso(until)]
     return " AND ".join(where), params
 
@@ -529,23 +537,39 @@ class Mentions:
     hits: list[Hit]  # the earliest first, at most ``MENTION_CAP``
     streams: int  # streams it was said in
     last: Hit | None = None  # the latest line that said it (None when none did)
+    occurrences: int | None = None  # FTS matches, counted only when requested
 
 
 def mentions(
     ro: ReadOnly, phrase: str, now: datetime, *, channels: Sequence[str] = (), since: datetime | None = None,
-    stream_id: str | None = None, until: datetime | None = None,
+    stream_id: str | None = None, until: datetime | None = None, window_id: str | None = None,
+    count_occurrences: bool = False,
 ) -> Mentions:
     """Every kept line holding ``phrase``'s words in order, through the text index, earliest first."""
     match = fts_phrase(phrase)
     if match is None:
         return Mentions(0, [], 0)
-    where, params = _kept_where(channels, since, stream_id, until)
+    where, params = _kept_where(channels, since, stream_id, until, window_id)
     body = (
         " FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN windows w ON w.window_id = m.window_id"
         f" WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"
     )
     bound = [match, iso(now), *params]
-    total, streams = ro.one(f"SELECT COUNT(*), COUNT(DISTINCT w.stream_id){body}", bound) or (0, 0)
+    occurrences = None
+    # FTS5 merges overlapping highlights. For a phrase like "go go" in "go go go",
+    # report matching lines instead of calling the merged span one occurrence.
+    words = _WORD.findall(phrase.casefold())
+    overlaps = any(words[:n] == words[-n:] for n in range(1, len(words)))
+    if count_occurrences and not overlaps:
+        # A one-character prefix per matched span gives the count using the index's own
+        # tokenization. Only counts and stream IDs are materialized, never highlighted text.
+        total, streams, occurrences = ro.one(
+            "WITH counts AS MATERIALIZED (SELECT w.stream_id AS sid,"
+            f" length(highlight(messages_fts, 0, '+', '')) - length(m.text) AS uses{body})"
+            " SELECT COUNT(*), COUNT(DISTINCT sid), COALESCE(SUM(uses), 0) FROM counts", bound,
+        )
+    else:
+        total, streams = ro.one(f"SELECT COUNT(*), COUNT(DISTINCT w.stream_id){body}", bound) or (0, 0)
     rows = ro.rows(
         f"SELECT m.window_id, w.stream_id, w.channel, w.start_at, m.rel_ms{body}"
         " ORDER BY julianday(w.start_at) + m.rel_ms / 86400000.0, m.id",
@@ -564,7 +588,7 @@ def mentions(
         if row:
             wid, sid, ch, st, rel = row[0]
             last = Hit(wid, sid, ch, parse_dt(st, "start_at") + timedelta(milliseconds=rel))
-    return Mentions(int(total or 0), hits, int(streams or 0), last)
+    return Mentions(int(total or 0), hits, int(streams or 0), last, occurrences)
 
 
 def text_match(intent: str, phrase: str) -> str | None:
@@ -603,28 +627,30 @@ class Match:
 def search(
     ro: ReadOnly, terms: Sequence[str], now: datetime, limit: int, *, channels: Sequence[str] = (),
     since: datetime | None = None, stream_id: str | None = None, until: datetime | None = None,
+    window_id: str | None = None,
 ) -> list[Match]:
     """The windows of kept chat that best match ``terms``, best first: each window's lines that hold
     a term, scored by BM25 (rare words weigh more) and summed, so a stretch where many lines said it
     beats one stray line; lines holding every term (in any order) count again."""
     if not terms:
         return []
-    where, params = _kept_where(channels, since, stream_id, until)
+    where, params = _kept_where(channels, since, stream_id, until, window_id)
     any_q = " OR ".join(f'"{t}"' for t in terms)
     all_q = " AND ".join(f'"{t}"' for t in terms)
     kept = f"JOIN windows w ON w.window_id = m.window_id WHERE messages_fts MATCH ? AND w.text_expires_at > ? AND {where}"
     rows = ro.rows(
-        "WITH hits AS MATERIALIZED (SELECT m.window_id, -bm25(messages_fts) AS s FROM messages_fts"
+        "WITH hits AS MATERIALIZED (SELECT m.window_id, m.rel_ms, -bm25(messages_fts) AS s FROM messages_fts"
         f" JOIN messages m ON m.id = messages_fts.rowid {kept}),"
         " every AS MATERIALIZED (SELECT m.window_id, COUNT(*) AS n FROM messages_fts"
         f" JOIN messages m ON m.id = messages_fts.rowid {kept} GROUP BY m.window_id)"
-        " SELECT w.window_id, w.stream_id, w.channel, w.anchor_at, SUM(h.s) + COALESCE(MAX(e.n), 0) * ? AS score,"
+        " SELECT w.window_id, w.stream_id, w.channel, w.start_at, MIN(h.rel_ms), SUM(h.s) + COALESCE(MAX(e.n), 0) * ? AS score,"
         " COUNT(*), COALESCE(MAX(e.n), 0)"
         " FROM hits h JOIN windows w ON w.window_id = h.window_id LEFT JOIN every e ON e.window_id = h.window_id"
         " GROUP BY w.window_id ORDER BY score DESC, w.anchor_at LIMIT ?",
         [any_q, iso(now), *params, all_q, iso(now), *params, float(len(terms)), int(limit)],
     )
-    return [Match(wid, sid, ch, parse_dt(at, "anchor_at"), float(sc), int(n), int(e)) for wid, sid, ch, at, sc, n, e in rows]
+    return [Match(wid, sid, ch, parse_dt(start, "start_at") + timedelta(milliseconds=rel), float(sc), int(n), int(e))
+            for wid, sid, ch, start, rel, sc, n, e in rows]
 
 
 # --- one template per intent -------------------------------------------------------------------

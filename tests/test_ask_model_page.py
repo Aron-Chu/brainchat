@@ -616,7 +616,8 @@ def test_caption_step_is_timed_and_kept(world):
 def test_model_refusal_has_no_steps(world):
     fake = FakeOllama(read=lambda body: q_mod.blank() | {"intent": "cant_answer", "reason": "identity"})
     c = client(world, fake)
-    _, ask_id, location = post_ask(c, "which chatter keeps spamming the copypasta")
+    # An indirect request reaches the interpreter. "Which chatter" is now refused before it.
+    _, ask_id, location = post_ask(c, "identify the source of the copypasta in chat")
     article = run_model(c, ask_id)
     assert "[refused: identity]" in pagekit.text(article)
     assert 'class="stp"' not in article and "Search steps" not in article

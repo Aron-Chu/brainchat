@@ -33,7 +33,7 @@ it never answers a nearby question instead.
 
 ModelGateway is used only when the server was started with ``--provider modelgateway``; then the ask
 runs the page's agent exactly as ``page --provider modelgateway`` does, and its sentence goes
-through the guard. By default no model is attached and nothing leaves the PC.
+through the guard. By default no model runs. The calling app receives the tool reply.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ _ABOUT_STREAMER = re.compile(
     r"\b(?:streamer|broadcaster|caster)\b[^.?!]*\b(?:do|does|did|doing)\b",
     re.IGNORECASE,
 )
-NO_LINES = "BrainChat doesn't share what chat wrote through this connector, only its own answers."
+NO_LINES = "BrainChat doesn't share chat lines here, but brainchat_find can locate a phrase you supply."
 NOT_CHAT = "BrainChat reads chat, not the stream, so it can't say what the streamer did."
 TEXT_ONE_STREAM = (
     "BrainChat looks for what chat said in a channel's whole kept chat or its newest stream, not in an"
@@ -254,8 +254,9 @@ def _places(page: app_mod.Page, ids: list[str]) -> list[dict[str, Any]]:
 
 
 def _hits(a: Any) -> dict[str, Any] | None:
-    """A text answer's ``hits`` block (first mention, how many times, search), else None."""
-    return next((b for b in a.blocks if b.get("kind") == "hits"), None)
+    """A text answer's ``hits`` block (first mention, how many times, search), else None: a recap's
+    (what someone missed) is of Moments, whose places come from the answer's IDs."""
+    return next((b for b in a.blocks if b.get("kind") == "hits" and b.get("asked") != "recap"), None)
 
 
 def _hit_places(page: app_mod.Page, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -401,9 +402,12 @@ def _read(
 
 def ask(env: Env, args: AskArgs) -> dict[str, Any]:
     from chatbrain import ask as ask_mod
+    from chatbrain.ask import games, keywords
 
-    if _WANTS_LINES.search(args.question):
+    if _WANTS_LINES.search(args.question) or keywords.asks_for_chat_words(args.question):
         return _refusal("chat_lines_not_shared", NO_LINES)
+    if games.is_game_question(args.question):
+        return _refusal("not_chat", "Game information is only available in Studio.")
     if _ABOUT_STREAMER.search(args.question):
         return _refusal("not_chat", NOT_CHAT)
     page = page_of(env)

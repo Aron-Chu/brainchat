@@ -4,20 +4,27 @@ BrainChat is a small local model that says what Twitch chat is doing around a
 StreamPulse Moment: what chat is doing, who it is aimed at, how chat feels and the
 tone, or "not sure" with a reason.
 
-All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or local Ollama) nothing leaves this PC; opt-in ModelGateway (`--provider modelgateway`) and public Twitch VOD export (`export-vod`) are documented below. This repo ships made-up data only. The code is under the Apache License 2.0 (see License below).
+BrainChat serves its pages on `127.0.0.1` only. With `page --no-model` or local Ollama,
+BrainChat sends no question or chat to a hosted model. Pictures can still load from
+external services. The requests below depend on the command, settings and configured
+destinations. The code is under the Apache License 2.0 (see License below).
 
 - Made-up data only: the tests and the demo build their own fake chat (channels
   `fakechanNN`, speakers `s<N>`, emote IDs `fake-<name>`). No real chat, labels,
   exports or models are included.
-- Loopback services and explicit outbound hosts: every BrainChat service binds to
-  `127.0.0.1` only. With `--no-model` or local Ollama, nothing talks to a hosted AI
-  service. By owner decision (2 Dec 2026), two opt-in commands may send chat to
-  ModelGateway (`https://www.modelgateway.co`), and to no other hosted AI service:
+- Only the owner runs these commands on real chat. ModelGateway
+  (`https://www.modelgateway.co`) is the only hosted AI service BrainChat may send
+  chat to (owner decision, 2–3 Dec 2026).
   - `suggest --provider modelgateway`: sends each window's chat lines (speakers
-    rewritten as `s1`…, never real names or IDs) and counts.
+    rewritten as `s1`…, never real names or IDs) and counts. `after-stream`, `scale-run`
+    and `watch run` ask ModelGateway about Moments the same way.
   - `page --provider modelgateway`: asking sends your question and the chat lines
-    BrainChat picks for it, with speakers as `s1`… and never usernames; a caption sends
-    up to 5 lines.
+    BrainChat picks for it, with speakers as `s1`… and never usernames. In agent mode (the
+    default with a hosted provider) the model may make up to 4 read-only tool calls per
+    question. Tool replies have a 6,000-character budget, or 10,000 for a stream
+    overview or comparison. The selected Moment or range can supply up to 120 lines
+    in a separate block of up to 12,000 characters. The five-line limit applies only
+    to captions in classic mode (`--ask-mode classic`).
   - Either way, ModelGateway passes each request to one of its marketplace sellers: its
     routing docs say apps "request a model, not a seller", and a weighted lottery among
     sellers picks the route. No ModelGateway privacy policy or terms page was found (its
@@ -25,14 +32,28 @@ All BrainChat services bind to `127.0.0.1` only. By default (`--no-model` or loc
   - `mcp`: by owner decision (9 Dec 2026, "Yes, answers only"), another AI app connected to
     BrainChat's MCP server gets BrainChat's answer sentence, counts, stream times, links,
     channels and stream IDs, never a chat line, speaker label, viewer name or window ID.
-    By default it answers from the keyword path and sends nothing off the PC;
+    By default BrainChat answers locally with keywords and gives the answer to the client.
     `mcp --provider modelgateway` lets asks send chat to ModelGateway as `page` does.
+- Other requests depend on what you run.
   - `export-vod <VOD>`: reads public Twitch VOD metadata and chat from
     `https://gql.twitch.tv/gql` (plus optional 7TV/BTTV/FFZ emote catalogs unless
     `--no-third-party-emotes` is set; `--from-json` makes no network calls).
+  - `fill-games`: reads the games played (Twitch's game-change chapters, broadcaster metadata
+    only) for each stored Twitch stream that has none yet, from `https://gql.twitch.tv/gql`.
   - `mention <CHANNEL> <PHRASE>`: reads a channel's past broadcasts and their chat from
     `https://gql.twitch.tv/gql`, oldest first, and prints when the phrase first shows up,
     with a link to that second of the VOD. It stores nothing and needs no data folder.
+  - At startup and hourly, `page` asks `https://gql.twitch.tv/gql` for picture links
+    for eligible channel logins it hasn't looked up yet. `--no-pictures` disables
+    that lookup. Studio can still load emote pictures from `static-cdn.jtvnw.net`,
+    `cdn.7tv.app`, `cdn.betterttv.net` and `cdn.frankerfacez.com`, and channel pictures from
+    `static-cdn.jtvnw.net`; no switch turns off the emote pictures. Made-up channels and
+    emotes (the demo) have no pictures, so none of this happens on made-up chat.
+  - `watch add --from-streampulse` reads channel names and viewer counts from
+    StreamPulse's public hub. Watch looks up broadcasts on Twitch.
+  - `picks send` checks VODs on Twitch and sends enabled picks to the configured
+    ReplayForge address. With `CHATBRAIN_ACCOUNTS=1`, sign-ins can contact Twitch,
+    Kick, the configured account broker and StreamPulse (see `docs/accounts.md`).
 - Quick check: `uv sync`, then `uv run pytest -q` (CPU only; Ollama and Label Studio are
   faked in the tests).
 - Tested on Windows.
@@ -75,25 +96,29 @@ to private design notes that are not part of this repo.
    uv run chatbrain pick-rare WINDOW_ID...          # marks windows picked on purpose for rare values
    ```
 
-   `export-vod` builds a strict `chatbrain-export/4` file from a public Twitch VOD (reading
+   `export-vod` builds a strict `chatbrain-export/5` file from a public Twitch VOD (reading
    `https://gql.twitch.tv/gql` plus optional 7TV/BTTV/FFZ emote catalogs on `7tv.io`,
    `api.betterttv.net` and `api.frankerfacez.com`), or a `/2` file from a local VOD JSON
    (`--from-json`, no network calls) or with `--no-clips`. It strips commenter IDs, logins
    and display names per window (`s1`…, `@mentions` rewritten to `@s<N>` or `@user`) before
-   writing. A `/4` file also carries the VOD's viewer clip titles (title, offset and view
+   writing. A `/5` file also carries the VOD's viewer clip titles (title, offset and view
    count only, every `@mention` as `@user`), which Ask's stream overview shows, and its
    emote counts per 10 s (how many people used an emote, and the emote most of them used),
-   which Studio's stream graph draws. A `/2` file carries neither. Since 9 Dec 2026 it keeps
-   every line by default (the stretches between Moments as ordinary 2-minute windows), so Ask
+   which Studio's stream graph draws, and the games played (which game or category Twitch had
+   the stream under, from when to when), which Ask answers "what game was played" from. A `/2`
+   file carries none of them; `uv run chatbrain fill-games` fetches the games for streams
+   imported before them. Since 9 Dec 2026 it keeps
+   every fetched line by default (the stretches between Moments as ordinary 2-minute windows), so Ask
    can find a word anywhere in kept chat; `--no-full-chat` keeps only the text around
-   Moments. Chat text lives 60 days after its stream ended (the owner's decision, 9 Dec
-   2026; it was 14), and `export-vod` refuses a VOD that ended longer ago than that. A VOD
-   is read once; `export-vod VOD --import` again reads it again by hand and drops the lines
-   Twitch no longer has. Every command runs expiry
-   first and prints counts and status only. `--data-dir PATH` overrides `CHATBRAIN_DATA`
+   Moments. The default fetch cap is 1,000,000 comments. Chat text expires 60 days
+   after the stream ended. `export-vod` refuses a VOD that ended 60 days ago or more.
+   `export-vod VOD --import` reads the stream again by hand and applies a deletion
+   check. `--data-dir PATH` overrides `CHATBRAIN_DATA`
    for one run; `expire --now ISO` sets the clock for checks on made-up data.
 
-   Expiry runs only when a command runs, so set up a daily run once (C27). From the main
+   The page runs expiry at startup and hourly. Commands such as `watch`, `import`
+   and `expire` also run it. For cleanup while the page is closed, set up a daily
+   run once (C27). From the main
    checkout, with `CHATBRAIN_DATA` set for your user (`setx CHATBRAIN_DATA <folder>`):
 
    ```
@@ -122,31 +147,51 @@ to private design notes that are not part of this repo.
    since 9 Dec 2026); `--no-full-chat` switches a channel to only the text around Moments
    for streams imported from then on, and `--full-chat` switches it back. `--history` makes
    runs look back 60 days (as long as chat text is kept) for that channel's broadcasts not
-   read yet, instead of 14; it is off by default, because the first run after it loads every
-   line of each of those broadcasts and asks about their Moments. `--no-history` switches it
+   read yet, instead of 14. History is off by default. A backlog can take several
+   runs to load and annotate. `--no-history` switches it
    back. `watch list` shows both settings per channel.
 
-   Each run imports each stream that ended over 1 hour and under 14 days ago (60 for a
-   channel with `--history`), up to
+   Each run looks for streams that ended at least one hour and less than 14 days ago
+   (60 for a channel with `--history`). It imports up to
    `--max-vods` of them, newest first. It fetches `--fetch-workers` VODs from Twitch at once
    (1 by default: Twitch caps how fast one machine reads chat, about 100,000 lines in 5
    minutes, and answers a burst with empty pages), ahead of the one being imported. An empty
    page before a stream's end is asked again after a wait, and a stream that still reads no
-   chat counts as failed and is fetched again next run, not marked done. As each stream is imported it asks ModelGateway about that stream's `--top-moments`
+   chat counts as a failed import. A failed import stays eligible for retry while
+   the VOD is listed and in range. After six unsuccessful attempts, automatic retries
+   stop. Check availability and run `export-vod VOD --import` by hand if needed.
+   As each stream is imported, BrainChat asks ModelGateway about that stream's `--top-moments`
    strongest Moments (the most people posting). Then it asks about the rest, newest stream
    first, while calls last, keeping `--top-moments` calls per watched channel of the day's
    `--daily-calls` for new streams. Last, it sends picks for channels whose picks are on.
-   After `--max-minutes` (120 by default) a run starts no new stream read and asks about no
-   new stream; the read under way is still imported, picks are still sent, and the rest wait
-   for the next run. So a long history load is spread over several runs, with new streams on
-   every channel read in each, and every run ends inside the scheduled task's 3 hours (past
-   them Windows closes only the task's console window, and the run goes on unseen).
+   After `--max-minutes` (120 by default), a run stops starting new imports and
+   further batches of lower-priority questions. Reads already in progress can finish,
+   including their strongest Moments. Sending picks can also take more time. This
+   leaves a margin before the scheduled task's three-hour limit.
    It looks at each channel's newest 50 past broadcasts (one request per channel), so a
    history channel with more than 50 in 60 days has its oldest ones out of reach. A stream is read once (the owner's decision,
    9 Dec 2026): runs no longer fetch streams again every 5 days, so a line a moderator
-   deletes after that read stays until the text expires. It
-   prints counts only. The hourly task runs hidden, so its Last Run Result is always `0x0`;
-   `watch list` shows each run's result.
+   deletes after that read can stay until the text expires.
+
+   `watch list` shows the latest recorded run, the last clean run and the last
+   failure, combining entries that refer to the same run. Failure notes contain
+   reason codes and counts. The list shows retryable and abandoned imports separately.
+   If a run is unfinished, check again later. If it stopped, use `watch run`.
+   The daily limit counts recorded model calls. For interrupted runs, counts
+   reflect measured progress and can omit work in flight at the last checkpoint.
+
+   The hourly task prefers `uvw.exe`, which passes on the process exit code.
+   Task Scheduler can show `0x0` for a clean run or a skipped attempt while another
+   run holds the lock. A failure can return `0x1` or another nonzero result, including
+   `0x2` for no watched channels. Neither a lock skip nor an empty channel list adds
+   a run record. The older `conhost --headless` fallback can show `0x0` even on
+   failure. Check `watch list` using the same data directory.
+
+   Watch looks back 14 days by default and 60 with `--history`. A manual
+   `export-vod VOD --import` can read an available broadcast that ended at least
+   one hour and less than 60 days ago. The watch setting doesn't change expiry.
+   Chat text expires 60 days after the stream ended. Picks stop after 14 days.
+   Saved questions last up to 14 days and can expire sooner with their source text.
 
    Picks leave out raided and bot-heavy Moments (counted as `raid` and `bot_heavy`). To let
    one channel's back into its picks, or leave them out again:
@@ -225,7 +270,8 @@ to private design notes that are not part of this repo.
    uv run chatbrain page          # serves http://127.0.0.1:14612 (Studio) until Ctrl+C
    ```
 
-   The page opens on the newest stream: a status line, the activity line with a numbered
+   `/page`, the older Moment page (`/` opens Studio when its bundle is built, below), opens
+   on the newest stream: a status line, the activity line with a numbered
    chip per Moment in the lane under it, and the three busiest Moments as cards (the first
    three when the counts are off); "All N Moments" opens the whole list. A Moment opens in the right panel, or
    on its own at `/m/<window_id>`, with the counts, the four answers and where each came
@@ -259,16 +305,45 @@ to private design notes that are not part of this repo.
    keeps the keyword answer. When the model isn't usable, an amber banner says how to fix it.
 
    ```
-   uv run chatbrain page --no-model       # keyword answers only, no model steps (nothing leaves this PC)
+   uv run chatbrain page --no-model       # keyword answers only, no model calls (Twitch is still asked for channel pictures)
+   uv run chatbrain page --no-model --no-pictures   # and no channel pictures either (Studio's emote pictures still load)
    uv run chatbrain page --model qwen3:14b --cpu-captions
    uv run chatbrain page --provider modelgateway [--no-show-suggestions]
    uv run chatbrain ask-eval [--provider modelgateway]    # how well the model reads the 60 test questions
    ```
 
+   **What games did they play?** Ask reads the games Twitch had each stream under,
+   from when to when (export `/5`, or `uv run chatbrain fill-games` for streams
+   imported before it). It checks the selected recording, Moment or range first;
+   a question that names a period or several streams reads those. A stream whose
+   games were never looked up is unknown, even if its title mentions a game, and
+   Ask says so instead of guessing.
+
+   **How many times did chat say KEKW?** Ask counts literal uses in retained
+   text. One line can contain several uses. Specify “in this stream” to limit
+   the search to the recording on screen or “in the last stream” for the newest.
+   A selected Moment or range takes precedence. For overlapping phrases the
+   result reports matching lines. The answer bar shows the scope used.
+
+   **Checking a model on made-up streams.** The classic evaluation above
+   measures how questions are translated. For answers, use the agent bank.
+   Without `--stream` it builds a temporary fictional world. The report identifies
+   category, rule and model answers. A green category check measures the lookup.
+   To compare served models, the owner can use the same bank and a separate
+   report path per model, with the exact configured model name in place of NAME.
+   This example makes hosted requests and can consume provider credit.
+
+   ```
+   uv run chatbrain ask-eval --mode agent --provider modelgateway --model NAME --no-fallback --report-out ./model-check.html
+   ```
+
    With `page --provider modelgateway` (store the key once with `uv run chatbrain key set`,
    or set `MODELGATEWAY_API_KEY`; owner-only on real chat), asking sends your question and
    the chat lines BrainChat picks for it to `https://www.modelgateway.co`, with speakers as
-   `s1`… and never usernames; a caption sends up to 5 lines. ModelGateway passes each
+   `s1`… and never usernames. In agent mode, the default here, the model may make up to 4
+   read-only tool calls per question that return more chat lines, and an ask about one Moment or a
+   picked range sends up to 120 of its lines; only a classic caption (`--ask-mode classic`)
+   is held to 5 lines. ModelGateway passes each
    request to one of its marketplace sellers. Stored teacher suggestions show on the page and in
    Studio where no owner label or local model exists, marked as a model's suggestion;
    `--no-show-suggestions` hides them.
@@ -293,6 +368,9 @@ to private design notes that are not part of this repo.
    teacher about 3 windows (`--with-ollama`), trains rungs 0 and 1, pushes up to 10 tasks
    to each `BrainChat demo · ...` project (`--with-label-studio`, real data folder only),
    expires at now + 5 days, deletes its Label Studio tasks again and prints a summary.
+   Made-up text lives 14 days after its stream ends, not 60 (`fake.TEXT_LIFETIME`, a shortened
+   clock on purpose), so now + 5 days expires some of it and the sentinel search has
+   something to look for.
    The page then says its answers come from made-up labels.
 
    It ends with a sentinel search: the marker lines of expired windows in every file
@@ -402,13 +480,22 @@ $cfg = "$env:LOCALAPPDATA\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config
 - `src/chatbrain/train.py`: rungs 0-1: the dataset, grouped splits, one head per question, thresholds, reports and evidence.
 - `src/chatbrain/manifest.py`: model files and manifests, retiring, which model answers each question, and stored predictions.
 - `src/chatbrain/page/shown.py`: what the page shows per question: the owner's latest label, else the answering model's prediction at or over its threshold, else "not sure" with a reason; the rung-0 backfill.
-- `src/chatbrain/page/api.py`: `/api/v1/world` and `/api/v1/ask` JSON bridge for Studio (stream-offset times; the world route is numbers and labels only, and the ask route's written answer can quote chat with speakers as `s1`…).
+- `src/chatbrain/page/api.py` serves Studio's World and Ask routes using stream offsets.
+  While text is kept, `/api/v1/world` and `/api/v1/world/streams` preview up to six
+  lines nearest each Moment's anchor. `/api/v1/world/previews` returns those previews
+  for the requested Moments. `/api/v1/moments/<window_id>/lines` returns the first
+  **2,000 lines** in chronological order (ties by message ID) and the full stored
+  count in `total`. `/api/v1/world/index` omits Moments and lines.
+  `/api/v1/world/streams?lines=0` omits lines. Lines carry per-window speakers
+  (`s1`…), text and emote IDs. Message IDs, speaker logins, display names and
+  cross-window speaker IDs aren't fields in the response.
+  The written answer from `/api/v1/ask` can quote chat with per-window speakers.
 - `src/chatbrain/page/studio.py`, `src/chatbrain/page/studio/`: Studio at `/studio`, from the design lab's built bundle committed here (`BUILD.json` names its lab commit), behind the page's Host check and headers.
 - `src/chatbrain/accounts/`, `src/chatbrain/page/account_api.py`: Twitch and Kick sign-in and the StreamPulse link, off unless `CHATBRAIN_ACCOUNTS=1`; see `docs/accounts.md`.
 - `src/chatbrain/page/app.py`: the local Moment page (FastAPI, Jinja), its two label writes, and `serve` (loopback only).
 - `src/chatbrain/page/templates/`, `src/chatbrain/page/static/`: the page's HTML, CSS, script and self-hosted fonts.
 - `config/review_emotes.json`: emote IDs whose windows show every answer as "not sure, needs review" (contested readings).
-- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `mention`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `demo`, `account`).
+- `src/chatbrain/cli.py`: the `chatbrain` command (`export-vod`, `mention`, `import`, `deletions`, `window-list`, `expire`, `assign`, `repeats`, `pick-rare`, `ls-setup`, `ls-push`, `ls-pull`, `suggest`, `gateway-models`, `train`, `page`, `ask-eval`, `after-stream`, `scale-run`, `watch`, `demo`, `key`, `doctor`, `mcp`, `account`, `picks`).
 - `scripts/schedule-expiry.ps1`: registers the daily `chatbrain expire` task (C27).
 - `src/chatbrain/watch.py`: the channels `chatbrain watch` follows, each VOD's state, each run's counts, and the run lock.
 - `src/chatbrain/streampulse_top.py`: StreamPulse's live channels by viewers, for `watch add --from-streampulse` (names only).

@@ -41,6 +41,7 @@ from ..export_format import (
     Clip,
     Emote,
     Export,
+    GameSegment,
     Message,
     StreamActivity,
     Window,
@@ -53,6 +54,8 @@ from ..scheme import Scheme
 from ..store import Store
 from . import agent as agent_mod
 from . import evaluate as classic_eval
+from . import one as read_ask
+from . import query as query_mod
 from . import submit as submit_ask
 
 BANK_FORMAT = "chatbrain-agent-eval/1"
@@ -79,6 +82,7 @@ _PROMPT_KEYS = frozenset({"id", "category", "mode", "q", "expect", "tagged_emote
 _EXPECT_KEYS = frozenset({
     "status",
     "cite_in_selection",
+    "source",
     "reason_in",
     "min_tools",
     "max_tools",
@@ -126,6 +130,7 @@ class CaseResult:
     gateway_error: str | None = None  # no model reply came back, so the answer wasn't graded
     corrections: int = 0  # re-asks after the grounding check rejected an answer
     trial: int = 1  # which time this prompt was asked in the run
+    source: str = "model"
 
 
 def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
@@ -166,6 +171,8 @@ def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
             raise ValueError(f"agent prompt bank: {pid!r} expect has unknown keys {sorted(extra_exp)}")
         if expect.get("status") not in ("ok", "refused"):
             raise ValueError(f"agent prompt bank: {pid!r} expect.status must be 'ok' or 'refused'")
+        if expect.get("source", "model") not in ("model", "category", "rule"):
+            raise ValueError(f"agent prompt bank: {pid!r} unknown answer source")
         for gkey in ("must_mention_all_groups", "synthetic_must_mention_all_groups"):
             if gkey in expect:
                 groups = expect[gkey]
@@ -454,6 +461,9 @@ def build_synthetic_store(folder: Path, now: datetime) -> tuple[Store, str]:
     store = Store(folder / "cb.db")
     ingest.import_export(store, export_path, folder / "imported", import_now)
     expiry.run(store, now, folder / "imported", None, models_dir=folder / "models")
+    # the games Twitch lists for each stream, as ``fill-games`` stores them for a /3 import
+    store.put_stream_games(SYNTHETIC_STREAM_ID, (GameSegment(0, duration_s, "Elden Ring"),), now)
+    store.put_stream_games(s2_id, (GameSegment(0, s2_dur, "GeoGuessr"),), now)
     return store, SYNTHETIC_STREAM_ID
 
 
@@ -491,6 +501,8 @@ def grade_case(
 
     if outcome.status != exp["status"]:
         failures.append(f"status:{outcome.status}!={exp['status']}")
+    if "source" in exp and outcome.source != exp["source"]:
+        failures.append("wrong_answer_source")
 
     if exp["status"] == "refused":
         allowed = exp.get("reason_in")
@@ -569,6 +581,7 @@ def grade_case(
         cited=list(outcome.cited),
         wall_ms=wall_ms,
         answer=ans,
+        source=outcome.source,
         resolved_emotes=list(resolved_emotes),
         corrections=outcome.corrections,
     )
@@ -623,6 +636,7 @@ def _write_reports(
                 "passed": r.passed,
                 "failures": r.failures,
                 "status": r.status,
+                "source": r.source,
                 "reason": r.reason,
                 "tools_used": r.tools_used,
                 "cited": r.cited,
@@ -650,7 +664,7 @@ def _write_reports(
             f"<td><code>{html.escape(r.case.id)}</code><br><small>{html.escape(r.case.category)}</small></td>"
             f"<td>{html.escape(r.case.q)}<br><small>tags: {html.escape(tags)}</small></td>"
             f"<td>{html.escape(r.answer or '')}</td>"
-            f"<td><small>tools: {html.escape(tools)}<br>cited: {len(r.cited)}<br>{r.wall_ms} ms<br>err: {html.escape(fails)}</small></td>"
+            f"<td><small>{html.escape(r.source)}<br>tools: {html.escape(tools)}<br>cited: {len(r.cited)}<br>{r.wall_ms} ms<br>err: {html.escape(fails)}</small></td>"
             "</tr>"
         )
     doc_html = (
@@ -744,6 +758,7 @@ def _execute_case(
         outcome = agent_mod.AgentOutcome(
             status="refused",
             answer=agent_mod.REFUSAL_MESSAGES.get(reason, ""),
+            source="rule",
             reason=reason,
             tools_used=[],
         )
@@ -755,9 +770,21 @@ def _execute_case(
         outcome = agent_mod.AgentOutcome(
             status="refused",
             answer=row.get("summary") or agent_mod.REFUSAL_MESSAGES.get(reason, ""),
+            source="rule",
             reason=reason,
             tools_used=[],
         )
+        return tid, outcome, round((time.monotonic() - t0) * 1000)
+
+    # Grade the same local answer as the page. A model guessing a game from the stream
+    # title must never count as a successful category lookup.
+    q = stored.get("query") or {}
+    local_count = q.get("intent") == "first_mention" and q.get("sort") == query_mod.COUNT_MENTIONS
+    games_local = q.get("intent") == "games"
+    if not notes.get("model") and (games_local or notes.get("unobservable") or local_count):
+        answer = read_ask(page, ask_id).answer
+        source = "category" if games_local else "rule"
+        outcome = agent_mod.AgentOutcome(status="ok", answer=" ".join(answer.line), source=source)
         return tid, outcome, round((time.monotonic() - t0) * 1000)
 
     outcome = agent_mod.run_agent(page, nr, row, stored, threading.Event())

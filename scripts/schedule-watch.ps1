@@ -3,14 +3,19 @@
 Registers a Windows Task Scheduler job that runs `uv run chatbrain watch run` from this repo every hour.
 
 .DESCRIPTION
-Each run follows the channels in `chatbrain watch list`. It fetches again each stream last
-checked over 5 days ago, imports each newly ended stream, asks ModelGateway about its Moments,
-and sends picks for channels whose picks are on (`chatbrain picks channel <channel> on`) when
-CHATBRAIN_REPLAYFORGE_API is set. It prints counts only, and writes no log.
-`uv run chatbrain watch list` shows what each run did (give it the same --data-dir as -DataDir).
+Each run follows the channels in `chatbrain watch list`. It looks for unread streams that ended at least
+one hour and less than 14 days ago (60 for a channel with history on), imports the newest ones
+within its limits, asks ModelGateway about their Moments, and sends picks for channels
+whose picks are on (`chatbrain picks channel <channel> on`) when CHATBRAIN_REPLAYFORGE_API is set.
+It prints counts and status. `uv run chatbrain watch list` starts with how the last
+run went, the last clean run and the last failure with its reason (give it the same --data-dir as
+-DataDir).
 
-The job runs hidden (conhost --headless), so it pops up no window, but its Last Run Result in
-Task Scheduler is always 0x0. Read `watch list` instead.
+The job runs hidden, so it pops up no window. It starts uvw.exe, the windowless uv that sits
+beside uv.exe, which passes on watch run's exit code. Task Scheduler can show 0x0 for a clean run
+or a lock skip. Failures return nonzero, including 0x2 for no watched channels. A lock skip and
+an empty channel list add no run row. With an older uv that has no uvw.exe the task falls back to
+conhost --headless, which can show 0x0 on failure. Check `watch list` in the same data directory.
 
 The job sees only your stored environment, not this window's $env: values. That means:
 CHATBRAIN_DATA, or -DataDir; CHATBRAIN_REPLAYFORGE_API for picks (setx); and the ModelGateway key
@@ -71,15 +76,24 @@ $rf = [Environment]::GetEnvironmentVariable('CHATBRAIN_REPLAYFORGE_API', 'User')
 if (-not $rf) { $rf = [Environment]::GetEnvironmentVariable('CHATBRAIN_REPLAYFORGE_API', 'Machine') }
 
 $uv = (Get-Command uv -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
-$argLine = "--headless `"$uv`" " + ($runArgs -join ' ')
+$uvw = Join-Path (Split-Path -Parent $uv) 'uvw.exe'
+if (Test-Path -LiteralPath $uvw) {
+    # No window, and the run's exit code becomes the task's Last Run Result.
+    $exe = $uvw
+    $argLine = $runArgs -join ' '
+    $result = 'Last Run Result is 0x0 for a clean run or lock skip, nonzero on failure (0x2 for no watched channels)'
+} else {
+    # The console host can lose the command's exit code.
+    $exe = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $argLine = "--headless `"$uv`" " + ($runArgs -join ' ')
+    $result = 'this uv has no uvw.exe. Last Run Result can show 0x0 on failure. Check watch list'
+}
 
-$action = New-ScheduledTaskAction -Execute $conhost -Argument $argLine -WorkingDirectory $repo
+$action = New-ScheduledTaskAction -Execute $exe -Argument $argLine -WorkingDirectory $repo
 # Every $EveryMinutes minutes from 2 minutes from now, with no end.
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
 # A missed run (PC off or asleep) runs at the next chance; one run at a time; stop after 3 hours
-# (watch run's --max-minutes, 120 by default, ends a run well before that; Windows' stop closes
-# only conhost, and the run would go on unseen).
+# (watch run's --max-minutes, 120 by default, leaves time for reads in progress and picks).
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 3) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RunOnlyIfNetworkAvailable
@@ -90,7 +104,8 @@ $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIden
 if ($PSCmdlet.ShouldProcess($TaskName, "Register 'uv run chatbrain watch run' every $EveryMinutes minutes")) {
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
         -Principal $principal -Description 'BrainChat: follow the watched channels (chatbrain watch run).' -Force | Out-Null
-    Write-Output "Registered '$TaskName': runs 'uv run chatbrain watch run' every $EveryMinutes minutes from $repo, hidden."
+    Write-Output "Registered '$TaskName': runs 'uv run chatbrain watch run' every $EveryMinutes minutes from $repo, hidden;"
+    Write-Output "  $result."
     if ($DataDir) {
         # Reads the folder back from the task, so the command works as printed without printing the path.
         $see = '$d = (Get-ScheduledTask -TaskName ''' + $TaskName + ''').Actions[0].Arguments -replace ''^.*--data-dir "([^"]*)".*$'', ''$1''; uv run --directory "' + $repo + '" chatbrain --data-dir $d watch list'

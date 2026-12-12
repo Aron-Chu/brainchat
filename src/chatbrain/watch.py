@@ -13,12 +13,15 @@ never a chat line, a chatter or a title.
   back to only the text around Moments (``watch add --no-full-chat``). ``full_chat`` is the older
   opt-in column, kept in step and no longer read. ``history`` marks a channel whose runs look
   back the whole text lifetime (``watch add --history``, owner, 9 Dec 2026) instead of
-  ``LOOK_BACK``: a followed channel's first run then loads 60 days of broadcasts, not 14.
+  ``LOOK_BACK``. A history load can span several runs.
 - ``watch_vods``: one row per VOD a run took up: ``imported`` (Moments still to ask),
-  ``done``, ``failed`` (the import failed; tried again next run) or ``gave_up`` (after
+  ``done``, ``failed`` (eligible for another import while listed) or ``gave_up`` (after
   ``MAX_TRIES`` runs). Rows go ``KEEP`` after the stream ended: longer than chat text lives, so a
   run never takes a VOD it already read for a new one (owner, 9 Dec 2026: streams are read once).
-- ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them).
+- ``watch_runs``: one row per run, with its calls to the hosted model (the daily cap sums them),
+  its exit code and, for a run that failed, a short reason (``note``: counts and BrainChat's own
+  status words, never chat). ``watch list`` prints the last run, the last clean run and the last
+  failure first (``run_status``), because the hourly task can't always show a run's result.
 - ``watch_refetched``: a row once every stream imported before 8 Dec's chat fetch fix was
   fetched again (that fetch could stop early: a burst of chat each hour, nothing between). A
   store that had no ``export-vod`` stream when the table came is marked at once. A second row,
@@ -30,9 +33,11 @@ never a chat line, a chatter or a title.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO
@@ -40,10 +45,46 @@ from typing import IO
 from .export_format import MAX_TEXT_LIFETIME, iso
 from .store import Store
 
+NOTE_MAX = 300  # characters of a failed run's reason
 MAX_TRIES = 6  # runs that end with a VOD still failing or unanswered before it is given up
 LOOK_BACK = timedelta(days=14)  # how far back a run looks for broadcasts it hasn't read (history off)
 KEEP = MAX_TEXT_LIFETIME + timedelta(days=1)  # watch_vods and watch_runs rows, after the stream ended / the run started
 STATES = ("imported", "done", "failed", "gave_up")
+
+# Only these keys and positive counts go in a run note. Show guidance at read time.
+REASONS = {
+    "interrupted": "interrupted, final totals unknown. Check the recorded counts before retrying with watch run",
+    "lookup": "{n} channel lookup(s) failed. Check Twitch and the watched channels",
+    "refetch": "{n} stream(s) could not be checked again. Check Twitch availability",
+    "import_retry": "{n} stream(s) failed to import, eligible for retry while listed and in range",
+    "import_gave_up": f"{{n}} import(s) given up after {MAX_TRIES} tries. Check availability and use export-vod VOD --import",
+    "gateway": "hosted model check failed. Check provider access",
+    "ask": "{n} stream(s) had model errors. Check provider availability",
+    "ask_gave_up": f"{{n}} stream(s) given up after {MAX_TRIES} tries. Review unanswered Moments",
+    "freshness": "deletion check stale. Review pending deletion checks",
+    "picks": "picks send failed. Check the ReplayForge link",
+}
+
+
+def _safe_counts(counts: Mapping[str, int]) -> dict[str, int]:
+    return {key: n for key in REASONS if type(n := counts.get(key)) is int and 0 < n < 10**9}
+
+
+def reason_counts(note: str | None) -> dict[str, int]:
+    """Ignore older free-text notes, including when reading a previously upgraded store."""
+    if not note or len(note) > NOTE_MAX:
+        return {}
+    try:
+        counts = json.loads(note)
+    except ValueError:
+        return {}
+    return _safe_counts(counts) if isinstance(counts, dict) else {}
+
+
+def describe_failure(note: str | None) -> str:
+    counts = reason_counts(note)
+    return ". ".join(REASONS[key].format(n=n) for key, n in counts.items()) or "no reason recorded"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_channels (
@@ -70,7 +111,8 @@ CREATE TABLE IF NOT EXISTS watch_runs (
     done        INTEGER NOT NULL DEFAULT 0,
     failed      INTEGER NOT NULL DEFAULT 0,
     calls       INTEGER NOT NULL DEFAULT 0,
-    code        INTEGER
+    code        INTEGER,
+    note        TEXT
 );
 CREATE TABLE IF NOT EXISTS watch_refetched (
     reason TEXT PRIMARY KEY
@@ -100,6 +142,8 @@ def ensure(store: Store) -> None:
             store.conn.execute(
                 "ALTER TABLE watch_channels ADD COLUMN history INTEGER NOT NULL DEFAULT 0 CHECK (history IN (0, 1))"
             )
+        if "note" not in {r[1] for r in store.conn.execute("PRAGMA table_info(watch_runs)")}:  # before 11 Dec
+            store.conn.execute("ALTER TABLE watch_runs ADD COLUMN note TEXT")
         if new and store.conn.execute("SELECT 1 FROM windows WHERE stream_id LIKE 'twvod-%' LIMIT 1").fetchone() is None:
             mark_refetched(store)
         with store.transaction() as c:  # once: VODs marked done while Twitch's push-back read as no chat
@@ -109,7 +153,7 @@ def ensure(store: Store) -> None:
                     " AND NOT EXISTS (SELECT 1 FROM windows w WHERE w.stream_id = 'twvod-' || watch_vods.vod_id)"
                     " AND NOT EXISTS (SELECT 1 FROM stream_activity a, json_each(a.counts_json) b"  # chat, no English
                     " WHERE a.stream_id = 'twvod-' || watch_vods.vod_id AND b.value > 0)",
-                    ("read no chat before 8 Dec's fix; fetched again",),
+                    ("no_chat",),
                 )
 
 
@@ -201,12 +245,17 @@ def vods(store: Store) -> dict[str, VodRow]:
 
 def put_vod(
     store: Store, vod_id: str, channel: str, ended_at: datetime, state: str, now: datetime, *,
-    tried: bool = False, note: str | None = None,
+    tried: bool = False, remaining: int = 0, no_chat: bool = False,
 ) -> str:  # fmt: skip
     """Record a VOD's state; ``tried`` counts a run that left it failing or unanswered. A VOD
     tried ``MAX_TRIES`` times without finishing is ``gave_up``. Returns the state stored."""
     if state not in STATES:
         raise ValueError(f"unknown watch state {state!r}")
+    note = None
+    if state == "failed":
+        note = "no_chat" if no_chat else "import_failed"
+    elif remaining:
+        note = f"remaining={remaining:d}"
     with store.transaction() as c:
         row = c.execute("SELECT tries FROM watch_vods WHERE vod_id = ?", (vod_id,)).fetchone()
         tries = (row[0] if row else 0) + (1 if tried else 0)
@@ -243,24 +292,73 @@ def start_run(store: Store, now: datetime) -> int:
         return int(c.execute("INSERT INTO watch_runs (started_at) VALUES (?)", (iso(now),)).lastrowid or 0)
 
 
+@dataclass
+class RunProgress:
+    run_id: int
+    imported: int = 0
+    done: int = 0
+    failed: int = 0
+    calls: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)
+
+    def checkpoint(self, store: Store) -> None:
+        """Leave measured work on the unfinished row even if the process is killed."""
+        with store.transaction() as c:
+            c.execute(
+                "UPDATE watch_runs SET imported = ?, done = ?, failed = ?, calls = ? WHERE id = ?",
+                (self.imported, self.done, self.failed, self.calls, self.run_id),
+            )
+
+
 def finish_run(
-    store: Store, run_id: int, finished: datetime, *, imported: int, done: int, failed: int, calls: int, code: int
-) -> None:
+    store: Store, run_id: int, finished: datetime, *, imported: int, done: int, failed: int, calls: int, code: int,
+    reasons: Mapping[str, int] | None = None,
+) -> None:  # fmt: skip
+    """Store counts and known failure codes only. Never persist console diagnostics."""
+    counts = _safe_counts(reasons or {}) if code else {}
+    kept = json.dumps(counts, separators=(",", ":")) if counts else None
     with store.transaction() as c:
         c.execute(
-            "UPDATE watch_runs SET finished_at = ?, imported = ?, done = ?, failed = ?, calls = ?, code = ?"
+            "UPDATE watch_runs SET finished_at = ?, imported = ?, done = ?, failed = ?, calls = ?, code = ?, note = ?"
             " WHERE id = ?",
-            (iso(finished), imported, done, failed, calls, code, run_id),
+            (iso(finished), imported, done, failed, calls, code, kept, run_id),
         )
 
 
-def recent_runs(store: Store, n: int = 5) -> list[tuple[str, str | None, int, int, int, int, int | None]]:
+def recent_runs(store: Store, n: int = 5) -> list[tuple[str, str | None, int, int, int, int, int | None, str | None]]:
     with store.lock:
         return store.conn.execute(
-            "SELECT started_at, finished_at, imported, done, failed, calls, code FROM watch_runs"
+            "SELECT started_at, finished_at, imported, done, failed, calls, code, note FROM watch_runs"
             " ORDER BY started_at DESC, id DESC LIMIT ?",
             (n,),
         ).fetchall()
+
+
+@dataclass(frozen=True)
+class RunRow:
+    started_at: str
+    finished_at: str | None  # None: still going, or stopped before it could record how it went
+    code: int | None
+    note: str | None
+
+
+def run_status(store: Store) -> tuple[RunRow | None, RunRow | None, RunRow | None]:
+    """The last run, the last that finished clean (exit 0), and the last failure: a run that finished
+    with another code, or one that never finished while a later run started. None where there is none."""
+    with store.lock:
+        rows = [
+            RunRow(*r)
+            for r in store.conn.execute(
+                "SELECT started_at, finished_at, code, note FROM watch_runs ORDER BY started_at DESC, id DESC"
+            )
+        ]
+    last = rows[0] if rows else None
+    clean = next((r for r in rows if r.finished_at is not None and r.code == 0), None)
+    failure = next(
+        (r for i, r in enumerate(rows) if (r.finished_at is not None and r.code != 0) or (r.finished_at is None and i)),
+        None,
+    )
+    return last, clean, failure
 
 
 # --- one run at a time ------------------------------------------------------------------------

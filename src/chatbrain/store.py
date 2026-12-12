@@ -65,7 +65,10 @@ Per-stream activity (Slice 1, Task 2; Q10):
   ``{"people": [...], "top": [...], "names": {emote ID: name}}``: per bin, how many of those
   people used an emote and the public emote ID the most of them used, with the name of each such
   emote (NULL for a stream with none; a newer export without them keeps them only while its
-  ``counts_json`` is the same). No chat text, speaker or per-user ID. ``expires_at`` is UTC ``started_at`` +
+  ``counts_json`` is the same). From a ``/5`` file, ``games_json`` holds the games played (Twitch's
+  ``GAME_CHANGE`` parts: ``[[offset_s, length_s, name], ...]``), broadcaster metadata, never chat; a
+  newer export without them keeps the stored ones, and ``put_stream_games`` writes them for a stream
+  that has none (``chatbrain fill-games``). No chat text, speaker or per-user ID. ``expires_at`` is UTC ``started_at`` +
   ``ACTIVITY_LIFETIME`` (62 days: the text's 60 after the end plus the longest stream, so a stream
   stays usable as long as its text; 30 days before 9 Dec 2026); every
   version of the stream an import reads can only lower it (E3), and at ``now == expires_at``
@@ -122,7 +125,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
-from .export_format import MAX_TEXT_LIFETIME, SOURCES, Clip, Emote, Message, StreamActivity, Window, iso, parse_dt
+from .export_format import (
+    MAX_TEXT_LIFETIME,
+    SOURCES,
+    Clip,
+    Emote,
+    GameSegment,
+    Message,
+    StreamActivity,
+    Window,
+    iso,
+    parse_dt,
+)
 from .faces import Tally, top_emote
 
 P = ParamSpec("P")
@@ -375,7 +389,8 @@ CREATE TABLE IF NOT EXISTS stream_activity (
     exported_at   TEXT NOT NULL,
     imported_at   TEXT NOT NULL,
     expires_at    TEXT NOT NULL,
-    emotes_json   TEXT
+    emotes_json   TEXT,
+    games_json    TEXT
 );
 -- E2: the expired marker. Only the stream ID, which windows already keep.
 CREATE TABLE IF NOT EXISTS stream_activity_expired (
@@ -545,6 +560,7 @@ class Store:
                 self._configure()
                 self.conn.executescript(SCHEMA)
                 self._add_emote_counts()
+                self._add_games()
                 self._add_text_index()
                 self._move_text_lifetime()
                 self._backfill_emote_names()
@@ -860,22 +876,59 @@ class Store:
         if row is None or row[0] < exported_s:
             # Emote counts (/4) go with the row. A newer export without them (/2, /3) keeps the stored
             # ones only while its people counts are the same, since they are checked against those.
+            # Games played (/5) go with the row too; a newer export without them keeps the stored ones.
             self.conn.execute(
                 "INSERT INTO stream_activity (stream_id, channel, start_at, end_at, title, bin_s, counts_json,"
-                " exported_at, imported_at, expires_at, emotes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " exported_at, imported_at, expires_at, emotes_json, games_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (stream_id) DO UPDATE SET channel = excluded.channel, start_at = excluded.start_at,"
                 " end_at = excluded.end_at, title = excluded.title, bin_s = excluded.bin_s,"
                 " counts_json = excluded.counts_json, exported_at = excluded.exported_at,"
                 " imported_at = excluded.imported_at, expires_at = excluded.expires_at,"
                 " emotes_json = CASE WHEN excluded.emotes_json IS NULL AND counts_json = excluded.counts_json"
-                " THEN emotes_json ELSE excluded.emotes_json END",
+                " THEN emotes_json ELSE excluded.emotes_json END,"
+                " games_json = COALESCE(excluded.games_json, games_json)",
                 (a.stream_id, a.channel, iso(a.started_at), iso(a.ended_at), a.title, a.bin_s,
                  json.dumps(list(a.chatters), separators=(",", ":")), exported_s, now_s, deadline,
-                 _emote_counts_json(a)),
+                 _emote_counts_json(a), _games_json(a.games)),
             )  # fmt: skip
             return "written"
         self.conn.execute("UPDATE stream_activity SET expires_at = ? WHERE stream_id = ?", (deadline, a.stream_id))
         return "kept"
+
+    @_locked
+    def streams_without_games(self, now: datetime) -> list[tuple[str, int]]:
+        """``(stream_id, span in whole seconds)`` of every stream with live counts at ``now`` and no
+        games played stored, newest first."""
+        rows = self.conn.execute(
+            f"SELECT a.stream_id, a.start_at, a.end_at FROM stream_activity a WHERE a.games_json IS NULL AND {_ACTIVITY_LIVE}"
+            " ORDER BY a.end_at DESC, a.stream_id",
+            (iso(now),),
+        ).fetchall()
+        return [
+            (sid, int((parse_dt(end, "stream_activity.end_at") - parse_dt(start, "stream_activity.start_at")).total_seconds()))
+            for sid, start, end in rows
+        ]
+
+    @_locked
+    def put_stream_games(self, stream_id: str, games: Sequence[GameSegment], now: datetime) -> bool:
+        """Store a stream's games played, looked up apart from an export (``chatbrain fill-games``).
+
+        Only on a live activity line (counts not expired at ``now``, no marker), whose span holds every
+        part; returns whether it was written. Broadcaster metadata, so it lives as long as the counts.
+        """
+        row = self.conn.execute(
+            f"SELECT a.start_at, a.end_at FROM stream_activity a WHERE a.stream_id = ? AND {_ACTIVITY_LIVE}",
+            (stream_id, iso(now)),
+        ).fetchone()
+        if row is None:
+            return False
+        span_s = (parse_dt(row[1], "stream_activity.end_at") - parse_dt(row[0], "stream_activity.start_at")).total_seconds()
+        if any(g.offset_s < 0 or g.length_s < 1 or g.end_s > span_s for g in games):
+            raise ValueError("every game part must lie inside the stream")
+        with self.transaction() as conn:
+            conn.execute("UPDATE stream_activity SET games_json = ? WHERE stream_id = ?", (_games_json(tuple(games)), stream_id))
+        return True
 
     def put_stream_clips(self, stream_id: str, clips: Sequence[Clip], ended_at: datetime, now: datetime) -> int:
         """Replace the stream's clip titles with one ``/3`` export's set; returns how many were kept.
@@ -1055,6 +1108,20 @@ class Store:
                     raise
 
     @_locked
+    def _add_games(self) -> None:
+        """Schema step: give a store made before games played (format /5) its ``games_json`` column."""
+
+        def has() -> bool:
+            return "games_json" in {r[1] for r in self.conn.execute("PRAGMA table_info(stream_activity)")}
+
+        if not has():
+            try:
+                self.conn.execute("ALTER TABLE stream_activity ADD COLUMN games_json TEXT")
+            except sqlite3.OperationalError:
+                if not has():  # not another process opening the same store first
+                    raise
+
+    @_locked
     def _backfill_emote_names(self) -> None:
         """Fill ``emote_names`` once from the text still held, for a store made before it existed."""
         if self.conn.execute("SELECT 1 FROM emote_names LIMIT 1").fetchone():
@@ -1202,7 +1269,9 @@ _EMOTE_NAME_UPSERT = (
     "INSERT INTO emote_names (channel, emote_id, name) VALUES (?, ?, ?)"
     " ON CONFLICT (channel, emote_id) DO UPDATE SET name = excluded.name"
 )
-_ACTIVITY_SELECT = "a.stream_id, a.channel, a.start_at, a.end_at, a.title, a.bin_s, a.counts_json, a.emotes_json"
+_ACTIVITY_SELECT = (
+    "a.stream_id, a.channel, a.start_at, a.end_at, a.title, a.bin_s, a.counts_json, a.emotes_json, a.games_json"
+)
 # A live row: not expired at the given time, and no marker (whatever that time is).
 _ACTIVITY_LIVE = (
     "a.expires_at > ? AND NOT EXISTS (SELECT 1 FROM stream_activity_expired x WHERE x.stream_id = a.stream_id)"
@@ -1210,7 +1279,7 @@ _ACTIVITY_LIVE = (
 
 
 def _activity(row: Sequence[Any]) -> StreamActivity:
-    stream_id, channel, start_at, end_at, title, bin_s, counts_json, emotes_json = row
+    stream_id, channel, start_at, end_at, title, bin_s, counts_json, emotes_json, games_json = row
     emotes = json.loads(emotes_json) if emotes_json is not None else None
     return StreamActivity(
         stream_id=stream_id,
@@ -1223,7 +1292,15 @@ def _activity(row: Sequence[Any]) -> StreamActivity:
         emote_people=tuple(emotes["people"]) if emotes is not None else None,
         top_emotes=tuple(emotes["top"]) if emotes is not None else None,
         emote_names=tuple(Emote(id=k, name=v) for k, v in emotes["names"].items()) if emotes is not None else (),
+        games=None if games_json is None else tuple(GameSegment(o, n, g) for o, n, g in json.loads(games_json)),
     )
+
+
+def _games_json(games: tuple[GameSegment, ...] | None) -> str | None:
+    """``stream_activity.games_json`` for ``games``: ``[[offset_s, length_s, name], ...]``, or None when unknown."""
+    if games is None:
+        return None
+    return json.dumps([[g.offset_s, g.length_s, g.name] for g in games], ensure_ascii=False, separators=(",", ":"))
 
 
 def _emote_counts_json(a: StreamActivity) -> str | None:

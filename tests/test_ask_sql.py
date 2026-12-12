@@ -303,6 +303,17 @@ def test_all_unsure_count_reads_naturally_and_end_of_stream_picks_last_moment(wo
     assert start_ans.ids == [world.new_moments[0]]
 
 
+def test_top_emotes_in_a_moment_ranks_only_its_emotes(world):
+    page = page_of(world)
+    wid = next(w for w in world.new_moments if pagekit.counts(world.store, w)["emote_counts"])
+    _, aid = ask.submit(page, "Most used emote here?", window_id=wid)
+    answer = ask.one(page, aid).answer
+    assert answer.query["intent"] == "top_emotes" and answer.scope_n == 1
+    assert answer.ids == [wid]
+    ranked = next(b["rows"] for b in answer.blocks if b["kind"] == "bars")
+    assert ranked[0]["k"] == max(pagekit.counts(world.store, wid)["emote_counts"].values())
+
+
 def test_top_emotes_ranks_stored_window_counts_and_handles_filters_and_empty(world, tmp_path):
     pagekit.truth_labels(world, skip={"fake3-w0021"})
     page = page_of(world)

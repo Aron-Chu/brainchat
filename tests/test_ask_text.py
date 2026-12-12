@@ -12,9 +12,11 @@ import pytest
 from chatbrain import ask as ask_mod
 from chatbrain import expiry, ingest
 from chatbrain import scheme as scheme_mod
+from chatbrain.ask import answer as answer_mod
 from chatbrain.ask import keywords
 from chatbrain.ask import query as q_mod
 from chatbrain.export_format import EXPORT_FORMAT, Export, Message, Window, dump_export
+from chatbrain.page import api
 from chatbrain.page import app as page_app
 from chatbrain.store import Store
 
@@ -179,6 +181,7 @@ def test_text_answers_never_read_expired_text(page):
     "question",
     [
         "did anyone say zorblax quint",
+        "Anyone mention zorblax quint?",
         "has anyone ever said zorblax quint",
         "was zorblax quint ever mentioned",
         "where did chat say zorblax quint",
@@ -200,6 +203,9 @@ def test_more_mention_forms_read_every_line_not_moments(page, question):
         ("what did the streamer say at 1:40:00", "streamer_said", "reads chat, not the stream"),
         ("when did the streamer say gg", "streamer_said", "reads chat, not the stream"),
         ("write me a poem", "off_topic", "only answers questions about chat"),
+        ("Write me a message to send to chat", "off_topic", "only answers questions about chat"),
+        ("Which Moment got clipped most?", "clip_activity", "word search doesn't count viewer clips"),
+        ("Which moments got the most clips?", "clip_activity", "word search doesn't count viewer clips"),
         ("how many messages yesterday", "line_count", "counts Moments, not chat messages"),
     ],
 )
@@ -256,6 +262,17 @@ def _hits_of(a):
 def _asked_from(page, question: str, **kw):
     _, ask_id = ask_mod.submit(page, question, stream_time=True, **kw)
     return ask_mod.one(page, ask_id).answer
+
+
+def test_explicit_recording_and_last_stream_are_different_from_channel_history(page):
+    for suffix, expected, sid in (("in this stream", 1, OLD), ("during the last stream", 2, NEW),
+                                  ("on this VOD", 1, OLD), ("", 3, None)):
+        a = _asked_from(page, f"How many times did chat say zorblax quint {suffix}?", channel="fakechan01", stream_id=OLD)
+        hits = _hits_of(a)
+        assert hits["total"] == expected, suffix
+        assert hits["reach"]["stream_id"] == sid
+        if suffix in ("in this stream", "on this VOD"):
+            assert hits["reach"]["time"] == "stream" and "selected stream" in a.line_text
 
 
 def test_a_first_mention_in_a_picked_range_reads_only_that_range(page):
@@ -352,3 +369,218 @@ def test_a_second_text_question_in_the_same_conversation_is_still_a_text_questio
     assert _hits_of(b)["total"] == _hits_of(a)["total"] > 0
     _, third = ask_mod.submit(page, "the part where chat lost it over the boss fight", thread_id=thread)
     assert ask_mod.one(page, third).answer.query["intent"] == "search_chat"
+
+
+# --- what chat said about something, what someone missed, a clip (Codex audit, 11 Dec 2026) -----------
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What did chat say about the boss fight?",
+        "what was chat saying about the boss fight",
+        "what are people saying about the boss fight in fakechan01",
+        "what's chat saying about the boss fight",
+        "tell me what chat said about the boss fight",
+        "Chat on the boss fight?",
+        "What did chat sy about the boss fight?",
+    ],
+)
+def test_what_chat_said_about_something_searches_kept_chat(page, question):
+    # BC-AUD-01: "boss" is an on-stream word, so this was read as a question about the video and
+    # answered "chat alone can't show what happened on stream" with no search
+    a = _ask(page, question)
+    assert (a.query["intent"], a.query["phrase"], a.query["reason"]) == ("search_chat", "the boss fight", None)
+    assert a.ids[0] == f"{NEW}-w050" and len(a.line) == 1
+    assert a.line[0].startswith("The best match for “the boss fight” is 1:40:")  # asked about chat: no screen caveat
+    assert _hits_of(a)["rows"][0]["link"].startswith("https://www.twitch.tv/videos/900000002?t=1h40m")
+
+
+def test_what_chat_said_about_something_keeps_the_part_asked_from_and_the_conversation(page):
+    a = _asked_from(page, "What did chat say about the boss fight?", channel="fakechan01", stream_id=NEW,
+                    span=(0.0, 3000.0))  # fmt: skip
+    hits = _hits_of(a)
+    assert hits["reach"]["time"] == "range" and f"{NEW}-w050" not in a.ids
+    assert hits["rows"] and all(r["offset_s"] <= 3000 for r in hits["rows"])
+    thread, _ = ask_mod.submit(page, "what were the biggest moments")
+    _, second = ask_mod.submit(page, "what did chat say about zorblax quint", thread_id=thread)
+    assert ask_mod.one(page, second).answer.query["intent"] == "search_chat"
+
+
+def test_what_chat_said_about_something_never_said_says_what_wording_works(page):
+    # "what did chat say about X" reads the last stream unless a period is named (reviewer, 12 Dec 2026)
+    a = _ask(page, "what did chat say about flumpotron")
+    assert a.query["intent"] == "search_chat" and a.ids == []
+    assert a.line == ["Nothing in the last stream says flumpotron.", answer_mod.TRY_WORDS]
+    a = _ask(page, "what did chat say about flumpotron ever")
+    assert (a.query["phrase"], a.query["time"]) == ("flumpotron", "all")
+    assert a.line == ["Nothing in the chat BrainChat still keeps says flumpotron.", answer_mod.TRY_WORDS]
+
+
+def _moment_rows(a):
+    return [(r["window_id"], r["link"]) for r in _hits_of(a)["rows"]]
+
+
+@pytest.mark.parametrize("question", [
+    "What did I miss?", "catch me up", "what have I missed", "did i miss anything", "Give me a quick catch-up",
+    "Sum up the stream for me", "What are the things I missed?",
+])
+def test_what_did_i_miss_is_a_short_recap_with_a_link_to_each_moment(page, question):
+    # BC-AUD-02: it was the first five Moments as a list, with no time or link to any of them
+    a = _asked_from(page, question, channel="fakechan01", stream_id=NEW)
+    assert a.query["intent"] == "find_moments" and a.query["time"] == "last_stream"
+    assert len(a.line) == 1 and a.line[0].startswith("2 Moments in fakechan01's last stream; the biggest, at 1:40:")
+    hits = _hits_of(a)
+    assert (hits["asked"], hits["order"], hits["total"]) == ("recap", "earliest", 2)
+    assert [w for w, _ in _moment_rows(a)] == [f"{NEW}-w008", f"{NEW}-w050"]  # oldest first
+    assert all(link.startswith("https://www.twitch.tv/videos/900000002?t=") for _, link in _moment_rows(a))
+    assert [r["offset"] for r in hits["rows"]] == ["16:30", "1:40:30"]  # each Moment's anchor, into the stream
+    reply = api.asked(page, *ask_mod.submit(page, question, channel="fakechan01", stream_id=NEW, stream_time=True))
+    assert reply["intent"] == "find_moments" and reply["hits"]["asked"] == "recap"
+    assert [r["link"] for r in reply["hits"]["rows"]] == [link for _, link in _moment_rows(a)]
+
+
+def test_what_did_i_miss_in_the_last_hour_recaps_only_that_hour(page):
+    # reviewer, 12 Dec 2026: a catch-up returned before "in the last hour" was read, so it recapped the whole stream
+    a = _asked_from(page, "what did I miss in the last hour", channel="fakechan01", stream_id=NEW)
+    assert _hits_of(a)["asked"] == "recap" and a.ids == [f"{NEW}-w050"]  # not w008, 16:30 in
+
+
+def test_what_did_i_miss_without_a_recording_link_says_so(tmp_path):
+    windows = [_window("fakestream-01", NOW - timedelta(days=1), i, _filler(i), moment=i in (2, 6)) for i in range(10)]
+    src = tmp_path / "inbox" / "e.json"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(dump_export(Export(EXPORT_FORMAT, NOW, "vod", tuple(windows))))
+    with Store(tmp_path / "cb.db") as store:
+        ingest.import_export(store, src, tmp_path / "imported", NOW)
+        app = page_app.create_app(store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
+                                  clock=lambda: NOW, hourly=False)  # fmt: skip
+        a = _asked_from(app.state.page, "what did i miss", channel="fakechan01", stream_id="fakestream-01")
+    assert a.line[1] == "No recording link is known for this stream, so each Moment opens here."
+    assert [w for w, _ in _moment_rows(a)] == ["fakestream-01-w002", "fakestream-01-w006"]
+    assert all(not link.startswith("http") for _, link in _moment_rows(a))
+
+
+def test_a_list_question_is_still_a_list(page):
+    a = _asked_from(page, "every moment last stream", channel="fakechan01", stream_id=NEW)
+    assert a.query["intent"] == "find_moments" and not any(b["kind"] == "hits" for b in a.blocks)
+
+
+@pytest.mark.parametrize(
+    "question", ["Make me a clip of this Moment", "make a clip of this", "clip this", "can you clip that",
+                 "how do i make a clip", "Can you turn this into a short?", "Let's make a clip of this",
+                 "Could you create a clip for me?"],
+)  # fmt: skip
+def test_a_clip_request_says_where_clips_are_made(page, monkeypatch, question):
+    # BC-AUD-06: with a Moment open it was that Moment's detail, with no word about clips
+    _, ask_id = ask_mod.submit(page, question, window_id=f"{NEW}-w050")
+    a = ask_mod.one(page, ask_id).answer
+    assert (a.query["intent"], a.query["reason"], a.ids) == ("cant_answer", "make_clip", [])
+    monkeypatch.delenv(answer_mod.REPLAYFORGE_API, raising=False)
+    assert ask_mod.one(page, ask_id).answer.line == [
+        "Making a clip isn't available here: BrainChat reads chat, not the video."
+    ]
+    monkeypatch.setenv(answer_mod.REPLAYFORGE_API, "http://127.0.0.1:1")  # the pick bridge is on
+    assert ask_mod.one(page, ask_id).answer.line == [answer_mod.CLIP_PICKS]
+
+
+def _turn(page, question, **scope):
+    return api.asked(page, *ask_mod.submit(page, question, stream_time=True, **scope))
+
+
+def test_open_moment_is_the_scope_of_a_search_and_its_rankings(page):
+    empty, busy = f"{NEW}-w008", f"{NEW}-w050"
+    for question in ("What did chat say about the boss fight?", "When did chat first say boss?"):
+        no_hit = _turn(page, question, window_id=empty)
+        assert not no_hit["ids"] and no_hit["hits"]["total"] == 0
+        assert no_hit["hits"]["reach"] == no_hit["reach"] == {
+            "time": "range", "stream_id": NEW, "channels": ["fakechan01"], "from_s": 960.0, "to_s": 1080.0,
+        }
+        hit = _turn(page, question, window_id=busy)
+        assert hit["ids"] == [busy] and hit["window_id"] == busy
+        assert all(6000 <= row["offset_s"] < 6120 for row in hit["hits"]["rows"])
+        q = keywords.parse(question, scheme_mod.load(), q_mod.held(page.store), window_id=empty).query
+        assert not ask_mod.run(page, q, window_id=empty).ids
+    ranking = _turn(page, "Most used emote here?", window_id=busy)
+    assert ranking["intent"] == "top_emotes" and ranking["scope_n"] == 1
+    assert "No emotes" in ranking["line"]
+    assert _turn(page, "What was chat doing?", window_id=busy)["intent"] == "moment_detail"
+    assert "not sure" in _turn(page, "What was chat doing?", window_id=busy)["line"]
+
+
+def test_repeat_occurrences_have_one_timed_record_per_line(page):
+    # Eight lines contain three repetitions each and sixteen have one each.
+    a = _turn(page, "How many times did chat say fight?", window_id=f"{NEW}-w050")
+    assert "40 times across 24 lines" in a["line"]
+    assert a["hits"]["total"] == a["total"] == 24 and a["noun"] == "line"
+    assert a["hits"]["asked"] == "count"
+    assert len(a["hits"]["rows"]) == 20  # the display cap never caps the count
+    overlap = _turn(page, "How many times did chat say fight fight?", window_id=f"{NEW}-w050")
+    assert "8 matching lines" in overlap["line"] and "times" not in overlap["line"]
+
+
+def test_subject_and_time_followups_keep_a_literal_search(page):
+    first = _turn(page, "What did chat say about the boss fight?", stream_id=NEW)
+    thread = first["thread_id"]
+    before = _turn(page, "And before that?", thread_id=thread, stream_id=NEW)
+    assert before["intent"] == "search_chat" and before["hits"]["rows"]
+    assert all(row["offset_s"] < 6000 for row in before["hits"]["rows"])
+    last = _turn(page, "Only the last hour", thread_id=thread, stream_id=NEW)
+    assert last["intent"] == "search_chat" and last["reach"]["from_s"] == 3600
+    assert all(row["offset_s"] >= 3600 for row in last["hits"]["rows"])
+    changed = _turn(page, "What about zorblax?", thread_id=thread, stream_id=NEW)
+    assert changed["intent"] == "search_chat" and changed["ids"] == [f"{NEW}-w040"]
+    assert changed["reach"] == last["reach"]
+
+
+def test_change_channel_discards_a_picked_range_but_recomputes_a_relative_one(two):
+    sid, other = "twvod-900000011", "twvod-900000012"
+    screen = {"channel": "fakechan01", "stream_id": sid, "span": (0, 100)}
+    first = _turn(two, "How many times did chat say zorblax quint?", **screen)
+    assert first["total"] == 0
+    screen["thread_id"] = first["thread_id"]
+    result = _turn(two, "Only in fakechan02", **screen)
+    assert result["hits"]["asked"] == "count" and result["total"] == 1
+    assert result["reach"]["channels"] == ["fakechan02"] and result["streams"] == [other]
+    assert result["reach"]["time"] == "all"
+    result = _turn(two, "Only the last hour", **screen)
+    assert result["reach"]["stream_id"] == other
+    result = _turn(two, "What about fakechan01?", **screen)
+    assert result["reach"] == {"channels": ["fakechan01"], "stream_id": sid, "time": "range",
+                                "from_s": 0, "to_s": 1200}
+    assert result["total"] == 1 and result["streams"] == [sid]
+
+
+def test_ordinal_followups_reference_lines_including_multiple_in_one_window(page):
+    a = _turn(page, "How many times did chat say fight?")
+    thread = a["thread_id"]
+    for i, question in enumerate(("When was the first one?", "And the second one?")):
+        reply = _turn(page, question, thread_id=thread)
+        assert reply["intent"] == "first_mention"
+        assert reply["hits"]["rows"] == [a["hits"]["rows"][i]]
+
+
+def test_earlier_recap_keeps_recap_links_and_moment_scope_can_move_backward(page):
+    recap = _turn(page, "Catch me up", stream_id=NEW)
+    earlier = _turn(page, "And before that?", thread_id=recap["thread_id"], stream_id=NEW)
+    assert earlier["hits"]["asked"] == "recap" and earlier["total"] == 0
+    selected = {"window_id": f"{NEW}-w050", "stream_id": NEW}
+    initial = _turn(page, "What happened here?", **selected)
+    why = _turn(page, "Why did they react like that?", thread_id=initial["thread_id"], **selected)
+    assert why["intent"] == "explain_answer"
+    before = _turn(page, "What about before this Moment?", thread_id=initial["thread_id"], **selected)
+    assert before["ids"] == [f"{NEW}-w008"]
+    assert before["reach"]["to_s"] == 6000
+
+
+def test_nonsense_does_not_borrow_the_open_moment_or_range(page):
+    for question in ("qzxwplm?", "...", "🪐🧊", "1 + toaster = Tuesday?"):
+        for scope in ({}, {"stream_id": NEW, "span": (0, 4900)}, {"window_id": f"{NEW}-w050"}):
+            reply = _turn(page, question, **scope)
+            assert reply["intent"] == "cant_answer" and reply["suggestions"] and not reply["ids"]
+
+
+def test_selected_range_answers_the_reaction_asked_about(page):
+    a = _turn(page, "Was chat excited in this part?", stream_id=NEW, span=(0, 6900))
+    assert a["intent"] == "count" and a["scope_n"] == 2
+    assert "cheering" in a["line"].lower() and "sure" in a["line"]

@@ -839,11 +839,11 @@ def test_v4_needs_emote_keys_and_v3_refuses_them():
 def test_dump_refuses_emote_counts_outside_v4_and_v4_without_them():
     e = parse_export(_raw(_v4_dict()))
     v3 = Export(format="chatbrain-export/3", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=e.streams)
-    with pytest.raises(ExportRejected, match="only 'chatbrain-export/4' carries emote counts"):
+    with pytest.raises(ExportRejected, match="only 'chatbrain-export/4' and later carry emote counts"):
         dump_export(v3)
     bare = parse_export(_raw(_v3_dict())).streams
     v4 = Export(format="chatbrain-export/4", exported_at=e.exported_at, source=e.source, windows=e.windows, streams=bare)
-    with pytest.raises(ExportRejected, match="every 'chatbrain-export/4' stream carries emote counts"):
+    with pytest.raises(ExportRejected, match="every 'chatbrain-export/4' or later stream carries emote counts"):
         dump_export(v4)
 
 

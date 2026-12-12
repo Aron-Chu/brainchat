@@ -19,7 +19,7 @@ page script then posts ``/ask/<id>/model`` once per step (``advance``):
   window (``ingest.apply_deletion_check``), and a caption whose line a check dropped while it was
   being written is not stored.
 
-Anything that fails keeps the keyword answer: Ollama off or too old, the model missing, a
+The classic path retains its keyword answer on failure: Ollama off or too old, the model missing, a
 base URL that isn't loopback, a step past its deadline (20 s on the GPU, 60 s on the CPU), or
 Stop. ``stop`` records the stop in the stored ask first and then ends a running step between
 chunks, so a stopped ask never takes a late model result. One model step runs at a time
@@ -204,14 +204,20 @@ def start(page: Any, notes: dict[str, Any], answer: Answer, window_id: str | Non
     nr = page.narrator
     if nr is None:
         return
-    st = nr.state()
     agent_mode = getattr(page, "ask_mode", "classic") == "agent"
+    if not agent_mode and answer.query.get("intent") == "games":
+        return  # read from the games stored with the stream: the local model has nothing to add
+    st = nr.state()
     if st.ok:
         m: dict[str, Any] = {"stage": "agent" if agent_mode else "read"}
         if window_id is not None:
             m["window"] = window_id  # the Moment the ask was posted from, for a refined per-Moment query
     else:
         m = {"stage": "done", "read": _read_problem(st.problem)}
+        if agent_mode:
+            notes["agent"] = {"status": "fallback", "reason": m["read"]}
+            if not _use_local_result(answer.query, notes):
+                answer.ids = []
         if not agent_mode and wants_words(answer, notes):
             m["caption"] = _caption_problem(st.problem)
     notes["model"] = m
@@ -327,9 +333,15 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
             }  # fmt: skip
             out = {"query": refused, "window_id": None, "notes": {"model": {"stage": "done", "read": "refused"}}}
             return _Write(out, f"[refused: {q['reason']}]", [], None, "refused", f"refused:{q['reason']}", keep.codes)
+        # Tags are explicit UI filters and aren't part of the model's input.
+        if q["intent"] != "cant_answer" and notes.get("tagged_emotes"):
+            tags = [name for name in notes["tagged_emotes"] if name in held.emotes]
+            q = q | {"emote": list(dict.fromkeys([*q["emote"], *tags]))}
         stream_ch = notes.get("stream_channel")
         if q["intent"] != "cant_answer" and not q["channel"] and stream_ch and stream_ch in held.channels:
             q = q | {"channel": [stream_ch]}
+        if notes.get("span"):
+            q = q | {"at": None}  # the graph selection still wins after a model reading
         if (
             notes.get("stream_time")
             and isinstance(q.get("at"), str)
@@ -375,12 +387,15 @@ def _refined(
     new: dict[str, Any] = {"kept": kept, "ignored": checked.ignored, "didnt_understand": []}
     if notes.get("viewers"):
         new["viewers"] = True
+    if notes.get("catch_up") and q["intent"] in ("find_moments", "top_moments"):
+        new["catch_up"] = True  # still a list of Moments: still the recap of what was missed
     if notes.get("stream_time"):
         new["stream_time"] = True
     if notes.get("at_bare_two_part"):
         new["at_bare_two_part"] = True
-    if notes.get("stream_channel"):
-        new["stream_channel"] = notes["stream_channel"]
+    for key in ("stream_channel", "stream_id", "span", "moment_id", "last_hour", "tagged_emotes"):
+        if key in notes:
+            new[key] = notes[key]
     if notes.get("default_reading") and q["intent"] == "count" and q.get("about") == "doing" and q.get("by") == "value":
         new["default_reading"] = True
     wid = m.get("window")
@@ -546,6 +561,41 @@ def _stage(row: dict[str, Any] | None) -> str | None:
     return ((json.loads(row["query_json"]).get("notes") or {}).get("model") or {}).get("stage")
 
 
+def _use_local_result(q: dict[str, Any], notes: dict[str, Any]) -> bool:
+    """Keep a recognized lookup, never a provisional broad list for an open question."""
+    if q["intent"] == "cant_answer" or notes.get("default_reading"):
+        return False
+    if q.get("phrase") or q.get("emote"):
+        return True
+    if notes.get("didnt_understand"):
+        return False
+    return q["intent"] != "find_moments" or bool(q.get("is") or q.get("min_posters"))
+
+
+def _agent_failure(asked: Any, reason: str, notes: dict[str, Any]) -> None:
+    """Use the same failure state on first render, reload and the Studio API."""
+    a = asked.answer
+    problem = {
+        "timeout": "The model timed out.",
+        "ungrounded": "I couldn’t verify the model’s answer against the recording.",
+        "busy": "The model is busy.",
+    }.get(reason, "The model couldn’t answer this question.")
+    if _use_local_result(a.query, notes):
+        # The steps and the run block already say why no model answer came (Ask agent Wave 1), so
+        # the recognized lookup's line stays as it is.
+        a.how = "keywords"
+        return
+
+    # A fresh answer also drops provisional counts, suggested filters and unrelated citations.
+    asked.answer = Answer(
+        query=a.query | {"intent": "cant_answer", "reason": None},
+        line=[f"{problem} Please try again."],
+        steps=a.steps,
+        reach=a.reach,
+        made_up=a.made_up,
+    )
+
+
 def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, Any], ev: threading.Event) -> _Write:
     from . import agent as agent_mod
 
@@ -606,7 +656,7 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
             stored | {"notes": notes}, row["question"], [], res.answer, f"agent_{res.status}", f"agent:{res.status}"
         )
 
-    # Fallback to deterministic keyword answer on gateway/model failure
+    # Store only results that will be shown. A later follow-up must not inherit unrelated IDs.
     reason = res.reason or "failed"
     notes["model"] = {"stage": "done", "read": reason if reason in READ_LINE else "failed"}
     notes["agent"] = {
@@ -621,7 +671,8 @@ def _run_agent_step(page: Any, nr: Any, row: dict[str, Any], stored: dict[str, A
         "context": res.context,
         "attempts": res.attempts,  # each model try: its name, a code and ms
     }
-    return _Write(stored | {"notes": notes}, row["question"], ids0, row["summary"], reason, q0["intent"])
+    ids = ids0 if _use_local_result(q0, notes) else []
+    return _Write(stored | {"notes": notes}, row["question"], ids, None, reason, q0["intent"])
 
 
 def _rewrite(page: Any, row: dict[str, Any], stored: dict[str, Any], *, question: str | None, ids: list[str],
@@ -763,6 +814,9 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
                     if ms_cards
                     else []
                 )
+                # The initial lookup was a guess. It cannot describe the scope of agent tool calls.
+                a.reach = None
+                asked.answer_model = ag.get("model") if isinstance(ag.get("model"), str) else None
                 asked.answer_parts = _parts(row["summary"], cited)
                 asked.agent_follow_ups = [str(f) for f in (ag.get("follow_ups") or []) if isinstance(f, str)]
                 return
@@ -781,7 +835,9 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
             return
         if status == "fallback":
             a.steps.extend(ag_steps)
-            a.how = "keywords"
+            if not ag_steps and not ag.get("steps"):
+                a.steps.append(Step("Model unavailable", "skipped", None))
+            _agent_failure(asked, ag.get("reason", "failed"), notes)
             return
 
     if read in READ_LINE:

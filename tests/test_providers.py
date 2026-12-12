@@ -198,6 +198,15 @@ def test_the_page_and_studio_name_the_provider_from_its_entry(fake_registry, tmp
         _, ask_id, _ = post_ask(c, "what made chat laugh the most")
         reply["read"] = q_mod.blank() | {"intent": "top_moments", "doing": ["laughing"], "aimed": ["streamer"]}
         article = run_model(c, ask_id)
+        # An invented target must not make an already complete query look refined.
+        assert stored(w, ask_id)["query"]["aimed"] == []
+        assert "refined by FakeProv" not in article
+
+        # A target expressed in terms outside the word map really does require the provider.
+        _, ask_id, _ = post_ask(c, "rank the laughs aimed at the person hosting this broadcast")
+        assert stored(w, ask_id)["query"]["aimed"] == []
+        article = run_model(c, ask_id)
+        assert stored(w, ask_id)["query"]["aimed"] == ["streamer"]
         assert '<span class="bd" data-state="model">refined by FakeProv</span>' in article
 
         _, ask_id, _ = post_ask(c, "what was chat doing here", window_id="fake3-w0018")

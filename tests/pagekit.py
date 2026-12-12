@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from chatbrain import fake, ingest, manifest
 from chatbrain import scheme as scheme_mod
-from chatbrain.export_format import StreamActivity, iso, parse_export
+from chatbrain.export_format import GameSegment, StreamActivity, iso, parse_export
 from chatbrain.page import app as app_mod
 from chatbrain.store import Store
 
@@ -103,6 +103,16 @@ def store_activity(store: Store, a: StreamActivity, *, now: datetime = NOW) -> s
             (a.stream_id, a.stream_id, a.stream_id),
         )
         return put
+
+
+def store_games(store: Store, stream_id: str, parts: str | tuple[tuple[int, int, str], ...], *, now: datetime = NOW) -> None:
+    """Store made-up games played for ``stream_id`` as ``fill-games`` would: ``parts`` are
+    ``(offset_s, length_s, name)``, or one name for the whole stream."""
+    act = store.stream_activity(stream_id, now=now)
+    assert act is not None
+    if isinstance(parts, str):
+        parts = ((0, int((act.ended_at - act.started_at).total_seconds()), parts),)
+    assert store.put_stream_games(stream_id, tuple(GameSegment(*p) for p in parts), now)
 
 
 def clear_activity(store: Store) -> None:

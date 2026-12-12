@@ -6,8 +6,9 @@ built from small templates per ``doing`` value. Output is a pure function of the
 arguments, so the same call gives the same bytes.
 
 Streams: each channel has 2-3 made-up streams. Each stream ends 1-13 days before
-``now`` (seeded) and its text expires 14 days after it ends, so a later clock
-expires only some windows. The first stream that holds windows ends 10-13 days
+``now`` (seeded) and its text expires 14 days after it ends (``TEXT_LIFETIME``: a
+shortened clock on purpose; real chat text lives ``MAX_TEXT_LIFETIME``, 60 days), so a
+later clock expires only some windows. The first stream that holds windows ends 10-13 days
 before ``now`` and the second 1-8 days before, so ``now + 5 days`` always expires
 some windows but not all once two streams hold windows.
 
@@ -74,6 +75,7 @@ from .export_format import (
     DeletionCheck,
     Emote,
     Export,
+    GameSegment,
     Message,
     StreamActivity,
     Window,
@@ -83,7 +85,7 @@ from .export_format import (
     parse_export,
 )
 
-TEXT_LIFETIME = timedelta(days=14)
+TEXT_LIFETIME = timedelta(days=14)  # made-up text only, so the demo's now + 5 days expires some (real: 60)
 _DAY_MIN = 24 * 60
 _FAKE_CHANNEL = re.compile(r"fakechan[0-9]{2}")
 
@@ -591,6 +593,22 @@ def family_of(window_id: str) -> str | None:
     """The family name (a ``FAMILIES`` key) of a family window ID, else None."""
     found = _FAMILY_ID.fullmatch(window_id)
     return None if found is None else next(k for k, f in FAMILIES.items() if f.tag == found.group(1))
+
+
+GAME_NAMES = ("Just Chatting", "Fake Game One", "Fake Game Two", "Fake Game Three", "Fake Racing Game",
+              "Fake Puzzle Game")  # fmt: skip
+
+
+def games(stream_id: str, span_s: int) -> tuple[GameSegment, ...]:
+    """Made-up games played for one stream (format /5): Just Chatting, then one to three made-up
+    games, back to back over all ``span_s`` seconds. The same stream always gets the same games."""
+    if span_s < 60:
+        return (GameSegment(0, span_s, GAME_NAMES[0]),) if span_s > 0 else ()
+    r = _rng("games", stream_id)
+    names = [GAME_NAMES[0], *r.sample(GAME_NAMES[1:], r.randint(1, 3))]
+    k = len(names)
+    bounds = [0, *(round(span_s * (i + r.uniform(-0.3, 0.3)) / k) for i in range(1, k)), span_s]
+    return tuple(GameSegment(a, b - a, n) for a, b, n in zip(bounds, bounds[1:], names))
 
 
 # --- internals ---------------------------------------------------------------------------

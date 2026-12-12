@@ -39,7 +39,7 @@ from ..page.app import Refused
 from . import keywords, model
 from . import query as q_mod
 from . import sql as sql_mod
-from .answer import BANNER, PER_WINDOW, REFUSALS, Answer, Step, ms_of, run
+from .answer import BANNER, PER_WINDOW, REFUSALS, Answer, Step, moment_scope, ms_of, run
 
 __all__ = ["BANNER", "Answer", "Asked", "Step", "edit", "history", "model", "one", "run", "submit", "thread"]
 
@@ -86,6 +86,7 @@ class Asked:
     provider: str = "ollama"  # "none", "ollama", or a hosted provider's name (``providers``)
     provider_label: str | None = None  # the hosted provider's label, e.g. "ModelGateway"; None for local
     answer_parts: list[Any] = field(default_factory=list)  # agent answer text & (n, window_id) citations
+    answer_model: str | None = None  # the model recorded on this answer, independent of later routing
     agent_refused: bool = False  # True when the agent refused off-topic / abuse / rate-limit
     agent_follow_ups: list[str] = field(default_factory=list)  # natural-language follow-up questions
 
@@ -156,6 +157,70 @@ def _store(page: Any, *, thread_id: str, now: Any, question: str | None, query: 
     )
 
 
+def _resolve_scope(
+    page: Any, now: Any, q: dict[str, Any], refinement: str | None,
+    *, channel: str | None, stream_id: str | None, window_id: str | None, span: tuple[float, float] | None,
+    last_notes: dict[str, Any], previous_ids: list[str],
+) -> dict[str, Any]:
+    """Choose the channel before resolving stream-relative times. A new screen selection
+    supersedes the thread, but a scope-only follow-up may name a different channel."""
+    notes: dict[str, Any] = {}
+    moment = page.window(window_id) if window_id is not None else None
+    if moment:
+        channel, stream_id = moment.channel, moment.stream_id
+    if len(q["channel"]) > 1:
+        return notes  # an explicit comparison has no single stream
+    if stream_id and not channel:
+        channel = next((s.channel for s in page.streams(now) if s.stream_id == stream_id), None)
+    named = q["channel"][0] if q["channel"] else None
+    if named and channel and named != channel:
+        stream_id, span, moment = None, None, None
+    channel = named or channel
+    if channel:
+        notes["stream_channel"] = channel
+
+    if refinement in ("subject", "ordinal", "biggest") and not span and last_notes.get("span"):
+        if last_notes.get("stream_channel") == channel and stream_id in (None, last_notes.get("stream_id")):
+            stream_id, span = last_notes.get("stream_id"), tuple(last_notes["span"])
+    last_hour = refinement == "last_hour" or (
+        refinement in ("channel", "subject", "ordinal", "biggest") and last_notes.get("last_hour")
+    )
+    if moment and refinement != "before" and not last_hour:
+        return moment_scope(page, moment, now)
+    first = page.window(previous_ids[0]) if refinement == "before" and previous_ids and not span else None
+    if first and (not channel or first.channel == channel):
+        stream_id = first.stream_id
+    if last_hour or refinement == "before" or (channel and not stream_id):
+        stream = next((s for s in page.streams(now) if (s.stream_id == stream_id if stream_id
+                                                       else not channel or s.channel == channel)), None)
+        if stream:
+            stream_id = stream.stream_id
+            notes["stream_channel"] = stream.channel
+            if last_hour or refinement == "before":
+                act = page.counts(stream_id, now)[1]
+                base = act.started_at if act else stream.start
+                if last_hour:
+                    end = (stream.end - base).total_seconds()
+                    span = (max(0.0, end - 3600), end)
+                    notes["last_hour"] = True
+                else:
+                    # Earlier than a selection, or earlier than the first result shown.
+                    edge = span[0] if span else (
+                        (first.start - base).total_seconds() if first and first.stream_id == stream_id else 0
+                    )
+                    if edge <= 0:
+                        notes["no_earlier"] = True
+                    else:
+                        span = (0.0, edge)
+        elif refinement == "before" or last_hour:
+            notes["no_earlier"] = True
+    if stream_id and len(stream_id) <= 128:
+        notes["stream_id"] = stream_id
+        if span is not None:
+            notes["span"] = list(span)
+    return notes
+
+
 def submit(
     page: Any,
     question: Any,
@@ -189,18 +254,21 @@ def submit(
     held = q_mod.held(page.store)
     earlier = page.store.asks_in_thread(thread_id, now) if thread_id else []
     last = earlier[-1] if earlier else None
-    previous = json.loads(last["query_json"])["query"] if last else None
+    prior = json.loads(last["query_json"]) if last else {}
+    previous = prior.get("query")
+    last_notes = prior.get("notes") or {}
     previous_ids = json.loads(last["result_window_ids_json"]) if last else []
     if last is not None and stream_id is None and window_id is None:
         # a follow-up stays on the stream its thread was asked from (a suggestion button sends the
         # thread alone)
-        last_notes = json.loads(last["query_json"]).get("notes") or {}
         if isinstance(last_notes.get("stream_id"), str):
             stream_id = last_notes["stream_id"]
         if channel is None and isinstance(last_notes.get("stream_channel"), str):
             channel = last_notes["stream_channel"]
         if span is None and isinstance(last_notes.get("span"), list):
             span = (last_notes["span"][0], last_notes["span"][1])
+        if last_notes.get("moment_id"):
+            window_id = last_notes["moment_id"]
 
     agent_mode = getattr(page, "ask_mode", "classic") == "agent" and page.narrator is not None
     if agent_mode:
@@ -247,7 +315,10 @@ def submit(
             return thread, ask_id
 
     words = time.monotonic()
-    parsed = keywords.parse(text, page.scheme, held, previous=previous, window_id=window_id, stream_time=stream_time)
+    parsed = keywords.parse(
+        text, page.scheme, held, previous=previous, window_id=window_id, stream_time=stream_time,
+        previous_game=bool(last_notes.get("game_question")),
+    )
     # a phrase carried from the earlier ask was checked against that ask's question; a new one must
     # appear in this question word for word
     carried = previous.get("phrase") if previous else None
@@ -257,13 +328,26 @@ def submit(
     refused = None if agent_mode else parsed.refused
     if not agent_mode and refused is None and q["intent"] == "cant_answer" and q["reason"] in REFUSALS:
         refused = q["reason"]
-    stream_channel: str | None = None
-    if channel is not None and not refused and not q["channel"] and channel in held.channels:
-        q = q | {"channel": [channel]}
-        stream_channel = channel
+    scope = {} if refused else _resolve_scope(
+        page, now, q, parsed.refinement, channel=channel, stream_id=stream_id,
+        window_id=window_id, span=span, last_notes=last_notes, previous_ids=previous_ids,
+    )
+    if parsed.game_question:
+        from . import games
 
-    wid = window_id
-    if not refused and q.get("ref") is not None and wid is None:
+        games.resolve_scope(text, held, q["time"], scope)
+        if games.PREVIOUS.search(text) and not scope.get("game_issue"):
+            older = games.previous_id(page.streams(now), scope.get("stream_id"))
+            if older and len(q["channel"]) <= 1:
+                scope["game_previous"] = older
+                for key in ("span", "moment_id", "last_hour"):
+                    scope.pop(key, None)
+            else:
+                scope["game_issue"] = "previous"
+    if scope.get("stream_channel") in held.channels and not q["channel"]:
+        q = q | {"channel": [scope["stream_channel"]]}
+    wid = scope.get("moment_id")
+    if not refused and q.get("ref") is not None and wid is None and q["intent"] in PER_WINDOW:
         if 0 < q["ref"] <= len(previous_ids):
             wid = previous_ids[q["ref"] - 1]
         else:
@@ -298,18 +382,30 @@ def submit(
             notes["default_reading"] = True
         if parsed.viewers:
             notes["viewers"] = True
-        if stream_channel is not None:
-            notes["stream_channel"] = stream_channel
-        if stream_id is not None and isinstance(stream_id, str) and len(stream_id) <= 128:
-            notes["stream_id"] = stream_id
+        notes.update(scope)
+        if parsed.unobservable:
+            notes["unobservable"] = True
+        if q["intent"] in q_mod.TEXT_INTENTS and (
+            parsed.this_recording or (parsed.refinement in ("subject", "ordinal") and last_notes.get("this_recording"))
+        ):
+            notes["this_recording"] = True
+        kept_list = q["follow_up"] == "refine" and q["intent"] == "find_moments"
+        if parsed.catch_up or (kept_list and last_notes.get("catch_up")):
+            notes["catch_up"] = True
+        if parsed.game_question:
+            notes["game_question"] = True
+            detail = last_notes.get("game_detail") if parsed.refinement else parsed.game_detail
+            if detail:
+                notes["game_detail"] = detail
+            if detail == "point":
+                notes["game_edge"] = last_notes.get("game_edge") if parsed.refinement else games.edge(text)
         if clean_emotes:
             notes["tagged_emotes"] = clean_emotes
         if stream_time:
             notes["stream_time"] = True
         if parsed.at_bare_two_part:
             notes["at_bare_two_part"] = True
-        if span is not None and "stream_id" in notes:
-            notes["span"] = [span[0], span[1]]
+        if "span" in notes:
             notes.pop("at_bare_two_part", None)
             q = q | {"at": None}  # the picked part wins over a time in the words
     answer = run(page, q, window_id=wid, notes=notes)
@@ -319,7 +415,22 @@ def submit(
         notes["at_read_as"] = list(answer.at_read_as)
     if not refused:
         notes["ms"] = {"words": words_ms, "run": round(answer.seconds * 1000)}  # a refusal keeps nothing
-        model.start(page, notes, answer, window_id)  # step 1 waits for the page script, when the model can run
+        # A games question is answered from the games stored with the streams. The agent reads one
+        # stream (with its games), so it may answer about the one open; never across streams.
+        local_games = q["intent"] == "games" and (
+            not agent_mode or q["time"] != "last_stream"
+            or any(notes.get(k) for k in ("game_issue", "game_previous", "game_latest", "game_pair"))
+        )
+        deterministic = (
+            local_games or notes.get("no_earlier") or notes.get("unobservable")
+            or (q["intent"] == "first_mention" and q.get("sort") == q_mod.COUNT_MENTIONS)
+            or q["reason"] == "make_clip"
+            # the agent reads the viewer clips stored with a stream; the word search doesn't
+            or (q["reason"] == "clip_activity" and not agent_mode)
+            or (notes.get("moment_id") and q["intent"] in (*q_mod.TEXT_INTENTS, "top_emotes"))
+        )
+        if not deterministic:
+            model.start(page, notes, answer, scope.get("moment_id"))
     ids = [] if refused else answer.ids
     thread = thread_id or secrets.token_hex(8)
     ask_id = _store(
@@ -363,8 +474,21 @@ def edit(page: Any, ask_id: int, toks: list[str], *, drop: str | None = None, ad
         "ignored": checked.ignored,
         "edited": {"added": [t for t in chip if t not in was], "dropped": [t for t in was if t not in chip]},
     }
-    if (stored.get("notes") or {}).get("stream_time"):
+    before = stored.get("notes") or {}
+    if before.get("stream_time"):
         notes["stream_time"] = True
+    if q["channel"] == stored["query"]["channel"] and q["time"] == stored["query"]["time"]:
+        for key in ("stream_id", "stream_channel", "span", "moment_id", "last_hour"):
+            if key in before:
+                notes[key] = before[key]
+    keep = ("catch_up",) if q["intent"] == "find_moments" else ()
+    if q["intent"] == "games":
+        keep = ("game_question", "game_detail", "game_edge")
+        if q["channel"] == stored["query"]["channel"] and q["time"] == stored["query"]["time"]:
+            keep += ("game_previous", "game_latest", "game_pair", "game_issue")
+    for key in keep:
+        if before.get(key):
+            notes[key] = before[key]
     if (stored.get("notes") or {}).get("at_bare_two_part"):
         notes["at_bare_two_part"] = True
     wid = stored.get("window_id") if q["intent"] in PER_WINDOW else None
@@ -374,7 +498,8 @@ def edit(page: Any, ask_id: int, toks: list[str], *, drop: str | None = None, ad
     refused = q["intent"] == "cant_answer" and q["reason"] in REFUSALS
     if not refused:
         notes["ms"] = {"words": words_ms, "run": round(answer.seconds * 1000)}
-        model.after_edit(page, notes, answer)  # edited chips skip step 1
+        if q["intent"] != "games":
+            model.after_edit(page, notes, answer)  # edited chips skip step 1
     ids = [] if refused else answer.ids
     new_id = _store(
         page, thread_id=row["thread_id"], now=now, question=None, query=q, window_id=answer.window_id, notes=notes,

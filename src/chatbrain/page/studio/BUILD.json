@@ -1,6 +1,6 @@
 {
-  "lab_branch": "claude/run-panel-20261210",
-  "lab_commit": "6e4fcbe8f5eae61d6a34394b6b46c0bde0c779da",
+  "lab_branch": "claude/astra-lab-integration-20261212",
+  "lab_commit": "a13215fcc662513d109a07ded93404e56efd45a8",
   "lab_dirty": false,
   "base": "/studio/"
 }

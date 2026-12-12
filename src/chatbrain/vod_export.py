@@ -1,5 +1,5 @@
 """Privacy-hardened Twitch VOD exporter: turns a public Twitch VOD (or local VOD chat JSON)
-into a strict ``chatbrain-export/4`` file (``/2`` without the clip lookup) ready for ``chatbrain import``.
+into a strict ``chatbrain-export/5`` file (``/2`` without the clip lookup) ready for ``chatbrain import``.
 
 Security & privacy invariants (matching ``docs/export-format.md`` and ``AGENTS.md``):
 - Only ``https://gql.twitch.tv`` is permitted for live VOD fetches, with ``trust_env=False``
@@ -45,10 +45,12 @@ from .export_format import (
     ACTIVITY_BIN_S,
     EXPORT_FORMAT_V2,
     EXPORT_FORMAT_V4,
+    EXPORT_FORMAT_V5,
     MAX_ACTIVITY_BINS,
     MAX_CHATTERS,
     MAX_CLIP_VIEWS,
     MAX_CLIPS,
+    MAX_GAMES,
     MAX_TEXT_LIFETIME,
     MAX_TITLE_CHARS,
     MIN_MESSAGE_AGE,
@@ -59,6 +61,7 @@ from .export_format import (
     Emote,
     Export,
     ExportRejected,
+    GameSegment,
     Message,
     StreamActivity,
     Window,
@@ -92,6 +95,14 @@ _META_QUERY = (
 _CLIPS_QUERY = (
     "query($id: ID!, $after: Cursor) { video(id: $id) { clips(first: 100, after: $after) {"
     " edges { cursor node { title videoOffsetSeconds viewCount } } pageInfo { hasNextPage } } } }"
+)
+# The games played on one VOD: Twitch's GAME_CHANGE chapters (game, start, length) and the VOD's own
+# game for one that never changed. Broadcaster metadata only.
+_GAMES_QUERY = (
+    "query($id: ID!) { video(id: $id) { lengthSeconds game { name displayName }"
+    " moments(momentRequestType: VIDEO_CHAPTER_MARKERS, types: [GAME_CHANGE]) { edges { node {"
+    " type positionMilliseconds durationMilliseconds description"
+    " details { ... on GameChangeMomentDetails { game { name displayName } } } } } } } }"
 )
 # A channel's newest past broadcasts: IDs, start times and lengths only (``scale-run``, ``watch``).
 _RECENT_QUERY = (
@@ -181,6 +192,7 @@ class VodExportResult:
     truncated: bool = False
     clips: int = 0
     scrubbed: scrub.Counts = dataclasses.field(default_factory=scrub.Counts)  # counts only
+    games: int | None = None  # games-played parts exported; None when they weren't looked up
 
 
 # --- Input parsing & GQL client -----------------------------------------------------------------
@@ -981,6 +993,86 @@ def fetch_vod_clips(
     return tuple(found[:MAX_CLIPS])
 
 
+# --- Games played (format /5) ------------------------------------------------------------------
+
+
+def _game_name(raw: Any) -> str | None:
+    """A game's shown name (``displayName``, else ``name``), cleaned like a title."""
+    if not isinstance(raw, dict):
+        return None
+    return _clean_title(raw.get("displayName")) or _clean_title(raw.get("name"))
+
+
+def game_parts(raw: Sequence[tuple[int, int, str]], duration_s: int) -> tuple[GameSegment, ...]:
+    """``(position_ms, length_ms, name)`` chapters as parts inside ``[0, duration_s)``: whole seconds,
+    in time order, each cut where the next starts, one part per run of the same game, at most
+    ``MAX_GAMES``. A part left with no length goes."""
+    out: list[GameSegment] = []
+    rows = sorted((p, n, name) for p, n, name in raw if p >= 0 and n > 0)
+    for i, (pos_ms, len_ms, name) in enumerate(rows):
+        start = pos_ms // 1000
+        end = min(duration_s, -(-(pos_ms + len_ms) // 1000))  # round the end up to the second
+        if i + 1 < len(rows):
+            end = min(end, rows[i + 1][0] // 1000)
+        if out:
+            start = max(start, out[-1].end_s)
+        if end <= start:
+            continue
+        if out and out[-1].name == name and out[-1].end_s == start:
+            out[-1] = GameSegment(out[-1].offset_s, end - out[-1].offset_s, name)
+        else:
+            out.append(GameSegment(start, end - start, name))
+    return tuple(out[:MAX_GAMES])
+
+
+def fetch_vod_games(
+    client: httpx.Client,
+    vod_id: str,
+    *,
+    duration_s: int | None = None,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[GameSegment, ...] | None:
+    """Best-effort: the games played on the VOD, inside ``[0, duration_s)`` (default: the VOD's length).
+
+    One GQL request. A VOD whose game never changed has no chapters: it is one part, the whole VOD,
+    on the VOD's game. Returns None when Twitch refused, errored or answered oddly (nobody knows),
+    so the games never fail an export; ``()`` when the VOD has no game at all.
+    """
+    payload = {"query": _GAMES_QUERY, "variables": {"id": vod_id}}
+    try:
+        r = _post_gql(client, payload, label="games", max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep)
+        doc = r.json()
+    except (VodExportError, ValueError):
+        return None
+    video = (doc.get("data") or {}).get("video") if isinstance(doc, dict) and not doc.get("errors") else None
+    if not isinstance(video, dict):
+        return None
+    length = video.get("lengthSeconds")
+    span = duration_s if duration_s is not None else length
+    if type(span) is not int or span < 1:
+        return None
+    moments = video.get("moments")
+    edges = moments.get("edges") if isinstance(moments, dict) else None
+    if not isinstance(edges, list):
+        return None
+    raw: list[tuple[int, int, str]] = []
+    for edge in edges:
+        node = edge.get("node") if isinstance(edge, dict) else None
+        if not isinstance(node, dict) or node.get("type") != "GAME_CHANGE":
+            continue
+        pos, dur = node.get("positionMilliseconds"), node.get("durationMilliseconds")
+        details = node.get("details") if isinstance(node.get("details"), dict) else {}
+        name = _game_name(details.get("game")) or _clean_title(node.get("description"))
+        if type(pos) is int and type(dur) is int and name:
+            raw.append((pos, dur, name))
+    if raw:
+        return game_parts(raw, span)
+    game = _game_name(video.get("game"))
+    return (GameSegment(0, span, game),) if game else ()
+
+
 # --- Third-party emote fetchers & tagging (7TV / BTTV / FFZ) ------------------------------------
 
 
@@ -1443,12 +1535,15 @@ def build_vod_export(
     truncated: bool = False,
     full_chat: bool = True,
     clips: Sequence[Clip] | None = None,
+    games: Sequence[GameSegment] | None = None,
 ) -> VodExportResult:
-    """Build and strictly validate a ``chatbrain-export/4`` payload from VOD metadata & comments.
+    """Build and strictly validate a ``chatbrain-export/5`` payload from VOD metadata & comments.
 
     With ``clips`` (even empty: they were looked up) the payload is ``chatbrain-export/4``: it
-    carries them and the emote counts on the stream. ``None`` means nobody looked, so it stays
-    ``/2``, with neither: a ``/4`` with no clips would wipe the stream's stored ones on import.
+    carries them and the emote counts on the stream; with ``games`` too (even empty) it is ``/5``
+    and carries the games played, cut to the exported span. ``clips`` None means nobody looked, so
+    it stays ``/2``, with none of them: a ``/4`` with no clips would wipe the stream's stored ones
+    on import.
     """
     if language is not None:
         meta = VodMeta(
@@ -1510,10 +1605,15 @@ def build_vod_export(
             and (title := _clean_clip_title(scrub.scrub(c.title, names, {}, counts))) is not None
         )[:MAX_CLIPS]
         activity = dataclasses.replace(activity, clips=kept_clips)
+        if games is not None:
+            span_s = int((activity.ended_at - activity.started_at).total_seconds())
+            parts = [(g.offset_s * 1000, g.length_s * 1000, g.name) for g in games]
+            activity = dataclasses.replace(activity, games=game_parts(parts, span_s))
     else:
         activity = dataclasses.replace(activity, emote_people=None, top_emotes=None, emote_names=())
+    fmt = EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V4 if activity.games is None else EXPORT_FORMAT_V5
     exp = Export(
-        format=EXPORT_FORMAT_V2 if clips is None else EXPORT_FORMAT_V4,
+        format=fmt,
         exported_at=exported_at,
         source="vod",
         windows=tuple(windows),
@@ -1533,6 +1633,7 @@ def build_vod_export(
         truncated=truncated,
         clips=len(kept_clips),
         scrubbed=counts,
+        games=None if activity.games is None else len(activity.games),
     )
 
 
@@ -1558,11 +1659,13 @@ def export_vod(
 ) -> VodExportResult:
     """Fetch a Twitch VOD (or load a local JSON dump) and return a validated export.
 
-    A live fetch also reads the VOD's viewer clip titles (unless ``viewer_clips`` is False) and
-    writes ``chatbrain-export/4``, with the emote counts; a local JSON dump writes ``/2``.
+    A live fetch also reads the VOD's viewer clip titles and the games played (unless
+    ``viewer_clips`` is False) and writes ``chatbrain-export/5``, with the emote counts (``/4`` when
+    the games lookup failed); a local JSON dump writes ``/2``.
     """
     truncated = False
     clips: tuple[Clip, ...] | None = None
+    games: tuple[GameSegment, ...] | None = None
     if from_json is not None:
         meta, comments = load_vod_json(from_json)
     elif vod_spec:
@@ -1588,6 +1691,9 @@ def export_vod(
                 clips = fetch_vod_clips(
                     client, vod_id, duration_s=duration_s, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
                 )
+                games = fetch_vod_games(
+                    client, vod_id, duration_s=duration_s, max_retries=max_retries, retry_base_s=retry_base_s, sleep=sleep
+                )
     else:
         raise VodExportError("Provide a Twitch VOD ID/URL or --from-json PATH")
 
@@ -1611,4 +1717,5 @@ def export_vod(
         truncated=truncated,
         full_chat=full_chat,
         clips=clips,
+        games=games,
     )

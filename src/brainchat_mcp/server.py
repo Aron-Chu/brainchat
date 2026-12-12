@@ -4,8 +4,8 @@ An MCP client is another hosted AI, and real chat may reach only ModelGateway, t
 commands. So the Tier 0 tools answer with counts, status codes, versions, numbers and timestamps only,
 and since the owner's decision of 9 Dec 2026 ``brainchat_ask`` and ``brainchat_find`` return
 BrainChat's answer sentences, times and links, never chat lines or names (``answers.py``). Started
-with ``--provider modelgateway``, asks may send chat to ModelGateway as the page does; by default
-nothing leaves the PC.
+with ``--provider modelgateway``, asks may send chat to ModelGateway as the page does. In the default
+mode no model runs. The calling app receives the tool reply in both modes.
 
 - It refuses to start without a safe ``CHATBRAIN_DATA`` (``paths.resolve``).
 - It lists six tools, each with its input and output JSON Schema. ``call_tool`` is the one way in:

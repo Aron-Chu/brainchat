@@ -1055,6 +1055,50 @@ def _interpret(nr: gateway.GatewayNarrator) -> dict[str, Any]:
     return nr.interpret("show moments", schema={"channels": [], "emotes": []}, previous=None, previous_rows=[])
 
 
+@pytest.mark.parametrize("mode", ["success", "again", "cancel", "late", "probe"])
+def test_classic_empty_reply_retry_has_one_budget_and_one_model(mode):
+    now = [0.0]
+    stop = threading.Event()
+    attempts = []
+
+    def handler(req):
+        if req.url.path.endswith("/chat/completions"):
+            attempts.append((json.loads(req.content)["model"], req.extensions["timeout"]["read"]))
+            if len(attempts) == 1:
+                now[0] += 4.9 if mode == "late" else 2.0
+                if mode == "cancel":
+                    stop.set()
+                return _chat_completion("")
+            return _chat_completion("  " if mode == "again" else _valid_query_json())
+        return _three_model_handler([], {})(req)
+
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, model="gpt-6.2-sol", transport=httpx.MockTransport(handler), allow_fallback=False,
+        timeout_s=5.0, max_attempts=1 if mode == "probe" else 3, clock=lambda: now[0],
+    )
+    try:
+        def ask():
+            return nr.interpret("show moments", schema={}, previous=None, previous_rows=[], stop=stop)
+
+        if mode == "success":
+            assert ask()["intent"] == "list_moments"
+        elif mode == "cancel":
+            with pytest.raises(narrator.Stopped):
+                ask()
+        else:
+            with pytest.raises(narrator.StepFailed) as exc:
+                ask()
+            assert exc.value.code == "empty"
+        assert attempts == [("gpt-6.2-sol", 5.0)] + (
+            [("gpt-6.2-sol", 3.0)] if mode in ("success", "again") else []
+        )
+        stats = nr.stats_summary()
+        assert stats["failovers"] == 0
+        assert stats["models"]["gpt-6.2-sol"]["failed"]["empty"] == (2 if mode == "again" else 1)
+    finally:
+        nr.close()
+
+
 def test_a_model_that_just_timed_out_is_not_tried_first_on_the_next_interactive_ask() -> None:
     attempts: list[str] = []
     behaviour = {"gpt-6.2-sol": "timeout"}

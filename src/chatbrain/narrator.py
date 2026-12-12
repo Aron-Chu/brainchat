@@ -57,7 +57,7 @@ CAPTION_PREDICT = 200  # step 2 output tokens at most
 CAPTION_CHARS = 1200
 EVIDENCE_MAX = 5
 SENTENCES_MAX = 3
-PROMPT_VERSION = "cb_ask_2026_11_09_v1"
+PROMPT_VERSION = "cb_ask_2026_12_12_v2"
 
 ON_STREAM_CAUSE = "Chat alone can't show what happened on stream, so the cause is unknown."
 NOT_SURE_ABOUT = {
@@ -364,10 +364,16 @@ _KEYS_HELP = (
     " one Moment (by at, ref or the Moment being asked about); explain_answer says why BrainChat thinks so;"
     " count counts Moments, by value, channel, stream, period or day; trend compares over time, by day or"
     " stream; emote_meaning says what one emote means; top_emotes ranks the most used emotes across stored"
-    " windows; cant_answer needs a reason.",
-    "doing, aimed, feels, tone, spread: label values; a Moment matches when it shows every value asked.",
+    " windows; games says which games (Twitch categories) streams played, from the games stored with them;"
+    " cant_answer needs a reason.",
+    "first_mention finds when chat said a phrase or, with sort lines, how often it did. search_chat finds"
+    " a remembered passage or what chat said about a topic. Both need phrase copied from the question"
+    " (subject only) and default to time all. A topic in chat can name something on screen.",
+    "doing, aimed, feels, tone, spread: a Moment must match every filter. Include only labels the user"
+    " asks for. A requested dimension goes in about, leaving its possible values open.",
     "is: not_sure, needs_review, labeled (the owner's own label), has_cause (a cause note), has_text (chat text kept).",
-    "emote, channel: only names the schema lists. phrase: words quoted in the question, word for word.",
+    "emote, channel: only names the user specifies from the allowed lists. For other intents phrase is"
+    " a quoted filter. Leave unquoted labels out of phrase.",
     "time: last_stream, 24h (today), 7d (this week), 14d, all. at: a clock time HH:MM or stream time H:MM:SS"
     " (e.g. 21:14, 1:42:00, 0:41:20). min_posters: at least"
     " that many posters joining. sort: posters, lines, rate, newest, oldest, least_sure. limit: 1-20.",
@@ -392,7 +398,12 @@ _RULES = (
     "A vague question (\"was it good?\") is a count about doing by value over the last stream.",
     "Asking for the most used, top, or most popular emote(s) uses intent top_emotes with emote [] (keep limit at 5"
     " unless a number is asked).",
-    "A follow-up returns the whole new query: keep what the user didn't change and set follow_up to refine;"
+    "Use count for yes/no questions about reactions. For a distribution, use about with by value."
+    " A change across days or streams is a trend, defaulting to 14d.",
+    "When asked for uncertain Moments use is [\"not_sure\"]. Rank least confidence first with"
+    " sort least_sure. Status filters and emote_meaning default to all time.",
+    "A new question starts blank. A follow-up returns the whole new query: keep what the user didn't change"
+    " and set follow_up to refine;"
     " a question about one row of the previous answer sets ref and follow_up about_result.",
 )
 

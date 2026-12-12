@@ -40,7 +40,7 @@ KEYS = (
 )  # fmt: skip
 INTENTS = (
     "find_moments", "top_moments", "moment_detail", "explain_answer", "count", "trend", "emote_meaning",
-    "top_emotes", "first_mention", "search_chat", "cant_answer",
+    "top_emotes", "first_mention", "search_chat", "games", "cant_answer",
 )  # fmt: skip
 TEXT_INTENTS = ("first_mention", "search_chat")  # answered from the text index; they need ``phrase``
 COUNT_MENTIONS = "lines"  # a first_mention's sort when it asks how many times, not when first
@@ -58,7 +58,7 @@ BY = ("value", "channel", "stream", "period", "day")
 TREND_BY = ("day", "stream")
 REASONS = (
     "identity", "traits", "single_message", "as_streamer", "outbound", "off_topic", "on_stream", "unresolved_ref",
-    "streamer_said", "line_count",
+    "streamer_said", "line_count", "make_clip", "clip_activity", "no_earlier",
 )  # fmt: skip
 LIMIT_DEFAULT, LIMIT_MIN, LIMIT_MAX = 5, 1, 20
 POSTERS_MAX = 10000
@@ -473,6 +473,8 @@ def chips(
         k = t.split(":", 1)[0]
         if k in _NO_CHIP or t == "limit:5":
             continue
+        if query.get("intent") == "games" and (k == "sort" or t == "time:last_stream"):
+            continue  # one stream's (or Moment's) games: no sort applies; a period back from now does
         if text and k == "sort":  # a sort means nothing to a text answer, but "how many times" does
             if query.get("intent") == "first_mention" and t == f"sort:{COUNT_MENTIONS}":
                 out.append(Chip(t, "asks: how many times", "filter", t in kept))

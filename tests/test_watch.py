@@ -22,7 +22,7 @@ from test_vod_export import SECRET_KEY, _empty_emote_transport
 from chatbrain import cli, gateway, ingest, teacher, vod_export, watch
 from chatbrain.picks import commands
 from chatbrain.picks.replayforge import MemoryLink
-from chatbrain.export_format import MAX_TEXT_LIFETIME
+from chatbrain.export_format import MAX_TEXT_LIFETIME, iso
 from chatbrain.store import Store
 
 
@@ -108,6 +108,8 @@ def test_channels_are_added_listed_and_removed(env, capsys):
     assert env("watch", "list") == 0
     assert "watch: no channels" in capsys.readouterr().out
     assert env("watch", "run") == 2
+    with Store(env.data / cli.DB_NAME) as store:
+        assert not watch.recent_runs(store)
     assert (f"watch: no channels; add StreamPulse's top live ones: uv run chatbrain --data-dir {env.data}"
             " watch add --from-streampulse") in capsys.readouterr().out
 
@@ -893,6 +895,8 @@ def test_only_one_run_at_a_time(env, capsys):
         assert env("watch", "run") == 0
     out = capsys.readouterr().out
     assert "watch: another watch run is going; this one stops" in out
+    with Store(env.data / cli.DB_NAME) as store:
+        assert not watch.recent_runs(store)
     assert env.twitch.comment_pages == 0 and env.gw.calls == 0
 
 
@@ -916,3 +920,198 @@ def test_picks_are_sent_when_replayforge_is_set_up(env, monkeypatch, capsys):
     _no_chat(out)
     for r in fake_rf.pick_requests:
         _no_chat(r.content.decode("utf-8"))
+
+
+def test_watch_list_says_first_how_the_last_run_went_and_why_one_failed(env, capsys):
+    """The hourly task may show no result of its own, so watch list starts with the last run, the
+    last clean run and the last failure with its reason (Codex audit BC-AUD-04, 11 Dec 2026)."""
+    gone = "919990000"  # listed, but Twitch has no such VOD when asked for it
+    env.twitch.recent["fakechan01"].insert(0, gone)
+    assert env("watch", "add", "fakechan01") == 0
+    assert env.at(env.now) == 1
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    first = out.splitlines()[0]
+    assert first.startswith(f"last run: {env.now.strftime('%Y-%m-%dT%H:%M:%S')}") and ", failed (exit 1): " in first
+    assert "1 stream(s) failed to import" in first and "eligible for retry" in first
+    assert f"last clean run: none in the last {watch.KEEP.days} days" in out
+    assert "last failure:" not in out  # the last run is the failure
+    assert out.index("last run:") < out.index("watch: 1 channel(s)")
+    _no_chat(out)
+
+    env.twitch.recent["fakechan01"].remove(gone)  # Twitch lists it no more: the next run is clean
+    assert env.at(env.now + timedelta(hours=1)) == 0
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    later = (env.now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    assert out.splitlines()[0].startswith(f"last run: {later}") and out.splitlines()[0].endswith(", ok")
+    assert "last clean run" not in out  # the last run is the clean one
+    assert (f"last failure: {env.now.strftime('%Y-%m-%dT%H:%M:%S')}" in out
+            and "failed (exit 1): 1 stream(s) failed to import" in out)  # fmt: skip
+    _no_chat(out)
+
+
+def test_a_run_stopped_by_an_error_says_so_in_watch_list(env, monkeypatch, capsys):
+    assert env("watch", "add", "fakechan01") == 0
+
+    def boom(*a, **k):
+        raise RuntimeError("zzqx made-up failure text")  # never stored or printed by watch list
+
+    monkeypatch.setattr(cli, "_quiet_import", boom)
+    with pytest.raises(RuntimeError):
+        env.at(env.now)
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    assert "failed (exit 1): interrupted" in out.splitlines()[0]
+    assert "final totals unknown" in out and "zzqx" not in out
+    assert "did not finish" not in out
+    _no_chat(out)
+
+
+def test_run_status_reads_old_stores_and_counts_a_run_that_never_finished(tmp_path):
+    with Store(tmp_path / "db.sqlite") as store:
+        with store.lock:
+            store.conn.executescript(  # watch_runs from before 11 Dec 2026: no note
+                "CREATE TABLE watch_runs (id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,"
+                " imported INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,"
+                " failed INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0, code INTEGER);"
+                "INSERT INTO watch_runs (started_at, finished_at, code) VALUES"
+                " ('2026-12-01T00:00:00Z', '2026-12-01T00:10:00Z', 0);"
+            )
+        watch.ensure(store)
+        watch.ensure(store)  # twice is fine
+        last, clean, failure = watch.run_status(store)
+        assert last == clean and last.code == 0 and last.note is None and failure is None
+
+        t = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        watch.start_run(store, t)  # killed: never finished
+        last, _, failure = watch.run_status(store)
+        assert last.finished_at is None and failure is None  # the newest may still be going
+        ok = watch.start_run(store, t + timedelta(hours=1))
+        watch.finish_run(store, ok, t + timedelta(hours=1), imported=0, done=0, failed=0, calls=0, code=0,
+                         reasons={"lookup": 1})  # fmt: skip
+        last, clean, failure = watch.run_status(store)
+        assert last == clean and last.note is None
+        assert failure is not None and failure.started_at == iso(t) and failure.finished_at is None
+        bad = watch.start_run(store, t + timedelta(hours=2))
+        watch.finish_run(store, bad, t + timedelta(hours=2), imported=0, done=0, failed=1, calls=0, code=1,
+                         reasons={"x" * 400: 1, "lookup": 2, "gateway": -1})  # fmt: skip
+        last, clean, failure = watch.run_status(store)
+        assert last == failure and clean.started_at == iso(t + timedelta(hours=1))
+        assert json.loads(failure.note) == {"lookup": 2}
+        with store.transaction() as conn:  # old free-form notes must stay out of the status display
+            conn.execute("UPDATE watch_runs SET note = 'zzqx legacy' WHERE id = ?", (bad,))
+        assert "zzqx" not in " ".join(cli._watch_status(store))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_last_import_failure_needs_manual_action_even_in_mixed_batch(env, capsys, mixed):
+    terminal, retry = "919990000", "919980000"
+    env.twitch.recent["fakechan01"] = [terminal]
+    assert env("watch", "add", "fakechan01") == 0
+    for i in range(watch.MAX_TRIES - 1):
+        assert env.at(env.now + timedelta(hours=i)) == 1
+    if mixed:
+        env.twitch.recent["fakechan01"].append(retry)
+    assert env.at(env.now + timedelta(hours=watch.MAX_TRIES)) == 1
+    assert _vods(env)[terminal].state == "gave_up"
+    if mixed:
+        assert _vods(env)[retry].state == "failed"
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    status = capsys.readouterr().out.splitlines()[0]
+    assert "1 import(s) given up" in status and "export-vod VOD --import" in status
+    assert ("1 stream(s) failed to import" in status and "eligible for retry" in status) == mixed
+    assert "next run" not in status
+    assert env.at(env.now + timedelta(hours=watch.MAX_TRIES + 1)) == int(mixed)
+    assert _vods(env)[terminal].tries == watch.MAX_TRIES
+
+
+def test_watch_notes_store_only_codes_and_counts_for_lookup_import_and_gateway_errors(env, monkeypatch, capsys):
+    assert env("watch", "add", "fakechan01", "fakechan02", "fakechan03") == 0
+    lookup, read = vod_export.channel_vods, cli._quiet_import
+
+    def channels(ch, *args, **kwargs):
+        if ch != "fakechan01":
+            raise vod_export.VodExportError("zzqx lookup")
+        return lookup(ch, *args, **kwargs)
+
+    def import_vod(store, data, now, args, vod_id, **kwargs):
+        if vod_id == "910010000":
+            return 1, {}, 0.0, "export-vod: zzqx import"
+        return read(store, data, now, args, vod_id, **kwargs)
+
+    def check(self):
+        raise gateway.GatewayError("zzqx gateway")
+
+    monkeypatch.setattr(vod_export, "channel_vods", channels)
+    monkeypatch.setattr(cli, "_quiet_import", import_vod)
+    monkeypatch.setattr(gateway.GatewayNarrator, "check", check)
+    assert env.at(env.now) == 1
+    with Store(env.data / cli.DB_NAME) as store:
+        last, _, _ = watch.run_status(store)
+        assert json.loads(last.note) == {"lookup": 2, "import_retry": 1, "gateway": 1}
+        assert watch.vods(store)["910010000"].note == "import_failed"
+    assert "zzqx" not in capsys.readouterr().out
+    assert env("watch", "list") == 0
+    status = capsys.readouterr().out.splitlines()[0]
+    assert "zzqx" not in status and "fakechan" not in status
+    assert "2 channel" in status and "model" in status and "eligible for retry" in status
+
+
+def test_interruption_preserves_import_and_model_call_for_daily_cap(env, monkeypatch, capsys):
+    assert env("watch", "add", "fakechan01") == 0
+    ask = cli._scale_ask
+
+    def stop_after_ask(*args, **kwargs):
+        # The completed import is already durable when the model starts.
+        assert watch.recent_runs(args[0])[0][1:7] == (None, 1, 0, 0, 0, None)
+        ask(*args, **kwargs)
+        raise RuntimeError("zzqx interrupted after a call")
+
+    monkeypatch.setattr(cli, "_scale_ask", stop_after_ask)
+    with pytest.raises(RuntimeError):
+        env.at(env.now, "--daily-calls", "1")
+    assert env.gw.calls == 1
+    with Store(env.data / cli.DB_NAME) as store:
+        assert watch.calls_since(store, env.now - timedelta(hours=24)) == 1
+        assert watch.recent_runs(store)[0][2:7] == (1, 0, 0, 1, 1)
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    assert "1 imported" in out and "1 call(s)" in out and "final totals unknown" in out
+    assert "zzqx" not in out
+    assert env.at(env.now + timedelta(hours=1), "--daily-calls", "1") == 0
+    assert "1 of 1 call(s) for today used, 0 for this run" in capsys.readouterr().out
+    assert env.gw.calls == 1
+
+
+def test_unfinished_run_shows_a_next_step_and_unknown_totals(env, capsys):
+    assert env("watch", "add", "fakechan01") == 0
+    with Store(env.data / cli.DB_NAME) as store:
+        run = watch.RunProgress(watch.start_run(store, env.now), imported=1, calls=2)
+        run.checkpoint(store)  # simulate a process killed between batches
+    with Store(env.data / cli.DB_NAME) as store:
+        assert watch.calls_since(store, env.now - timedelta(hours=24)) == 2
+    capsys.readouterr()
+    assert env("watch", "list") == 0
+    out = capsys.readouterr().out
+    status = out.splitlines()[0]
+    assert "still going" in status and "watch run" in status and "final totals unknown" in status
+    assert "Recorded so far: 1 imported, 0 done, 0 failed, 2 call(s)" in out
+
+
+def test_watch_note_bounds_cover_all_reasons_and_ignore_free_text(tmp_path):
+    with Store(tmp_path / "db.sqlite") as store:
+        watch.ensure(store)
+        t = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        counts = dict.fromkeys(watch.REASONS, 999_999_999)
+        watch.finish_run(store, watch.start_run(store, t), t, imported=0, done=0, failed=1, calls=0, code=1,
+                         reasons=counts)  # fmt: skip
+        last, _, _ = watch.run_status(store)
+        assert len(last.note) <= watch.NOTE_MAX and watch.reason_counts(last.note) == counts
+        for old in ('{"lookup":"zzqx"}', '{"zzqx":1}', "zzqx" * 100):
+            assert watch.describe_failure(old) == "no reason recorded"

@@ -2,8 +2,9 @@
 
 Studio (the design lab's React page) can draw its timeline and answer from this engine instead of
 its fixtures. Both routes sit on the same server as the page (``127.0.0.1:14612``, the same Host
-check and the same guard against posts from another site). The world route returns numbers and
-labels only; the ask route also returns the written answer, which can quote chat (speakers as ``s1``…):
+check and the same guard against posts from another site). The world routes return counts and
+labels, and while a Moment's text is kept a few of its chat lines (speakers as ``s1``…, below); the
+ask route also returns the written answer, which can quote chat (speakers as ``s1``…):
 
 - ``GET /api/v1/world``: every stream with its people-chatting counts per 10 s (``null`` where a
   bin was not recorded; no list at all when the counts are missing or expired), its emote counts
@@ -38,9 +39,10 @@ labels only; the ask route also returns the written answer, which can quote chat
 
 Studio is served by this same server (``/studio``), so it shows chat as the page does, under the
 same text expiry (C19): while a Moment's text shows, the world carries up to ``PREVIEW_LINES`` of
-its chat lines nearest its anchor, and ``GET /api/v1/moments/<window_id>/lines`` returns all of
-them (at most ``LINES_MAX``) for the opened Moment. A line is its time into the stream, its
-per-window speaker (``s1``…), its text and its emote IDs; once the text expires both send none.
+its chat lines nearest its anchor. ``GET /api/v1/moments/<window_id>/lines`` returns the first
+``LINES_MAX`` lines by time, breaking ties by message ID, and the full count in ``total``.
+A line carries the stream offset, per-window speaker (``s1``…), text and emote IDs.
+Once the text expires both routes send no lines.
 No message ID, login, display name or any value stable across windows is sent.
 
 Emotes: each Moment carries its most-used emote IDs with counts (from its counts, kept after text
@@ -200,7 +202,7 @@ def _error(status: int, message: str) -> JSONResponse:
 
 def world_rev(page: app_mod.Page) -> str:
     """A short tag that changes when the stored windows, labels, predictions, suggestions or counts
-    (emote counts included) change."""
+    (emote counts and games played included) change."""
     with page.store.lock:
         row = page.store.conn.execute(
             "SELECT (SELECT COUNT(*) FROM windows), (SELECT COALESCE(MAX(id), 0) FROM labels),"
@@ -208,7 +210,9 @@ def world_rev(page: app_mod.Page) -> str:
             " (SELECT COUNT(*) FROM stream_activity), (SELECT COUNT(*) FROM stream_activity_expired),"
             " (SELECT COUNT(*) FROM windows WHERE text_state = 'expired'),"
             # a re-export's newer counts, and a stream that gained (or lost) its emote counts
-            " (SELECT MAX(imported_at) FROM stream_activity), (SELECT COUNT(emotes_json) FROM stream_activity)"
+            " (SELECT MAX(imported_at) FROM stream_activity), (SELECT COUNT(emotes_json) FROM stream_activity),"
+            # games played that `fill-games` stored after the import, which leaves imported_at as it was
+            " (SELECT COUNT(games_json) FROM stream_activity)"
         ).fetchone()
     return hashlib.sha256(json.dumps(list(row)).encode()).hexdigest()[:12]
 
@@ -589,6 +593,9 @@ class WorldCache:
                     "stream_id": s.stream_id,
                     "channel": s.channel,
                     "title": act.title if act is not None else None,
+                    # the games Twitch had the stream under (export /5), in order; None: never looked up
+                    "games": ([{"offset_s": g.offset_s, "length_s": g.length_s, "name": g.name} for g in act.games]
+                              if act is not None and act.games is not None else None),  # fmt: skip
                     "started_at": iso(base),
                     "duration_s": round((end - base).total_seconds(), 3),
                     "bin_s": act.bin_s if act is not None else 10,
@@ -866,9 +873,9 @@ def _reach(q: dict[str, Any], rows: list[dict[str, Any]], block: dict[str, Any] 
 
 def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | None:
     """The answer's ``hits`` block (a first mention, a count or a search: the times chat said it),
-    each row cut to ``HIT_KEYS``, with what was asked (``asked``: ``first``, ``count`` or
-    ``search``), how many streams the matches are in and what the search read (``reach``); or
-    None when it has none. Studio reads links, times and what it searched from here, never from the
+    each row cut to ``HIT_KEYS``, with what was asked (``asked``: ``first``, ``count``, ``search``
+    or ``recap``, what someone missed: one row per Moment), how many streams the matches are in
+    and what the search read (``reach``); or None when it has none. Studio reads links, times and what it searched from here, never from the
     sentence."""
     block = next((b for b in blocks if b.get("kind") == "hits"), None)
     if block is None:
@@ -881,7 +888,7 @@ def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | N
         "rows": rows,
         "total": total if isinstance(total, int) else len(rows),
         "streams": streams if isinstance(streams, int) else len({r.get("stream_id") for r in rows}),
-        "asked": asked if asked in ("first", "count", "search") else None,
+        "asked": asked if asked in ("first", "count", "search", "recap") else None,
         "reach": _reach(q, rows, block),
     }
 
@@ -906,7 +913,7 @@ RUN_WHY = {
 RUN_CONTEXT_KEYS = (
     "budget_s", "model_calls", "calls_max", "corrections", "cap_nudges", "tool_ms", "previous_turns",
     "tagged_emotes", "lines_seen", "part", "windows", "windows_read", "lines_read", "clip_titles", "emotes",
-    "stream_title", "chars",
+    "stream_title", "games", "chars",
 )  # fmt: skip
 RUN_TOOLS_MAX = 12
 RUN_ATTEMPTS_MAX = 12
@@ -991,7 +998,25 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
 
 
 def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
-    """One stored ask, re-run now, as the reply to ``POST /api/v1/ask``."""
+    """One stored ask, re-run now, as the reply to ``POST /api/v1/ask``.
+
+    - ``answer_model``: the model recorded on this answer when it was asked (None for a keyword
+      answer), whatever model a later ask would use.
+    - ``reach``: what the answer read, ``{channels, time, stream_id, from_s, to_s}`` as a ``hits``
+      block's (``ask.answer``); a games answer also sends ``time`` ``"stream"`` (one stream someone
+      opened or asked about by name: the previous one) and ``"range"`` for a Moment, a picked part or a
+      time asked; None for answers that don't set it.
+    - ``category_summary``: a games answer's games (intent ``games``), else None. Computed from the
+      game parts stored with each stream (the world's ``games``), on every re-run::
+
+        {"streams": int,   # streams read: 1 for one stream, a Moment or a part; 0 when none was found
+         "known": int,     # of those, streams with at least one game stored (never looked up: unknown)
+         "games": [{"name": str, "streams": int}],  # at most 5, most streams first, then by name;
+                           # in a Moment, a part or a time asked, only the games on in it
+         "partial": bool}  # known < streams, or more than 5 games
+
+      For one stream every ``streams`` in ``games`` is 1. The answer's sentence names every game.
+    """
     from .. import ask as ask_mod  # here: ``ask`` builds on ``page.app``
 
     x = ask_mod.one(page, ask_id, clock=_stream_clock(page))
@@ -1018,6 +1043,7 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "line": a.line_text,
         "caption": _caption_text(x.caption),
         "refined": bool(x.refined),
+        "answer_model": x.answer_model,
         "window_id": a.window_id,
         "ids": list(a.ids),
         "streams": streams,
@@ -1037,6 +1063,8 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "follow_ups": list(x.agent_follow_ups) if x.agent_follow_ups else [label for label, _toks in a.follow_ups],
         "hits": _hits(a.blocks, q),
         "run": _run(page, ask_id),
+        "reach": a.reach,
+        "category_summary": a.category_summary,
     }
 
 
@@ -1099,7 +1127,7 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
 
     @app.get("/api/v1/moments/{window_id}/lines")
     def api_moment_lines(window_id: str) -> JSONResponse:
-        """All of an opened Moment's chat lines (at most ``LINES_MAX``) while its text shows."""
+        """The full count and first ``LINES_MAX`` lines in time order while the Moment's text shows."""
         reply = moment_lines(page, window_id)
         if reply is None:
             return _error(404, "No such Moment.")

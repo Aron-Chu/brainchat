@@ -144,6 +144,8 @@ def test_agent_multi_step_tool_loop_html_and_api(world):
         assert data["intent"] == "agent"
         assert data["pending"] is None
         assert "Chat spammed KEKW heavily in [1]." in data["line"]
+        assert data["answer_model"] == "gpt-6.1-terra"
+        assert data["reach"] is None  # a preliminary keyword search is not what the agent checked
         assert data["ids"] == found[-1:]
         assert data["follow_ups"] == ["Summarize what happened before that"]
         assert any("Searched KEKW in chat" in s["label"] for s in data["steps"])
@@ -353,6 +355,42 @@ def test_agent_tools_never_return_expired_chat_text(world):
     search_res, s_touched = agent_mod._tool_search_chat(page, {"query": "a"}, default_stream_id=None)
     assert search_res["total_matching_lines"] == 0 and search_res["sample_lines"] == ""
     assert s_touched == []
+
+
+@pytest.mark.parametrize("question", ["Which arcade was he racing through?", "Tell me about yesterday's epic ending"])
+def test_failed_open_question_never_substitutes_a_moment_search(world, question):
+    from chatbrain.page import api
+
+    nr = _make_gateway(lambda req: httpx.Response(503, json={"error": "down"}))
+    try:
+        c = _agent_client(world, nr)
+        tid, ask_id, _loc = post_ask(c, question)
+        article = _run_model(c, ask_id)
+        assert "Please try again" in article and "Moments match" not in article
+        reply = api.asked(c.app.state.page, tid, ask_id)
+        assert reply["intent"] == "cant_answer" and reply["refused"] is None
+        assert reply["ids"] == [] and not reply["hits"] and not reply["follow_ups"]
+        assert "Please try again" in reply["line"] and "Moments match" not in reply["line"]
+        assert json.loads(world.store.ask(ask_id, c.app.state.page.now())["result_window_ids_json"]) == []
+    finally:
+        nr.close()
+
+
+def test_failed_agent_retains_an_explicit_local_phrase_lookup(world):
+    from chatbrain.page import api
+
+    nr = _make_gateway(lambda req: httpx.Response(503, json={"error": "down"}))
+    try:
+        c = _agent_client(world, nr)
+        tid, ask_id, _loc = post_ask(c, 'Where did chat say "nice"?')
+        _run_model(c, ask_id)
+        reply = api.asked(c.app.state.page, tid, ask_id)
+        assert reply["intent"] == "first_mention" and reply["how"] == "keywords"
+        # the steps and the run block say why no model answered (Wave 1); the lookup's line stays as it is
+        assert "nice" in reply["line"] and "local search" not in reply["line"]
+        assert reply["hits"]["rows"]
+    finally:
+        nr.close()
 
 
 def test_agent_rate_limit_fallback_and_deletion_invalidation(world):
@@ -681,7 +719,8 @@ def test_the_overview_and_prompt_no_longer_ask_for_a_coverage_hedge_on_every_ans
     assert "transcript" not in target["coverage_note"].lower() and target["speech_transcripts"] == "not loaded"
     assert "state that clearly" not in agent_mod.AGENT_SYSTEM
     assert "Say so only when the answer depends on what the streamer" in agent_mod.AGENT_SYSTEM
-    assert "- Answer in ONE short, plain sentence that always names how chat reacted" in agent_mod.AGENT_SYSTEM
+    assert "For reaction questions only" in agent_mod.AGENT_SYSTEM
+    assert "For factual questions give the requested fact" in agent_mod.AGENT_SYSTEM
     assert "Do not add a clause that the screen, footage, or transcripts can't confirm it" in agent_mod.AGENT_SYSTEM
     # counts, emotes and quoted lines only when asked (the owner's rule, 1 Dec 2026)
     assert "By default leave out line counts, poster counts, emote tallies" in agent_mod.AGENT_SYSTEM
@@ -1161,6 +1200,32 @@ def test_follow_up_may_cite_the_previous_turn_and_the_moment_it_was_asked_from(w
         nr.close()
 
 
+def test_a_count_suggested_in_an_earlier_question_is_not_evidence_for_the_follow_up(world):
+    # the thread's earlier questions went to the evidence whole, so "9876" asked about in turn one
+    # let turn two state it as what chat did
+    def script(msgs):
+        follow_up = any("previous_turns" in str(m.get("content", "")) for m in msgs)
+        if _tool_results(msgs) == 0:
+            return {"action": "tool", "tool": "get_stream_overview", "args": {}, "why": "Overview"}
+        if not follow_up:
+            return {"action": "answer", "answer": "Chat cheered.", "window_ids": [], "follow_ups": []}
+        return {"action": "answer", "answer": "Chat cheered 9876 times.", "window_ids": [], "follow_ups": []}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        thread, id1, _loc = post_ask(c, "Did chat cheer 9876 times?")
+        _run_model(c, id1)
+        n_first = len(bodies)
+        _t2, id2, _loc2 = post_ask(c, "and how often exactly?", thread_id=thread)
+        article = _run_model(c, id2)
+        follow = bodies[n_first:]
+        assert any(str(m.get("content", "")).startswith("Answer rejected: number 9876") for m in follow[-1]["messages"])
+        assert "9876" not in article
+    finally:
+        nr.close()
+
+
 def test_agent_does_not_wait_out_a_bench_it_answers_with_keywords_at_once(world, monkeypatch):
     wid = world.new_moments[0]
     nr, bodies = _scripted_gateway(
@@ -1171,14 +1236,14 @@ def test_agent_does_not_wait_out_a_bench_it_answers_with_keywords_at_once(world,
     try:
         c = _agent_client(world, nr)
         assert nr.state(fresh=True).ok
-        # a timeout benches the only model for 15 s: a person waiting gets the keyword answer now,
+        # a timeout benches the only model for 15 s: a person waiting gets an immediate retry message,
         # not after sitting out the bench (it used to wait up to 20 s here)
         nr._record_fail("gpt-6.1-terra", "timeout", cooldown=True, cooldown_s=gateway.TIMEOUT_COOLDOWN_S)
         _t, ask_id, _loc = post_ask(c, "Summarize the biggest moment")
         assert _ask_row(world, ask_id)[1]["notes"]["model"]["stage"] == "done"
         article = _run_model(c, ask_id)
         assert bodies == []  # no model call
-        assert "Grounded answer for" not in article and "keywords" in article
+        assert "Grounded answer for" not in article and "Please try again" in article and "Moments match" not in article
     finally:
         nr.close()
 
@@ -1210,7 +1275,7 @@ def _two_model_gateway(script, slow: set[str], calls: list[str]):
     return gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
 
 
-def test_an_ask_has_one_deadline_then_the_keyword_answer_stays_marked_as_such(world, monkeypatch):
+def test_one_deadline_reports_timeout_without_substituting_keyword_results(world, monkeypatch):
     import time as time_mod
 
     monkeypatch.setattr(agent_mod, "AGENT_TIMEOUT_S", 1.5)
@@ -1229,8 +1294,8 @@ def test_an_ask_has_one_deadline_then_the_keyword_answer_stays_marked_as_such(wo
         assert calls == ["gpt-6.2-sol"]  # it held the whole budget: no time left for another try
         agent_notes = _ask_row(world, ask_id)[1]["notes"]["agent"]
         assert agent_notes["status"] == "fallback" and agent_notes["reason"] == "timeout"
-        assert "No model answer within 2 s; the keyword answer stays" in article
-        assert "keywords" in article and "Grounded answer for" not in article
+        assert "No model answer within 2 s" in article
+        assert "timed out" in article and "Moments match" not in article and "Grounded answer for" not in article
 
         # The next ask doesn't start with the model that just timed out: the other one answers.
         calls.clear()
@@ -1266,7 +1331,7 @@ def test_the_deadline_covers_the_whole_ask_not_each_model_call(world, monkeypatc
         assert time_mod.monotonic() - t0 < 1.5 + 2.0  # the deadline plus page work, not 25 s
         assert calls[0] == "gpt-6.2-sol" and len(calls) >= 2
         assert "Read chat lines" in article  # the step that ran is shown
-        assert "No model answer within 2 s; the keyword answer stays" in article
+        assert "No model answer within 2 s" in article
         assert _ask_row(world, ask_id)[1]["notes"]["agent"]["reason"] == "timeout"
     finally:
         nr.close()
@@ -1502,7 +1567,8 @@ def test_a_run_that_runs_out_of_time_says_so_and_the_keyword_line_names_the_pick
             (math.ceil(a["to_s"] / 10) * 10 + 10, math.floor(b["from_s"] / 10) * 10 - 10)
             for a, b in zip(ms, ms[1:]) if math.floor(b["from_s"] / 10) * 10 - math.ceil(a["to_s"] / 10) * 10 >= 60
         )  # fmt: skip
-        a = _ask_api(c, {"q": "WHAT games were played in this moment", "stream_id": world.new,
+        # (a game question now falls back to the games stored with the stream: tests/test_games.py)
+        a = _ask_api(c, {"q": "WHAT was chat doing in this moment", "stream_id": world.new,
                          "from_s": gap[0], "to_s": gap[1]})  # fmt: skip
         assert calls == ["gpt-6.2-sol"]  # it held the whole budget
         assert a["intent"] == "moment_detail" and a["ids"] == []
@@ -1746,4 +1812,83 @@ def test_studio_going_away_stops_the_ask_and_the_model_call_in_flight(world):
         assert page.stop_event(ask_id, create=False) is None  # the run let go of its Stop
     finally:
         release.set()
+        nr.close()
+
+
+def test_previous_recording_wins_over_an_implicit_channel_default(world):
+    def script(msgs):
+        last = str(msgs[-1]["content"])
+        if last.startswith("Tool result"):
+            return {"action": "answer", "answer": "I checked the earlier recording.", "window_ids": [],
+                    "follow_ups": []}
+        return {"action": "tool", "tool": "get_stream_overview", "args": {"channel": "fakechan01"}}
+
+    nr, bodies = _scripted_gateway(script)
+    try:
+        c = _agent_client(world, nr)
+        r = c.post("/api/v1/ask", json={"q": "Biggest viewer clip on the previous broadcast?",
+                                         "stream_id": world.new}, headers=ORIGIN)
+        assert r.status_code == 200
+        assert len(bodies) == 2
+        ctx = json.loads(bodies[0]["messages"][-1]["content"])
+        assert ctx["active_stream_id"] == world.old
+        result = bodies[1]["messages"][-1]["content"]
+        assert world.old in result.split('"target_stream"', 1)[1].split('}', 1)[0]
+        assert world.new not in result
+    finally:
+        nr.close()
+
+
+# --- reviewer findings on the Astra port (12 Dec 2026) ------------------------------------------
+
+
+def _one_tool_then_answer(tool: str, args: dict):
+    def script(msgs):
+        if str(msgs[-1]["content"]).startswith("Tool result"):
+            return {"action": "answer", "answer": "Checked.", "window_ids": [], "follow_ups": []}
+        return {"action": "tool", "tool": tool, "args": args}
+
+    return script
+
+
+def test_a_clip_ranking_question_reaches_the_agent(world):
+    # "Which moments got the most clips?" was answered by the word search's refusal even in agent mode,
+    # though the agent reads the viewer clips stored with a stream
+    nr, bodies = _scripted_gateway(_one_tool_then_answer("get_stream_overview", {}))
+    try:
+        c = _agent_client(world, nr)
+        r = c.post("/api/v1/ask", json={"q": "Which moments got the most clips?", "stream_id": world.new},
+                   headers=ORIGIN)  # fmt: skip
+        assert r.status_code == 200 and len(bodies) == 2
+        assert "Checked." in r.json()["line"]
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize(
+    "question, named",
+    [
+        ("What did chat say during the earlier Orbit Rally broadcast?", "old"),
+        ("what was chat like in my other orbit rally stream", "old"),
+        ("What did chat say during the earlier Paper Harbor broadcast?", None),  # no stored stream matches
+        ("What did chat say in the earlier part of the stream?", "new"),  # a part of the open stream
+    ],
+)
+def test_an_other_stream_named_by_its_game_or_title_is_the_one_searched(world, question, named):
+    # "the earlier <topic> broadcast" searched the open stream
+    pagekit.store_games(world.store, world.old, "Orbit Rally")
+    nr, bodies = _scripted_gateway(_one_tool_then_answer("search_chat", {"query": "gg"}))
+    try:
+        c = _agent_client(world, nr)
+        r = c.post("/api/v1/ask", json={"q": question, "stream_id": world.new}, headers=ORIGIN)
+        assert r.status_code == 200 and len(bodies) == 2
+        ctx = json.loads(bodies[0]["messages"][-1]["content"])
+        result = str(bodies[1]["messages"][-1]["content"])
+        if named is None:
+            assert ctx["active_stream_id"] == world.new and "reference_unresolved" in ctx
+            assert "no stored stream" in result and "don't search the open stream" in result
+        else:
+            assert ctx["active_stream_id"] == getattr(world, named) and "reference_unresolved" not in ctx
+            assert ("reference_resolved" in ctx) == (named == "old") and "no stored stream" not in result
+    finally:
         nr.close()

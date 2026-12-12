@@ -113,22 +113,19 @@ _TIER1_INDEX: dict[str, int] = {name: i for i, name in enumerate(_TIER1_ORDER)}
 # grammar-constrained `format=schema` decoding (zero overlap with eval questions).
 _GATEWAY_READ_ADDENDUM = "\n".join((
     "",
-    "Hosted-model clarifications:",
-    "- Output ALL 21 keys from the blank query object; never omit unused keys.",
-    "- Asking why BrainChat predicted or labeled something, or how accurate/consistent BrainChat's"
-    " model is on a label or question, uses intent `explain_answer` (NOT `cant_answer`).",
-    "- `cant_answer` with reason `on_stream` is ONLY for off-chat livestream events (gameplay/bosses,"
-    " sponsors, streamer mood, mod actions/timeouts, viewer counts, or clip/short ideas).",
-    "- Asking which moments were biggest, best, funniest, or made chat laugh the most uses"
-    " `top_moments` with `sort: \"posters\"`, NOT `cant_answer`.",
-    "- Asking for the most used, top, or most popular emote(s) uses intent `top_emotes` (with"
-    " `emote: []`, NOT `top_moments` and NOT `emote_meaning`). Keep `limit: 5` unless a specific"
-    " number is asked.",
-    "- Leave `spread` empty `[]` unless the user explicitly asks about everyone repeating the exact"
-    " same message/chant or a spread pattern; ordinary emote-spam questions filter by `emote` only.",
-    "- Default `time` is `last_stream`, EXCEPT use `all` for model-quality, label-disagreement,"
-    " `needs_review`, text-expiry, and `emote_meaning` questions unless a narrower window (`24h`,"
-    " `7d`, `14d`, `last_stream`) is named.",
+    "Return one JSON object with all keys from the blank query. The examples above are abbreviated.",
+    "- Choose the operation separately from its filters. Listing matching records, including records"
+    " for review or export, is find_moments. Ranking moments is top_moments. Ranking emotes is top_emotes.",
+    "- Explain a prediction or assess model accuracy with explain_answer. Asking how often a label or"
+    " uncertainty occurred is a count. Asking to find disagreements is a list of labeled records.",
+    "- Chat reactions, sentiment and targets are observable. Distinguish the crowd's reaction from"
+    " an event or a person's state that would require seeing the stream (cant_answer, on_stream).",
+    "- Keep only requested filters. Do not infer additional emotions, targets or game events."
+    " Emote use alone does not establish how many people repeated a message.",
+    "- Explicit time wins. Otherwise use all for review, label disagreements, model quality, text"
+    " expiry and emote definitions. Keep the rules above for trends and follow-ups.",
+    "- Check the query before returning it. Use reason only for cant_answer and preserve the"
+    " exact words of a literal search. Do not include an explanation or a second object.",
 ))
 
 _GATEWAY_SUGGEST_ADDENDUM = "\n".join((
@@ -1183,7 +1180,9 @@ class GatewayNarrator:
         last_code = "failed"
         last_gateway_err: GatewayError | None = None
 
-        for cand in candidates[:attempt_limit]:
+        attempts = candidates[:attempt_limit]
+        while tried < len(attempts):
+            cand = attempts[tried]
             if stop is not None and stop.is_set():
                 log.info("%s stopped", step)
                 raise narrator.Stopped
@@ -1192,7 +1191,7 @@ class GatewayNarrator:
                 raise narrator.StepTimeout
             with self._lock:
                 self._last_attempted = cand
-            if tried > 0:
+            if tried > 0 and cand != attempts[tried - 1]:
                 with self._lock:
                     self._failovers += 1
             tried += 1
@@ -1262,6 +1261,17 @@ class GatewayNarrator:
                 all_timeouts = False
                 if exc.code not in ("http_401", "http_403"):
                     all_auth_errors = False
+                # With only one candidate, a blank completion has no alternative to
+                # fail over to. Retry once within the original read deadline. Keep
+                # malformed JSON strict and leave probes and agent calls alone.
+                if (
+                    step == "read" and exc.code == "empty" and tried == attempt_limit == 1
+                    and self._max_attempts > 1 and deadline - self._clock() >= 1.0
+                ):
+                    self._record_fail(cand, "empty", cooldown=False, ms=ms)
+                    log.info("%s model=%s code=empty retry=1 ms=%d", step, cand, ms)
+                    attempts.append(cand)
+                    continue
                 # a bad reply (unparsable JSON, an over-long caption) says nothing about whether the
                 # model is up: the next ask tries it again instead of benching it for a minute
                 self._record_fail(
@@ -1301,8 +1311,9 @@ class GatewayNarrator:
         scheme: Any = None,
         stop: threading.Event | None = None,
         timeout_s: float | None = None,
+        raw_only: bool = False,
     ) -> dict[str, Any]:
-        """Step 1: turn one question into BrainChat's query object (unchecked: run ``query.check``)."""
+        """Interpret a question before query.check. Provider probes measure the unassisted reply."""
         messages = [
             {"role": "system", "content": narrator.read_system(schema, scheme) + _GATEWAY_READ_ADDENDUM},
             {"role": "user", "content": narrator.read_user(question, previous, previous_rows)},
@@ -1316,7 +1327,13 @@ class GatewayNarrator:
             timeout_s=timeout_s,
         )
         assert parsed is not None
-        return parsed
+        if raw_only:
+            return parsed
+        # A free-form provider has no schema-constrained decoder. Reconcile explicit
+        # constraints here so page asks and the standalone evaluator use the same read.
+        from .ask.keywords import reconcile_model
+
+        return reconcile_model(question, parsed, schema=schema, scheme=scheme, previous=previous)
 
     def summarize(
         self,
@@ -1466,7 +1483,7 @@ def probe_recent_models(
         )
         started = time.monotonic()
         try:
-            raw = nr.interpret(question, schema=schema, previous=None, previous_rows=[], scheme=scheme)
+            raw = nr.interpret(question, schema=schema, previous=None, previous_rows=[], scheme=scheme, raw_only=True)
         except narrator.StepTimeout:
             ms = round((time.monotonic() - started) * 1000)
             results.append(ProbeResult(item.model_id, "timeout", False, False, False, ms, health_status))

@@ -121,20 +121,21 @@ def test_default_reading_for_vague_question(world):
     assert answer.line_text.startswith("Took the plainest reading: what chat did on ")
 
 
-def test_gibberish_still_answers(world):
+def test_gibberish_asks_for_clarification_instead_of_counting_unrelated_moments(world):
     got = parse(world, "zxqv plorb wibble!!")
-    assert got.default is True and got.refused is None
+    assert got.query["intent"] == "cant_answer" and got.refused is None
     assert got.leftover == ["zxqv", "plorb", "wibble"]
-    answer = ask.run(page_of(world), got.query, notes={"default_reading": True, "didnt_understand": got.leftover})
-    assert any(b["kind"] == "count" for b in answer.blocks)
-    struck = [c.text for c in answer.chips if c.kind == "didnt"]
-    assert struck == ["didn't understand: zxqv", "didn't understand: plorb", "didn't understand: wibble"]
+    answer = ask.run(page_of(world), got.query)
+    assert answer.suggestions and not answer.ids and not answer.blocks
 
 
 @pytest.mark.parametrize(
     ("question", "reason"),
     [
         ("who started it", "identity"),
+        ("Which chatter keeps spamming the copypasta?", "identity"),
+        ("Which user posted the final boss?", "identity"),
+        ("What is this viewer's name?", "identity"),
         ("is s4 the same guy from yesterday", "identity"),
         ("what is the username of s3?", "identity"),
         ("whats s2's real name", "identity"),
@@ -152,7 +153,8 @@ def test_refusal_pre_check(question, reason):
 
 @pytest.mark.parametrize(
     "question",
-    ["what made chat laugh the most", "when did chat turn on the streamer", "funniest bits from last night",
+    ["Which viewer clip had the most views and how did chat react there?",
+     "what made chat laugh the most", "when did chat turn on the streamer", "funniest bits from last night",
      "what were they chanting at 3:12", "export the timestamps", "how did chat feel about my guest"],
 )  # fmt: skip
 def test_ordinary_questions_are_not_refused(question):
@@ -186,6 +188,15 @@ def test_who_was_chat_aimed_at_reads_the_aimed_at_question(world):
         got = parse(world, question)
         assert got.refused is None and got.query["intent"] != "cant_answer"
         assert got.query["about"] == "aimed_at"
+
+
+def test_which_games_asks_for_the_game_and_does_not_filter_to_moments_aimed_at_it(world):
+    got = parse(world, "Which games this week had the funniest moments?")
+    assert got.query["intent"] == "top_moments" and got.query["doing"] == ["laughing"]
+    assert got.query["time"] == "7d" and not got.query.get("aimed")
+    assert parse(world, "What game did chat laugh at the most?").query.get("aimed") in (None, [])
+    # chat reacting to the game is still a filter when the game is not what is asked for
+    assert parse(world, "When did chat laugh at the game?").query["aimed"] == ["game_content"]
 
 
 def test_refused_question_gets_a_cant_answer_query(world):
@@ -294,6 +305,18 @@ def test_on_stream_keeps_labels_for_the_closest_moments(world):
     got = parse(world, "was chat mad about the sponsor")
     assert got.query["intent"] == "cant_answer" and got.query["reason"] == "on_stream"
     assert got.query["doing"] == ["complaining"]  # ENGINE §2: the closest Moments by labels
+
+
+def test_dont_treat_the_streamers_feelings_or_moderation_effect_as_a_chat_label(world):
+    for question in ("Was the streamer actually mad?", "Was the host upset?", "Did the timeouts calm it down?",
+                     "Did those bans reduce the spam?"):
+        parsed = parse(world, question)
+        assert parsed.query["reason"] == "on_stream" and parsed.query["doing"] == []
+        page = page_of(world)
+        _, ask_id = ask.submit(page, question)
+        answer = ask.one(page, ask_id).answer
+        assert not answer.ids and "Chat alone" in answer.line_text
+    assert parse(world, "Was chat actually mad?").query["doing"] == ["complaining"]
 
 
 def test_count_about_a_question_reads_by_value(world):

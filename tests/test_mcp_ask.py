@@ -241,6 +241,17 @@ def test_a_refusal_is_one_plain_sentence(world, question, code):
     assert re.fullmatch(r"[^.!?]+[.!?]", reply["answer"]), reply["answer"]
 
 
+def test_chat_wording_and_category_requests_stop_before_opening_a_store(tmp_path):
+    env = Env(data=tmp_path, clock=lambda: NOW)
+    for text in ("Tell me what chat said regarding lag", "What did chat say about lag?", "Chat on lag?",
+                 "Show me what viewers posted about the map", "What are people saying about KEKW?"):
+        reply = ask(env, text)
+        assert reply["refused"] == "chat_lines_not_shared" and "brainchat_find" in reply["answer"]
+        assert not reply["times"] and reply["matches"] is None
+    assert ask(env, "What games were played?")["refused"] == "not_chat"
+    assert env.page is None
+
+
 def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
     env, _ = world
     top = biggest(env)
@@ -249,6 +260,8 @@ def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
     sid = next(s for s in older if s not in newest)
     reply = ask(env, "what was the biggest moment", stream_id=sid)
     assert reply["answered"] and {p["stream_id"] for p in reply["times"]} == {sid}
+    missed = ask(env, "what did I miss", stream_id=sid)  # a recap is of Moments, not a text answer
+    assert missed["answered"] and missed["times"] and {p["stream_id"] for p in missed["times"]} == {sid}
     long = ask(env, "most used emote", stream_id=sid, from_s=0, to_s=9e6)  # an end past the stream is cut
     assert long["answered"] and long["answer"].startswith("Most used emote")
     assert ask(env, "what happened at 1:00:00", stream_id=sid)["refused"] == "time_needs_range"

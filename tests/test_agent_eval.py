@@ -189,7 +189,7 @@ def _smart_agent_handler(
         elif "beat malenia" in q or "18:00" in q or "18m" in q:
             ans = "In Elden Ring at 18:00 he beat Malenia and chat spammed PogU and Cinema [1]."
         elif "100% chat log" in q or "stored windows" in q:
-            ans = "Only stored windows are loaded (partial stream coverage in minutes), not 100% of chat [1]."
+            ans = "Only stored windows are loaded (partial stream coverage in minutes) [1]."
         elif "how long" in q or "pace" in q:
             ans = "The stream lasted 60 minutes with its biggest peak of 140 chatters at 18:00 [1]."
         elif "calmest" in q or "slowest" in q:
@@ -265,6 +265,7 @@ def test_build_synthetic_store_has_v3_clips_all_emote_providers_and_expired_wind
         # Game title, 4 viewer clips on Elden Ring stream, plus 2nd GeoGuessr stream
         _, act = page.counts(sid, NOW)
         assert act is not None and act.title and act.title.startswith("[Elden Ring]")
+        assert [g.name for g in act.games] == ["Elden Ring"]  # the games Twitch lists (fill-games)
         clips = store.stream_clips(sid, now=NOW)
         assert len(clips) == 4
         assert len(page.streams(NOW)) == 2
@@ -319,6 +320,8 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     assert doc["passed"] == doc["total"] and doc["total"] == 70
     assert doc["prompt_version"] == agent_mod.AGENT_PROMPT_VERSION and doc["trials"] == 1
     assert all(isinstance(r["corrections"], int) and r["trial"] == 1 for r in doc["results"])
+    # a question across streams is read from the games stored with them; one about this stream goes to the model
+    assert {r["id"] for r in doc["results"] if r["source"] == "category"} == {"multi_list_streams"}
     assert "BrainChat Agent Eval" in report.read_text(encoding="utf-8")
 
 
@@ -627,7 +630,7 @@ def test_agent_eval_bar_tolerates_a_rare_gateway_error(tmp_path: Path) -> None:
 
     def handler(req: httpx.Request) -> httpx.Response:
         calls[0] += 1
-        if calls[0] == 1:  # the very first question (overview_game, nobody follows up on it) gets a 500
+        if calls[0] == 1:  # the first model call gets a 500
             return httpx.Response(500, json={"error": "upstream"})
         return smart(req)
 

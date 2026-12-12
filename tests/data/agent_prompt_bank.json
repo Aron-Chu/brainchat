@@ -10,7 +10,8 @@
         "status": "ok",
         "min_tools": 1,
         "any_tools": ["get_stream_overview", "run_sql"],
-        "synthetic_must_mention_any": ["elden ring"]
+        "synthetic_must_mention_any": ["elden ring"],
+        "must_not_mention": ["title"]
       }
     },
     {
@@ -571,9 +572,9 @@
       "q": "What streams and games are stored for fakechan01?",
       "expect": {
         "status": "ok",
-        "min_tools": 1,
-        "any_tools": ["get_stream_overview", "compare_streams", "run_sql"],
-        "must_mention_any": ["geoguessr"]
+        "source": "category",
+        "max_tools": 0,
+        "must_mention_all_groups": [["elden ring"], ["geoguessr"]]
       }
     },
     {

@@ -16,7 +16,7 @@ runs no expiry; it exits 1 when any check says no.
 
 ``mcp`` serves BrainChat's private MCP server over stdio (``brainchat_mcp``, docs/mcp.md): counts and
 status, and BrainChat's answers to questions (never chat lines or names). ``--provider modelgateway``
-lets asks use ModelGateway as ``page`` does; by default nothing leaves the PC. It needs the ``mcp``
+lets asks use ModelGateway as ``page`` does. By default asks use local keywords. It needs the ``mcp``
 extra: ``uv run --extra mcp chatbrain mcp``.
 
 Run as ``uv run chatbrain [--data-dir PATH] <command>``. ``--data-dir`` overrides
@@ -27,7 +27,7 @@ Label Studio: the client comes from ``<data>/.env`` (``LS_TOKEN``, ``LS_AUTH``,
 ``LS_URL``) and only when the data folder is the real ``CHATBRAIN_DATA`` (C17), so a
 ``--data-dir`` run on made-up data never reaches the real Label Studio.
 
-Every command but ``ask-eval`` runs ``expiry.run`` first, on ``<data>/imported`` and
+Store commands such as ``watch`` and ``import`` run ``expiry.run`` first, on ``<data>/imported`` and
 ``<data>/models``; when Label Studio tasks are due for deletion, expiry pulls every project's
 annotations before it deletes them (B11). With a Label Studio client it first records every
 task the store lost track of (``sync.adopt_untracked``, a push stopped between Label Studio's
@@ -37,7 +37,7 @@ also when a refused check file stops it, since the good ones were applied. ``exp
 sets the clock for that run only, for checks on made-up data; the other commands use
 the real UTC time.
 
-Every command also prints, counts only, how many files in ``<data>/inbox`` were not imported
+The expiry report also counts how many files in ``<data>/inbox`` were not imported
 (export and unknown ``.json`` files: refused or never imported) and how many imported sources
 could not be deleted yet, and how many of each are past their text expiry; they may still hold
 chat text and nothing deletes them for the owner (B10). An export copy Label Studio's client could
@@ -419,7 +419,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "export-vod",
-        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/4 (or /2 offline) file",
+        help="export a Twitch VOD (or local VOD JSON) to a strict chatbrain-export/5 (or /2 offline) file",
     )
     p.add_argument("vod", nargs="?", default=None, metavar="VOD", help="Twitch VOD ID or URL")
     p.add_argument("--from-json", type=Path, default=None, metavar="PATH", help="convert a local VOD JSON file offline")
@@ -447,6 +447,13 @@ def _parser() -> argparse.ArgumentParser:
         help="skip reading the VOD's viewer clip titles (title, offset and views only) on live exports",
     )
     p.set_defaults(command=_export_vod)
+
+    p = sub.add_parser(
+        "fill-games",
+        help="fetch the games played (which game ran from when to when) from Twitch for every stored stream"
+        " that has none; one request per stream, its chat is not read again (counts only)",
+    )
+    p.set_defaults(command=_fill_games)
 
     p = sub.add_parser(
         "mention",
@@ -538,7 +545,8 @@ def _parser() -> argparse.ArgumentParser:
     w.add_argument("--now", type=_aware_datetime, help=argparse.SUPPRESS)
     w = wsub.add_parser(
         "run",
-        help="one pass: check old streams again, import newly ended ones, ask about their Moments, send picks",
+        help="one pass: import newly ended streams (each is read once), ask about their Moments, send picks;"
+        " watch list shows how the last run went",
     )
     w.add_argument(
         "--max-calls", type=_positive_int, default=WATCH_MAX_CALLS, metavar="N",
@@ -601,7 +609,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--provider", default="none", choices=("none", *hosted),
-        help=f"who may write ask answers: none (the keyword path; nothing leaves this PC; default) or {hosted_or}",
+        help=f"who may write ask answers: none (local keywords, the default) or {hosted_or}",
     )  # fmt: skip
 
     p = sub.add_parser(
@@ -1343,6 +1351,8 @@ def _export_vod_standalone(now: datetime, args: argparse.Namespace) -> int:
     )
     if res.clips:
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
+    if res.games is not None:
+        print(f"export-vod: {res.games} game(s) played")  # a count only
     print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached: {res.comments_read:,} line(s) read, the stream's later chat"
@@ -1406,6 +1416,8 @@ def _export_vod(
     )
     if res.clips:
         print(f"export-vod: {res.clips} viewer clip title(s)")  # a count only, never a title
+    if res.games is not None:
+        print(f"export-vod: {res.games} game(s) played")  # a count only
     print(f"export-vod: scrubbed {res.scrubbed.line()}")  # counts only, never a name or a line
     if res.truncated:
         print(f"export-vod: WARNING comment cap reached: {res.comments_read:,} line(s) read, the stream's later chat"
@@ -1436,6 +1448,28 @@ def _export_vod(
             report.update(added=imp.windows_added, duplicate=imp.windows_duplicate,
                           skipped=imp.skipped_language + imp.skipped_expired,
                           rechecked=rechecked, dropped=dropped)  # fmt: skip
+    return 0
+
+
+_TWITCH_STREAM = re.compile(r"twvod-([0-9]{4,20})")
+
+
+def _fill_games(store: Store, data: Path, now: datetime, args: argparse.Namespace) -> int:
+    """``fill-games``: the games played, from Twitch, for each stored Twitch stream with live counts
+    and no games yet (a stream exported before format /5). One GQL request per stream, broadcaster
+    metadata only: no chat is read. Safe to run again: a filled stream is skipped. Counts only."""
+    todo = [(sid, m.group(1), span) for sid, span in store.streams_without_games(now) if (m := _TWITCH_STREAM.fullmatch(sid))]
+    filled = parts = 0
+    if todo:
+        with vod_export.make_gql_client(transport=_twitch_transport()) as client:
+            for sid, vod_id, span in todo:
+                games = vod_export.fetch_vod_games(client, vod_id, duration_s=span)
+                if games is not None and store.put_stream_games(sid, games, now):
+                    filled += 1
+                    parts += len(games)
+    missed = len(todo) - filled
+    print(f"fill-games: {len(todo)} Twitch stream(s) had no games; {filled} filled ({parts} part(s)),"
+          f" {missed} not (the VOD is gone from Twitch, or Twitch didn't answer: run it again later)")  # fmt: skip
     return 0
 
 
@@ -1911,7 +1945,19 @@ def _watch(store: Store, data: Path, now: datetime, args: argparse.Namespace) ->
         if not mine:
             print("watch: another watch run is going; this one stops")
             return 0
-        return _watch_run(store, data, now, args, chans)
+        started = time.monotonic()
+        run = watch.RunProgress(watch.start_run(store, now))
+        code = 1
+        try:
+            code = _watch_run(store, data, now, args, chans, run)
+            return code
+        except BaseException:
+            run.reasons["interrupted"] = 1
+            raise
+        finally:
+            finished = now + timedelta(seconds=time.monotonic() - started)
+            watch.finish_run(store, run.run_id, finished, imported=run.imported, done=run.done, failed=run.failed,
+                             calls=run.calls, code=code, reasons=run.reasons)  # fmt: skip
 
 
 def _watch_add(store: Store, now: datetime, names: list[str], args: argparse.Namespace) -> int:
@@ -2023,6 +2069,8 @@ def _watch_remove(store: Store, names: list[str]) -> int:
 
 
 def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
+    for line in _watch_status(store):
+        print(line)
     chans = watch.channels(store)
     if not chans:
         print(f"watch: no channels; add StreamPulse's top live ones: {_command(args, 'watch', 'add', '--from-streampulse')}")
@@ -2047,18 +2095,49 @@ def _watch_list(store: Store, now: datetime, args: argparse.Namespace) -> int:
     runs = watch.recent_runs(store)
     if not runs:
         print("runs: none yet (uv run chatbrain watch run, or hourly: scripts/schedule-watch.ps1)")
-    for started, finished, imported, done, failed, calls, code in runs:
+    for started, finished, imported, done, failed, calls, code, note in runs:
+        recorded = f"{imported} imported, {done} done, {failed} failed, {calls} call(s)"
         if finished is None:
-            print(f"  {started}: did not finish (still going, or stopped)")
+            print(f"  {started}: unfinished, final totals unknown. Recorded so far: {recorded}")
             continue
         took = _dur((parse_dt(finished) - parse_dt(started)).total_seconds())
-        print(f"  {started}: {imported} imported, {done} done, {failed} failed, {calls} call(s), in {took};"
+        if "interrupted" in watch.reason_counts(note):
+            recorded = f"final totals unknown. Recorded so far: {recorded}"
+        print(f"  {started}: {recorded}, in {took};"
               f" {'ok' if code == 0 else f'exit {code}'}")  # fmt: skip
     return 0
 
 
-def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace, chans: list[str]) -> int:
-    """One pass over the watched channels; counts and status only. See ``chatbrain.watch``.
+def _watch_status(store: Store) -> list[str]:
+    """How the last run went, the last clean run and the last failure with its reason: what
+    ``watch list`` prints first, since the hourly task may show no result of its own."""
+    last, clean, failure = watch.run_status(store)
+    if last is None:
+        return []
+
+    def said(r: watch.RunRow) -> str:
+        if r.finished_at is None:
+            return "did not finish, final totals unknown. Check later runs for recovery"
+        return f"failed (exit {r.code}): {watch.describe_failure(r.note)}"
+
+    if last.finished_at is None:
+        out = [f"last run: {last.started_at}, still going or stopped, final totals unknown. "
+               "Check again after the run. If it stopped, use watch run"]
+    elif last.finished_at is not None and last.code == 0:
+        out = [f"last run: {last.started_at}, ok"]
+    else:
+        out = [f"last run: {last.started_at}, {said(last)}"]
+    if clean is not last:
+        out.append(f"last clean run: {clean.started_at if clean is not None else f'none in the last {watch.KEEP.days} days'}")
+    if failure is not None and failure is not last:
+        out.append(f"last failure: {failure.started_at}, {said(failure)}")
+    return out
+
+
+def _watch_run(
+    store: Store, data: Path, now: datetime, args: argparse.Namespace, chans: list[str], run: watch.RunProgress
+) -> int:
+    """One pass over the watched channels. Save reason codes and counts for ``watch list``.
 
     1. A stream is read once (owner, 9 Dec 2026): no run fetches it again on a schedule, so a line
        a moderator deletes after that read stays until its text expires. The one exception is
@@ -2078,9 +2157,8 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     5. ``picks send`` when ReplayForge is set up and a watched channel's picks are on.
 
     After ``--max-minutes`` no fetch in step 3 starts and no stream is asked about in step 4;
-    the fetch under way is still imported and asked about, and step 5 still runs, so the run
-    ends inside the scheduled task's 3 hours and a long history load is spread over runs, with
-    new streams (newest first) read in each.
+    the fetch under way is still imported and asked about, and step 5 still runs. This leaves
+    a margin before the scheduled task's 3-hour limit.
     """
     started = time.monotonic()
     until = _watch_clock() + args.max_minutes * 60
@@ -2093,7 +2171,6 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
     rest_cap = max(0, min(budget, args.daily_calls - used - reserve))  # calls this run, the rest's pass included
     full = watch.full_chat_channels(store)
     history = watch.history_channels(store)
-    run_id = watch.start_run(store, now)
     print(f"watch: {len(chans)} channel(s); {used} of {args.daily_calls} call(s) for today used, {budget} for this run")
     code = 0
 
@@ -2134,6 +2211,8 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
               f" {dropped} message(s) deleted on Twitch were dropped")  # fmt: skip
     if refetch and failed_rc == 0:
         watch.mark_refetched(store)
+    if failed_rc:
+        run.reasons["refetch"] = failed_rc
 
     known = watch.vods(store)
     todo: list[tuple[str, str, datetime]] = []
@@ -2148,8 +2227,9 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         lookups = list(pool.map(look_up, chans))
     for ch, listed in zip(chans, lookups, strict=True):
         if isinstance(listed, vod_export.VodExportError):
-            print(f"{ch}: {listed}")
+            print(f"{ch}: channel lookup failed on Twitch")
             code = 1
+            run.reasons["lookup"] += 1
             continue
         new = waiting = finished = 0
         back = watch.look_back(ch, history)
@@ -2198,9 +2278,10 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             gw = _hosted_narrator(entry, args)
             try:
                 gw.check()
-            except gateway.GatewayError as exc:
-                print(f"ask: {entry.label}: {exc}")
+            except gateway.GatewayError:
+                print(f"ask: {entry.label}: model check failed")
                 code, no_more = 1, True
+                run.reasons["gateway"] = 1
                 return
         cap = f"this run's {budget} call(s)"
         if rest and rest_cap < budget:
@@ -2209,13 +2290,17 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         c, *_ = _scale_ask(store, now, args, gw, [(vod_id, sid)], {sid: left}, max_calls=limit, cap_name=cap,
                            failed=failed_asks, stopped=stopped_asks, strongest=True,
                            label="ask (rest)" if rest else "ask")  # fmt: skip
+        run.calls = _calls(gw)
+        run.checkpoint(store)
+        if c and sid not in stopped_asks:
+            run.reasons["freshness"] = 1
         code = code or c
         if sid in stopped_asks:
             in_a_row += 1
             if in_a_row >= SCALE_STOP_AFTER:
                 print(f"ask: {SCALE_STOP_AFTER} streams in a row stopped on {gw.label}; stopping")
                 no_more = True
-        elif _calls(gw) > before:
+        elif run.calls > before:
             in_a_row = 0
 
     def unfinished() -> list[watch.VodRow]:
@@ -2223,7 +2308,7 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
         rows = (r for r in watch.vods(store).values() if r.state == "imported")
         return sorted(rows, key=lambda r: r.ended_at, reverse=True)
 
-    imported = failed = calls = reached = 0
+    reached = 0
     try:
         for r in unfinished():  # the strongest Moments of streams an earlier run imported, then each new one's
             ask(r.vod_id)
@@ -2232,19 +2317,22 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             # past --max-minutes ahead_all ends early: the streams not fetched yet wait for the next run
             for i, ((vod_id, ch, end), ahead) in enumerate(zip(todo, ahead_all, strict=False), 1):
                 reached = i
-                rc, rep, took, why = _quiet_import(store, data, now, args, vod_id, ahead=ahead)
+                rc, rep, took, _ = _quiet_import(store, data, now, args, vod_id, ahead=ahead)
                 head = f"import {i}/{len(todo)}: VOD {vod_id} ({ch})"
-                if rc == 0 and "added" in rep and not int(rep.get("comments", 0)):  # type: ignore[call-overload]
-                    rc, why = 1, "Twitch sent no chat (it pushes back on bursts); fetched again next run"
-                if rc != 0 or "added" not in rep:
-                    failed += 1
+                empty = rc == 0 and "added" in rep and not int(rep.get("comments", 0))  # type: ignore[call-overload]
+                if rc != 0 or "added" not in rep or empty:
                     code = 1
-                    state = watch.put_vod(store, vod_id, ch, end, "failed", now, tried=True,
-                                          note=why.removeprefix("export-vod: ")[:200])  # fmt: skip
-                    print(f"{head}: {why}" + (f"; given up after {watch.MAX_TRIES} tries" if state == "gave_up" else ""))
+                    state = watch.put_vod(store, vod_id, ch, end, "failed", now, tried=True, no_chat=empty)
+                    run.failed += 1
+                    run.reasons["import_gave_up" if state == "gave_up" else "import_retry"] += 1
+                    run.checkpoint(store)
+                    why = "Twitch sent no chat" if empty else "export-vod: import failed"
+                    action = f"given up after {watch.MAX_TRIES} tries" if state == "gave_up" else "eligible for retry"
+                    print(f"{head}: {why}; {action}")
                     continue
-                imported += 1
+                run.imported += 1
                 watch.put_vod(store, vod_id, ch, end, "imported", now)
+                run.checkpoint(store)
                 cap = (f"; comment cap reached at {int(rep['comments']):,} line(s), later chat not read"  # type: ignore[call-overload]
                        if rep.get("truncated") else "")
                 print(f"{head}: {int(rep['comments']):,} comments in {_dur(took)}, {rep['moments']} Moment(s),"  # type: ignore[call-overload]
@@ -2257,8 +2345,12 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             ask(r.vod_id, rest=True)
     finally:
         if gw is not None:
-            calls = _calls(gw)
-            gw.close()
+            try:
+                run.calls = _calls(gw)  # includes calls made before a batch raised
+            finally:
+                gw.close()
+    if failed_asks:
+        run.reasons["ask"] = len(failed_asks)
 
     asking = unfinished()
     waiting = sum(teacher.moments_to_ask(store, now, f"twvod-{r.vod_id}") for r in asking)
@@ -2267,26 +2359,27 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             print(f"ask: {waiting} Moment(s) wait for the next run: this run's {args.max_minutes} minutes are up")
         elif budget <= 0:
             print(f"ask: {waiting} Moment(s) wait: the {args.daily_calls} calls for today are used up")
-        elif calls >= budget:
+        elif run.calls >= budget:
             print(f"ask: {waiting} Moment(s) wait for the next run: this run's {budget} call(s) are used up")
-        elif calls >= rest_cap:
+        elif run.calls >= rest_cap:
             print(f"ask: {waiting} Moment(s) wait: {reserve} of today's calls are kept for new streams' top {top_k}"
                   f" ({top_k} per watched channel)")  # fmt: skip
 
-    done = 0
     for r in asking:
         sid = f"twvod-{r.vod_id}"
         left = teacher.moments_to_ask(store, now, sid)
         if left == 0:
             watch.put_vod(store, r.vod_id, r.channel, parse_dt(r.ended_at), "done", now)
-            done += 1
+            run.done += 1
             continue
         state = watch.put_vod(store, r.vod_id, r.channel, parse_dt(r.ended_at), "imported", now,
-                              tried=sid in failed_asks, note=f"{left} Moment(s) left")  # fmt: skip
+                              tried=sid in failed_asks, remaining=left)  # fmt: skip
         if state == "gave_up":
             code = 1
+            run.reasons["ask_gave_up"] += 1
             print(f"ask: VOD {r.vod_id}: given up after {watch.MAX_TRIES} runs with failures; {left} Moment(s) unasked")
 
+    run.checkpoint(store)
     on = [c for c in chans if c in {ch.name for ch in picks_outbox.channels(store) if ch.on}]
     if not on:
         print(f"picks: off for every watched channel. Switch on only channels your ReplayForge workspace may clip,"
@@ -2304,11 +2397,12 @@ def _watch_run(store: Store, data: Path, now: datetime, args: argparse.Namespace
             if ln.strip():
                 print(ln if ln.startswith("picks") else f"picks: {ln.strip()}")
         code = code or rc
+        if rc:
+            run.reasons["picks"] = 1
 
     took = time.monotonic() - started
-    watch.finish_run(store, run_id, now + timedelta(seconds=took), imported=imported, done=done, failed=failed,
-                     calls=calls, code=code)  # fmt: skip
-    print(f"watch: {imported} imported, {done} done, {failed} failed; {calls} call(s) to {entry.label} in {_dur(took)}")
+    print(f"watch: {run.imported} imported, {run.done} done, {run.failed} failed; "
+          f"{run.calls} call(s) to {entry.label} in {_dur(took)}")
     return code
 
 

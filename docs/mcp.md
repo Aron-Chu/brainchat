@@ -66,8 +66,8 @@ question about a channel's older stream: send `from_s`/`to_s`; the engine drops 
 
 ## ModelGateway: off unless the server starts with it
 
-By default no model is attached, `brainchat_ask` answers from the keyword path, and nothing leaves
-the PC. `chatbrain mcp --provider modelgateway` attaches ModelGateway the way
+By default `brainchat_ask` answers locally using keywords. The connected client receives
+the answer and allowed fields over stdio. `chatbrain mcp --provider modelgateway` attaches ModelGateway the way
 `page --provider modelgateway` does: the agent sends the question and the chat lines it picks
 (speakers `s1`…, never names) to `https://www.modelgateway.co`, and writes a sentence. The server
 reads the key itself (Credential Manager or `MODELGATEWAY_API_KEY`) and says on stderr that chat
@@ -110,10 +110,10 @@ channels is tens of millions of lines):
   23.6–29.6 s and 279 MB per sentence before and 0.07–0.19 s (keyword) and 0.42–0.56 s (model,
   most of it the 20,000-line rarity count) with under 4 MB after; on 144,577 lines it was about
   3.0 s before and the same as on the large store after.
-- With a full-text index over chat text (being built on `claude/store-search-20261209`), the guard
-  could read the whole store again at the cost of a few index lookups: a phrase query per 4-word run
-  and per 3-word sentence span, and a distinct-window count per rare-word candidate, instead of the
-  scope and the 20,000-line sample.
+- The store has a full-text index over kept chat text (`messages_fts`, `store.py`; it expires with
+  the text). The guard doesn't use it yet. With it, the guard could read the whole store again at the
+  cost of a few index lookups: a phrase query per 4-word run and per 3-word sentence span, and a
+  distinct-window count per rare-word candidate, instead of the scope and the 20,000-line sample.
 
 Where it stops: a paraphrase. On 9 Dec, ModelGateway wrote "surprise at how huge the boss was" for
 the made-up line "that boss is huge", and it passed: no check on words can tell chat's meaning
@@ -164,7 +164,7 @@ Start it like this. It refuses to start unless `CHATBRAIN_DATA` or `--data-dir` 
 folder, the same guard as every `chatbrain` command:
 
 ```powershell
-uv run --extra mcp chatbrain mcp                              # nothing leaves the PC
+uv run --extra mcp chatbrain mcp                              # local keyword answers to the client
 uv run --extra mcp chatbrain mcp --provider modelgateway      # asks may send chat to ModelGateway
 ```
 

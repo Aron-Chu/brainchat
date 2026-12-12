@@ -4,7 +4,8 @@ Tables (created here, on first use, so a store without picks holds none of them)
 
 - ``pick_vods``: one row per VOD (a restarted stream is two VODs, so two rows). ``appeared_at``
   is when the VOD was complete (the stream's end); picks are planned from 1 h after it and
-  given up 14 days after it, when BrainChat's own copy of the chat is gone too.
+  given up 14 days after it (``GIVE_UP_AFTER``). That was when BrainChat's own copy of the chat
+  went too; since 9 Dec 2026 chat text lives 60 days, so the 14 days are the picks' own limit.
 - ``pick_channels``: the owner's per-channel switch (D3). Off unless marked; nothing is
   planned or sent for a channel that isn't marked. ``rf_check`` is ReplayForge's word on the
   channel (below), reset whenever the channel is marked or BrainChat links again.

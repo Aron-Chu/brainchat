@@ -25,10 +25,11 @@ never bring swept counts back. A stream with no stored window (none in any file,
 skipped ones) gets no line and no marker; its counts are only counted as skipped when
 they already expired. The import also logs every stream the file carried in
 ``imported_streams`` under the same path (E9), so expiry never deletes a file at a
-logged path before its streams were read. A ``chatbrain-export/3`` or ``/4`` file also carries each
+logged path before its streams were read. A ``chatbrain-export/3`` to ``/5`` file also carries each
 stream's viewer clip titles: when its line is written (the file is the stream's newest),
 ``Store.put_stream_clips`` replaces the stream's stored set; a ``/2`` file leaves it alone. A ``/4``
-file's emote counts are written with the line itself (``Store.put_stream_activity``). A stream
+file's emote counts, and a ``/5`` file's games played, are written with the line itself
+(``Store.put_stream_activity``). A stream
 whose channel differs from a window of the same stream, in the file or already stored,
 refuses the whole file (C22). A path's ``imported_streams`` rows go when its last open
 ``imported_files`` row is closed.
@@ -88,6 +89,7 @@ from .export_format import (
     EXPORT_FORMAT_V2,
     EXPORT_FORMAT_V3,
     EXPORT_FORMAT_V4,
+    EXPORT_FORMAT_V5,
     EXPORT_FORMATS,
     WINDOW_LIST_FORMAT,
     DeletionCheck,
@@ -205,7 +207,7 @@ def import_export(store: Store, path: Path, imported_dir: Path, now: datetime) -
             put: ActivityPut | None
             if conn.execute("SELECT 1 FROM windows WHERE stream_id = ? LIMIT 1", (s.stream_id,)).fetchone():
                 put = store.put_stream_activity(s, export.exported_at, now)
-                if put == "written" and export.format in (EXPORT_FORMAT_V3, EXPORT_FORMAT_V4):
+                if put == "written" and export.format in (EXPORT_FORMAT_V3, EXPORT_FORMAT_V4, EXPORT_FORMAT_V5):
                     clips_written += store.put_stream_clips(s.stream_id, s.clips, s.ended_at, now)
             else:
                 put = "expired" if s.started_at + ACTIVITY_LIFETIME <= now else None
@@ -504,6 +506,7 @@ def inbox_files(inbox: Path) -> dict[str, list[Path]]:
         EXPORT_FORMAT_V2: "export",
         EXPORT_FORMAT_V3: "export",
         EXPORT_FORMAT_V4: "export",
+        EXPORT_FORMAT_V5: "export",
         DELETION_CHECK_FORMAT: "deletion-check",
         WINDOW_LIST_FORMAT: "window-list",
     }

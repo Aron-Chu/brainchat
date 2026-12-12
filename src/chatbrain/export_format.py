@@ -10,6 +10,8 @@ Three JSON formats cross the line, all described field by field in
   ``chatbrain-export/4`` adds emote counts to each stream: per 10 s bin, how many of the
   people chatting used an emote (``emote_people``) and the public emote ID the most of them
   used (``top_emotes``), with each such emote's name (``emote_names``);
+  ``chatbrain-export/5`` adds ``games`` to each stream: the games played, as Twitch records them
+  (which game or category ran from when, and for how long), or ``null`` when nobody looked;
 - ``chatbrain-window-list/1`` (PC -> server): the windows the PC holds, no text;
 - ``chatbrain-deletion-check/1`` (server -> PC): which of those messages still exist.
 
@@ -42,9 +44,11 @@ EXPORT_FORMAT = "chatbrain-export/1"
 EXPORT_FORMAT_V2 = "chatbrain-export/2"
 EXPORT_FORMAT_V3 = "chatbrain-export/3"
 EXPORT_FORMAT_V4 = "chatbrain-export/4"
-EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
-_STREAM_FORMATS = (EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
-_CLIP_FORMATS = (EXPORT_FORMAT_V3, EXPORT_FORMAT_V4)
+EXPORT_FORMAT_V5 = "chatbrain-export/5"
+EXPORT_FORMATS = (EXPORT_FORMAT, EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4, EXPORT_FORMAT_V5)
+_STREAM_FORMATS = (EXPORT_FORMAT_V2, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4, EXPORT_FORMAT_V5)
+_CLIP_FORMATS = (EXPORT_FORMAT_V3, EXPORT_FORMAT_V4, EXPORT_FORMAT_V5)
+_COUNT_FORMATS = (EXPORT_FORMAT_V4, EXPORT_FORMAT_V5)  # carry emote counts
 DELETION_CHECK_FORMAT = "chatbrain-deletion-check/1"
 WINDOW_LIST_FORMAT = "chatbrain-window-list/1"
 
@@ -60,6 +64,7 @@ MAX_CHATTERS = 100_000
 MAX_TITLE_CHARS = 140
 MAX_CLIPS = 500  # per stream
 MAX_CLIP_VIEWS = 10**12
+MAX_GAMES = 200  # games-played parts per stream (/5)
 
 AnchorKind = Literal["moment", "ordinary"]
 Source = Literal["vod", "live"]
@@ -85,7 +90,9 @@ _EXPORT_KEYS_V2 = _EXPORT_KEYS | {"streams"}
 _STREAM_KEYS = {"stream_id", "channel", "started_at", "ended_at", "title", "bin_s", "chatters"}
 _STREAM_KEYS_V3 = _STREAM_KEYS | {"clips"}
 _STREAM_KEYS_V4 = _STREAM_KEYS_V3 | {"emote_people", "top_emotes", "emote_names"}
+_STREAM_KEYS_V5 = _STREAM_KEYS_V4 | {"games"}
 _CLIP_KEYS = {"offset_s", "title", "views"}
+_GAME_KEYS = {"offset_s", "length_s", "name"}
 _WINDOW_KEYS = {
     "window_id",
     "channel",
@@ -147,6 +154,20 @@ class Clip:
 
 
 @dataclass(frozen=True)
+class GameSegment:
+    """One part of a stream on one game or category, as Twitch records it (``GAME_CHANGE``): from
+    ``offset_s`` seconds into the stream, for ``length_s`` seconds. Broadcaster metadata, never chat."""
+
+    offset_s: int
+    length_s: int
+    name: str
+
+    @property
+    def end_s(self) -> int:
+        return self.offset_s + self.length_s
+
+
+@dataclass(frozen=True)
 class StreamActivity:
     """People chatting per 10 s bin across one stream: counts only, no chat text or IDs.
 
@@ -155,7 +176,8 @@ class StreamActivity:
     ``emote_people``, how many of those people used at least one emote (never more than
     ``chatters``), and ``top_emotes``, the public emote ID the most of them used (``None`` when
     nobody used one), with each such emote's name once in ``emote_names``. Both are ``None`` for a
-    stream with no emote counts.
+    stream with no emote counts. A ``/5`` export also carries ``games``: the games played, in time
+    order and never overlapping, or ``None`` when nobody looked them up.
     """
 
     stream_id: str
@@ -169,6 +191,7 @@ class StreamActivity:
     emote_people: tuple[int | None, ...] | None = None
     top_emotes: tuple[str | None, ...] | None = None
     emote_names: tuple[Emote, ...] = ()
+    games: tuple[GameSegment, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -233,9 +256,9 @@ def _fail_closed(fn: Callable[P, R]) -> Callable[P, R]:
 
 @_fail_closed
 def parse_export(raw: bytes) -> Export:
-    """Parse and check a ``chatbrain-export/1``, ``/2``, ``/3`` or ``/4`` file. Raises ``ExportRejected``."""
+    """Parse and check a ``chatbrain-export/1`` to ``/5`` file. Raises ``ExportRejected``."""
     doc = _load(raw)
-    # The format string picks the key set; anything but /2 to /4 is held to /1's keys and messages.
+    # The format string picks the key set; anything but /2 to /5 is held to /1's keys and messages.
     fmt = doc.get("format") if isinstance(doc, dict) else None
     fmt = fmt if fmt in _STREAM_FORMATS else EXPORT_FORMAT
     v2 = fmt in _STREAM_FORMATS
@@ -268,18 +291,20 @@ def parse_export(raw: bytes) -> Export:
 
 
 def dump_export(export: Export) -> bytes:
-    """Write an ``Export`` as ``chatbrain-export/1`` to ``/4`` bytes, checked by ``parse_export`` first."""
+    """Write an ``Export`` as ``chatbrain-export/1`` to ``/5`` bytes, checked by ``parse_export`` first."""
     if export.format not in _STREAM_FORMATS and export.streams:
         raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V2!r} and later carry streams")
     if export.format not in _CLIP_FORMATS and any(s.clips for s in export.streams):
         raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V3!r} and later carry clips")
-    v4 = export.format == EXPORT_FORMAT_V4
+    v4, v5 = export.format in _COUNT_FORMATS, export.format == EXPORT_FORMAT_V5
     for s in export.streams:
         counted = s.emote_people is not None or s.top_emotes is not None or bool(s.emote_names)
         if counted and not v4:
-            raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V4!r} carries emote counts")
+            raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V4!r} and later carry emote counts")
         if v4 and (s.emote_people is None or s.top_emotes is None):
-            raise ExportRejected(f"export.streams: every {EXPORT_FORMAT_V4!r} stream carries emote counts")
+            raise ExportRejected(f"export.streams: every {EXPORT_FORMAT_V4!r} or later stream carries emote counts")
+        if s.games is not None and not v5:
+            raise ExportRejected(f"export.streams: only {EXPORT_FORMAT_V5!r} carries games")
     doc: dict[str, Any] = {
         "format": export.format,
         "exported_at": iso(export.exported_at),
@@ -327,6 +352,11 @@ def dump_export(export: Export) -> bytes:
                 stream["emote_people"] = list(s.emote_people or ())
                 stream["top_emotes"] = list(s.top_emotes or ())
                 stream["emote_names"] = [{"id": e.id, "name": e.name} for e in s.emote_names]
+            if v5:
+                stream["games"] = (
+                    None if s.games is None
+                    else [{"offset_s": g.offset_s, "length_s": g.length_s, "name": g.name} for g in s.games]
+                )  # fmt: skip
             doc["streams"].append(stream)
     raw = _dump(doc)
     parse_export(raw)  # never write a file this PC would refuse to read
@@ -346,8 +376,9 @@ def _streams(raw: Any, exported_at: datetime, fmt: str = EXPORT_FORMAT_V2) -> tu
 
 
 def _stream(raw: Any, exported_at: datetime, where: str, fmt: str = EXPORT_FORMAT_V2) -> StreamActivity:
-    v3, v4 = fmt in _CLIP_FORMATS, fmt == EXPORT_FORMAT_V4
-    obj = _object(raw, _STREAM_KEYS_V4 if v4 else _STREAM_KEYS_V3 if v3 else _STREAM_KEYS, where)
+    v3, v4, v5 = fmt in _CLIP_FORMATS, fmt in _COUNT_FORMATS, fmt == EXPORT_FORMAT_V5
+    keys = _STREAM_KEYS_V5 if v5 else _STREAM_KEYS_V4 if v4 else _STREAM_KEYS_V3 if v3 else _STREAM_KEYS
+    obj = _object(raw, keys, where)
     stream_id = _match(obj["stream_id"], _ID, f"{where}.stream_id", "an ID of letters, digits and . _ : -")
     channel = _match(obj["channel"], _CHANNEL, f"{where}.channel", "a lowercase channel name")
     started_at = parse_dt(obj["started_at"], f"{where}.started_at")
@@ -378,6 +409,7 @@ def _stream(raw: Any, exported_at: datetime, where: str, fmt: str = EXPORT_FORMA
     emote_names: tuple[Emote, ...] = ()
     if v4:
         emote_people, top_emotes, emote_names = _emote_counts(obj, values, where)
+    games = _games(obj["games"], (ended_at - started_at).total_seconds(), f"{where}.games") if v5 else None
     return StreamActivity(
         stream_id=stream_id,
         channel=channel,
@@ -390,7 +422,33 @@ def _stream(raw: Any, exported_at: datetime, where: str, fmt: str = EXPORT_FORMA
         emote_people=emote_people,
         top_emotes=top_emotes,
         emote_names=emote_names,
+        games=games,
     )
+
+
+def _games(raw: Any, span_s: float, where: str) -> tuple[GameSegment, ...] | None:
+    """A ``/5`` stream's games played: ``null`` (nobody looked), or parts in time order that never
+    overlap, each a whole number of seconds inside the stream, named like a title."""
+    if raw is None:
+        return None
+    items = _list(raw, where)
+    if len(items) > MAX_GAMES:
+        raise ExportRejected(f"{where}: at most {MAX_GAMES} games per stream")
+    out: list[GameSegment] = []
+    for k, raw_game in enumerate(items):
+        at = f"{where}[{k}]"
+        g = _object(raw_game, _GAME_KEYS, at)
+        offset_s, length_s, name = g["offset_s"], g["length_s"], g["name"]
+        if type(offset_s) is not int or not 0 <= offset_s < span_s:
+            raise ExportRejected(f"{at}.offset_s: must be a whole number of seconds inside the stream")
+        if type(length_s) is not int or length_s < 1 or offset_s + length_s > span_s:
+            raise ExportRejected(f"{at}.length_s: must be a whole number of seconds, at least 1, ending inside the stream")
+        if out and offset_s < out[-1].end_s:
+            raise ExportRejected(f"{at}.offset_s: must not start before the game before it ends")
+        if not _is_title(name):
+            raise ExportRejected(f"{at}.name: must be 1-{MAX_TITLE_CHARS} characters with no control character or line separator")
+        out.append(GameSegment(offset_s=offset_s, length_s=length_s, name=name.strip()))
+    return tuple(out)
 
 
 def _emote_counts(
@@ -682,8 +740,8 @@ def _unicode(text: str, where: str) -> None:
 
 
 _SCHEMA_KEYS = frozenset(_EXPORT_KEYS | _WINDOW_KEYS | _MESSAGE_KEYS | _EMOTE_KEYS | _CHECK_KEYS | _CHECK_WINDOW_KEYS)
-# A /2 to /4 file also knows the stream (clip, emote count) keys; a /1 file keeps exactly its /1 key names.
-_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS_V4 | _CLIP_KEYS)
+# A /2 to /5 file also knows the stream (clip, emote count, game) keys; a /1 file keeps exactly its /1 key names.
+_SCHEMA_KEYS_V2 = frozenset(_SCHEMA_KEYS | _EXPORT_KEYS_V2 | _STREAM_KEYS_V5 | _CLIP_KEYS | _GAME_KEYS)
 
 
 def _safe_key(key: str, v2: bool = False) -> str:

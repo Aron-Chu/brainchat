@@ -10,7 +10,7 @@ These formats cross the line:
 | Format | Direction | What it carries |
 |---|---|---|
 | `chatbrain-export/1` | server → PC | windows of chat around Moments and ordinary minutes |
-| `chatbrain-export/2`, `/3`, `/4` | server or `export-vod` → PC | `/1` plus each stream's activity counts (`/2`), plus its viewer clip titles (`/3`), plus its emote counts per 10 s (`/4`) |
+| `chatbrain-export/2` to `/5` | server or `export-vod` → PC | `/1` plus each stream's activity counts (`/2`), plus its viewer clip titles (`/3`), plus its emote counts per 10 s (`/4`), plus the games played (`/5`) |
 | `chatbrain-window-list/1` | PC → server | the windows the PC holds: IDs and bounds, no text |
 | `chatbrain-deletion-check/1` | server → PC | which of those windows' messages still exist |
 
@@ -216,7 +216,7 @@ stream with a `clips` key is refused, and a `/3` stream without one is refused.
 At most 500 clips per stream. Nothing else about a clip is exported: never who made
 it, its slug, URL or thumbnail.
 
-When `chatbrain export-vod` fetches the VOD live (it writes `/4` now, below), it asks Twitch's GQL
+When `chatbrain export-vod` fetches the VOD live (it writes `/5` now, below), it asks Twitch's GQL
 for each clip's title, offset and view count, rewrites every `@name` in a title, in
 any script, to `@user`, rewrites chatters' names, twitch links and personal data as
 in Message above (a name becomes `someone`), drops a clip whose title is then empty,
@@ -225,7 +225,7 @@ viewed. A clip fetch that fails leaves the export without clips (an empty list),
 never failing it. `--no-clips` skips the lookup and writes `/2`. An offline export
 (`--from-json`) writes `/2`.
 
-On import, only a `/3` or `/4` that is the newest export of its stream (the same rule as its
+On import, only a `/3`, `/4` or `/5` that is the newest export of its stream (the same rule as its
 activity counts) replaces the stream's stored clip titles; a `/2` leaves them alone,
 so an offline re-export never wipes them. Titles are viewer text, so they keep chat
 text's limit: they expire 60 days after `ended_at` (14 before 9 Dec 2026), or with the stream's counts if
@@ -259,8 +259,8 @@ emotes and the channel's 7TV, BTTV and FFZ emotes all count: `export-vod` tags t
 counting. No text, speaker or per-user ID is exported, only counts and public emote IDs
 with their names. Missed chat stays missed: a `null` bin is never a 0.
 
-`chatbrain export-vod` writes `/4` when it fetched the VOD live (it then has the clip
-lookup too). `--no-clips` and an offline export (`--from-json`) still write `/2`, with
+`chatbrain export-vod` writes `/4` or later when it fetched the VOD live (it then has the clip
+lookup too; `/5` below). `--no-clips` and an offline export (`--from-json`) still write `/2`, with
 neither clips nor emote counts: a `/4` with no clips would wipe the stream's stored clips.
 
 On import, a `/4` that is the newest export of its stream stores its emote counts with the
@@ -268,6 +268,41 @@ activity counts, and they expire with them (62 days after the stream's start sin
 so a stream stays usable as long as its text; 30 before). A newer
 `/2` or `/3` keeps the stored emote counts only while its `chatters` are the same, since
 they were checked against those; otherwise they go.
+
+## Games played (format /5)
+
+`chatbrain-export/5` is `/4` with one more required key in every stream, `games`: the games
+played, as Twitch records them on the recording (its `GAME_CHANGE` chapters), or `null` when
+nobody looked them up. Everything else is exactly as in `/4`. A `/4` stream with `games` is
+refused, and a `/5` stream without it is refused.
+
+```json
+"games": [
+  {"offset_s": 0,    "length_s": 1814, "name": "Fake Game One"},
+  {"offset_s": 1814, "length_s": 2340, "name": "Just Chatting"}
+]
+```
+
+| Field | Type | Rule |
+|---|---|---|
+| `offset_s` | integer | Seconds from `started_at` to the part's start: `0 <= offset_s < ended_at − started_at`. |
+| `length_s` | integer | At least 1, and `offset_s + length_s <= ended_at − started_at`. |
+| `name` | string | The game or category's name on Twitch. The stream `title` rule (1 to 140 characters, no control character or line separator). |
+
+Parts come in time order and never overlap: each starts at or after the one before it ends. At
+most 200 per stream. This is broadcaster metadata (what the streamer set the stream to), never
+chat or anything about a viewer.
+
+When `chatbrain export-vod` fetches the VOD live, it asks Twitch's GQL for the recording's
+`GAME_CHANGE` chapters with the clip lookup and writes `/5`. A stream that stayed on one game
+has no chapters: it is one part, the whole stream, on the recording's game. A lookup that fails
+leaves `games` `null` (nobody knows), never failing the export. `--no-clips` and an offline
+export (`--from-json`) still write `/2`.
+
+On import, a `/5` that is the newest export of its stream stores its games with the activity
+counts, and they expire with them. A newer `/2` to `/4`, or a `/5` with `games` `null`, keeps the
+stored games. `chatbrain fill-games` fetches the games of every stored Twitch stream that has
+none, one GQL request per stream, without reading its chat again.
 
 ## `chatbrain-window-list/1` (PC → server)
 

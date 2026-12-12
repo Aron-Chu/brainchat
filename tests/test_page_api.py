@@ -59,6 +59,29 @@ def test_world_lists_streams_counts_and_moments(world):
     assert m["source"] == "owner_label" and m["doing"] and m["messages"] is not None
 
 
+def test_world_and_answer_agree_on_games_and_coverage(world):
+    # each stream's games are its game parts, or null when they were never looked up
+    pagekit.store_games(world.store, world.old, ((0, 60, "Paper Harbor"), (60, 120, "Orbit Rally")))
+    c = pagekit.client(world)
+    streams = {s["stream_id"]: s for s in c.get("/api/v1/world").json()["streams"] if s["channel"] == "fakechan01"}
+    assert "category" not in streams[world.old]
+    assert streams[world.old]["games"] == [
+        {"offset_s": 0, "length_s": 60, "name": "Paper Harbor"}, {"offset_s": 60, "length_s": 120, "name": "Orbit Rally"},
+    ]
+    assert streams[world.new]["games"] is None
+    one = ask(c, {"q": "What games did they play?", "stream_id": world.old}).json()
+    assert one["reach"]["stream_id"] == world.old
+    assert one["category_summary"] == {
+        "streams": 1, "known": 1, "partial": False,
+        "games": [{"name": "Orbit Rally", "streams": 1}, {"name": "Paper Harbor", "streams": 1}],
+    }
+    many = ask(c, {"q": "Which games did fakechan01 play across all streams?", "stream_id": world.old}).json()
+    assert many["reach"]["time"] == "all" and many["reach"]["stream_id"] is None
+    assert many["category_summary"]["streams"] == len(streams) == 2
+    assert many["category_summary"]["known"] == 1 and many["category_summary"]["partial"] is True
+    assert not many["ids"]
+
+
 def test_world_and_ask_carry_no_people(world):
     c = pagekit.client(world)
     w = c.get("/api/v1/world").json()
@@ -561,6 +584,14 @@ def test_api_ask_resolves_stream_offsets_and_end_of_stream(tmp_path):
             )
         rev_after = c.get("/api/v1/world").json()["rev"]
         assert rev_after != rev_before
+
+        # and when `fill-games` stores a stream's games played: an open page shows them at once
+        from chatbrain.export_format import GameSegment
+
+        assert store.put_stream_games("off-s1", (GameSegment(0, 3600, "Fake Puzzle Game"),), now)
+        world = c.get("/api/v1/world").json()
+        assert world["rev"] != rev_after
+        assert [g["name"] for g in world["streams"][0]["games"]] == ["Fake Puzzle Game"]
     finally:
         store.close()
 

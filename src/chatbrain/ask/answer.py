@@ -30,7 +30,8 @@ Blocks are plain dicts with a ``kind`` the page renders with one Jinja macro eac
     search's windows found (as many as ``rows``);
   - ``order``: ``"earliest"`` (rows earliest first) or ``"best"`` (rows best match first);
   - ``asked``: what the sentence answers: ``"first"`` (the first time), ``"count"`` (how many
-    times) or ``"search"`` (the best match);
+    times), ``"search"`` (the best match) or ``"recap"`` (what someone missed: the biggest Moments,
+    each row one Moment at its anchor, ``total`` the Moments in reach; 11 Dec 2026);
   - ``phrase``: the words looked for, as asked;
   - ``streams``: how many streams those lines (a first mention) or windows (a search) are in;
   - ``last``: a first mention's latest line, a row like the others (None for a search or no match);
@@ -47,6 +48,7 @@ Follow-ups are ``(label, tokens)``: the page posts the tokens to ``/ask/<id>/edi
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -55,11 +57,13 @@ from typing import Any, Callable, Literal
 from .. import manifest
 from ..page import app as app_mod
 from ..page import shown as shown_mod
+from ..picks.replayforge import API_ENV as REPLAYFORGE_API  # set: the pick bridge is on
 from . import query as q_mod
 from . import sql as sql_mod
 
 REFUSALS = ("identity", "traits", "single_message", "as_streamer", "outbound")  # stored as "[refused: …]"
-PER_WINDOW = ("moment_detail", "explain_answer")
+PER_WINDOW = ("moment_detail", "explain_answer", "games")
+GAMES_SHOWN = 8  # game parts named in one games answer; the rest are counted
 LEAD = {"posters": "Biggest", "lines": "Most lines", "rate": "Fastest", "newest": "Newest", "oldest": "First",
         "least_sure": "Least sure"}  # fmt: skip
 EXAMPLES = 3  # example cards under a count, a mix or a closest-Moments answer
@@ -78,6 +82,8 @@ SCREEN = "Chat can't show the screen"  # a search for something on stream: the s
 CAUSE_UNKNOWN = ON_STREAM + ", so the cause is unknown."
 NO_CAUSE = "Cause unknown · no cause note."
 VIEWERS = "BrainChat counts people who posted, not viewers."
+TRY_WORDS = "BrainChat looks for the words themselves, so try words chat would have typed."  # a search that found nothing
+CLIP_PICKS = "BrainChat doesn't make clips; after a stream, its picks go to ReplayForge, where clips are made."
 
 
 StepState = Literal["done", "skipped", "failed"]
@@ -118,6 +124,8 @@ class Answer:
     closest: bool = False  # the asked time had no Moment within 5 min; kept with the ask so a re-run says so
     at_read_as: tuple[str, str] | None = None  # ("1:42", "1:42:00") when bare M:SS fell back to H:MM:00
     how: str | None = None  # "keywords" when the local model step fell back (Task 10c)
+    reach: dict[str, Any] | None = None  # resolved scope for Studio, including zero-result answers
+    category_summary: dict[str, Any] | None = None  # local VOD categories and coverage, recomputed on display
 
     @property
     def line_text(self) -> str:
@@ -147,8 +155,11 @@ class _Ctx:
     stream_time: bool = False
     at_bare_two_part: bool = False
     span: tuple[str, datetime, datetime] | None = None
+    moment_id: str | None = None
 
     def scope(self, q: dict[str, Any], **kw: Any) -> sql_mod.Scope:
+        if self.moment_id:
+            kw.setdefault("window_id", self.moment_id)
         return sql_mod.scope(
             self.ro,
             self.cte,
@@ -166,6 +177,16 @@ class _Ctx:
 
     def text(self, v: str) -> str:
         return self.page.scheme.display.get(v, v)
+
+
+def moment_scope(page: Any, moment: Any, now: datetime) -> dict[str, Any]:
+    """Keep the window ID for exact filtering and its stream-relative edges for Studio."""
+    act = page.counts(moment.stream_id, now)[1]
+    base = act.started_at if act else next(s.start for s in page.streams(now) if s.stream_id == moment.stream_id)
+    return {
+        "moment_id": moment.window_id, "stream_id": moment.stream_id, "stream_channel": moment.channel,
+        "span": [(moment.start - base).total_seconds(), (moment.end - base).total_seconds()],
+    }
 
 
 def run(
@@ -186,12 +207,22 @@ def run(
     now = page.now()
     p = page.plan()
     q = dict(query)
+    if notes.get("no_earlier"):
+        q = q_mod.blank() | {"intent": "cant_answer", "reason": "no_earlier"}
+    if window_id and not notes.get("moment_id") and q["intent"] in (*q_mod.TEXT_INTENTS, "top_emotes"):
+        # Direct callers can pass a selected window without going through submit().
+        moment = page.window(window_id)
+        if moment is None:
+            return Answer(query=q, line=["That Moment is no longer stored."])
+        notes.update(moment_scope(page, moment, now))
     if window_id is None and q.get("ref") and previous_ids and 0 < q["ref"] <= len(previous_ids):
         window_id = previous_ids[q["ref"] - 1]
+    moment_id = notes.get("moment_id") if q["intent"] != "cant_answer" else None
     if q["intent"] not in PER_WINDOW:
-        window_id = None
+        window_id = moment_id
     a = Answer(query=q, window_id=window_id, made_up=p.made_up)
-    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref", "streamer_said", "line_count"):
+    if q["intent"] == "cant_answer" and q.get("reason") in (*REFUSALS, None, "off_topic", "unresolved_ref", "streamer_said", "line_count",
+                                                            "make_clip", "clip_activity", "no_earlier"):  # fmt: skip
         a.refused = q["reason"] if q["reason"] in REFUSALS else None
     else:
         a.chips = q_mod.chips(
@@ -202,7 +233,7 @@ def run(
     cte = shown_mod.cte(p, scheme_version=page.scheme.version, review_ids=page.review_ids, use_suggestions=use_sug)
     span = _span(page, notes, now)
     stream_spans: dict[str, tuple[datetime, datetime]] = {}
-    if q.get("at") and span is None:
+    if q.get("at") and span is None and q["intent"] != "games":
         for s in page.streams(now):
             _, act = page.counts(s.stream_id, now)
             base = act.started_at if act is not None else s.start
@@ -217,19 +248,25 @@ def run(
                 stream_time=bool(notes.get("stream_time")),
                 at_bare_two_part=bool(notes.get("at_bare_two_part")),
                 span=span,
+                moment_id=moment_id,
             )
             _INTENTS[q["intent"]](ctx, a, notes)
+            if q["intent"] != "cant_answer" and notes.get("stream_time") and a.reach is None:
+                a.reach = next((b["reach"] for b in a.blocks if b.get("kind") == "hits"), None)
+                if a.reach is None:
+                    a.reach = _text_reach(ctx, q, notes).shown
             statements = ro.statements
     except (sql_mod.TooSlow, sql_mod.Denied):
         a.ids, a.line, a.more, a.blocks, a.follow_ups = [], [SLOW], None, [], []
     else:
-        if not _one_chip(q):
+        if not _one_chip(q) and q["intent"] != "games":
             a.follow_ups = _two(q, [*a.follow_ups, *_fallbacks(q)])
     a.seconds = time.monotonic() - started
     a.steps = [
         Step("Took the edited chips" if notes.get("edited") else "Matched words to filters (no model)"),
-        Step(f"Read the shown answers of {app_mod.plural(a.scope_n, a.noun)}"),
-    ]
+        Step(_games_step(a, notes) if q["intent"] == "games"
+             else f"Read the shown answers of {app_mod.plural(a.scope_n, a.noun)}"),
+    ]  # fmt: skip
     if statements:
         a.steps.append(Step(f"Ran {statements} read-only {'query' if statements == 1 else 'queries'}"))
     return a
@@ -241,11 +278,10 @@ def _span(page: Any, notes: dict[str, Any], now: datetime) -> tuple[str, datetim
     raw, sid = notes.get("span"), notes.get("stream_id")
     if not (isinstance(raw, list) and len(raw) == 2 and isinstance(sid, str)):
         return None
-    s = next((x for x in page.streams(now) if x.stream_id == sid), None)
-    if s is None:
-        return None
     act = page.counts(sid, now)[1]
-    base = act.started_at if act is not None else s.start  # where the stream's seconds count from, as the World sets it
+    base = act.started_at if act else next((s.start for s in page.streams(now) if s.stream_id == sid), None)
+    if base is None:
+        return None
     return sid, base + timedelta(seconds=raw[0]), base + timedelta(seconds=raw[1])
 
 
@@ -298,6 +334,8 @@ def at_read_note(pair: Sequence[str]) -> str:
 
 
 def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    if notes.get("catch_up"):
+        return _catch_up(ctx, a, notes)
     q = a.query
     sc = ctx.scope(q)
     f = sql_mod.found(ctx.ro, sc, q["sort"], q["limit"])
@@ -323,6 +361,44 @@ def _find(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         a.blocks.append(_cards(ms))
     _maybe(a)
     a.follow_ups = _narrow_widen(q, ctx.page.scheme, empty=a.total == 0)
+
+
+def _catch_up(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    """What someone missed ("what did I miss", ``notes["catch_up"]``; 11 Dec 2026): the biggest
+    Moments in reach (the query's ``limit``), oldest first, in one sentence from their counts, as cards
+    and as a ``hits`` block (``asked`` ``"recap"``, rows as a text answer's: each Moment's anchor, its
+    time into the stream and its link, the Twitch VOD at that second for an imported VOD). When a
+    Moment has no recording link, a second sentence says so: it opens here instead."""
+    q = a.query
+    f = sql_mod.found(ctx.ro, ctx.scope(q), "posters", q["limit"])  # biggest first
+    a.total, a.maybe, a.scope_n = f.total, f.maybe, f.scope_n
+    ms = sorted(ctx.moments(f.ids), key=lambda m: m.win.anchor)
+    a.ids = [m.win.window_id for m in ms]
+    a.follow_ups = _narrow_widen(q, ctx.page.scheme, empty=not ms)
+    r = _text_reach(ctx, q, notes)
+    if not ms:
+        a.line = [f"0 Moments in {_scope_words(r)}."]
+        _no_hits(a, r, "earliest", "recap")
+        return
+    bases = _bases(ctx, {m.win.stream_id for m in ms})
+    rows = [_hit_row(m.win.stream_id, m.win.channel, m.win.window_id, m.win.anchor, bases) for m in ms]
+    big, row = next((m, row) for m, row in zip(ms, rows) if m.win.window_id == f.ids[0])
+    at = f"at {row['offset']}" if row["offset"] else f"in {row['channel']}'s stream"
+    doing = f" and chat was {ctx.text(big.first_doing)}" if big.first_doing else ""
+    a.line = [f"{app_mod.plural(a.total, 'Moment')} in {_scope_words(r)}; the biggest, {at}, had"
+              f" {_size(big.win, 'posters')}{doing}."]  # fmt: skip
+    unlinked = [x for x in rows if not x["link"].startswith("https://")]
+    if len(unlinked) == len(rows):
+        whose = "this stream" if len({x["stream_id"] for x in rows}) == 1 else "these streams"
+        a.line.append(f"No recording link is known for {whose}, so each Moment opens here.")
+    elif unlinked:
+        a.line.append(f"No recording link is known for {len(unlinked)} of these Moments, so those open here.")
+    a.blocks.append(_cards(ms))
+    a.blocks.append({
+        "kind": "hits", "rows": rows, "total": a.total, "order": "earliest", "asked": "recap", "phrase": None,
+        "streams": len({x["stream_id"] for x in rows}), "last": None, "reach": r.shown,
+    })  # fmt: skip
+    _maybe(a)
 
 
 def _value(win: Any, sort: str) -> float:
@@ -568,6 +644,9 @@ def _count(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         a.total, a.maybe, a.scope_n = f.total, f.maybe, f.scope_n
         rows.append({"label": "match", "k": f.total, "n": f.scope_n, "maybe": f.maybe, "color": None})
         line = f"{f.total} of {app_mod.plural(f.scope_n, 'Moment')} match."
+        if ctx.span and q["doing"]:
+            activity = " or ".join(ctx.text(v) for v in q["doing"])
+            line = f"Chat was marked as {activity} in {f.total} of {app_mod.plural(f.scope_n, 'Moment')}."
     for r in rows:
         r["v"] = r["k"] / r["n"] if r["n"] else 0.0
     span = notes.get("span") if ctx.span is not None else None
@@ -784,6 +863,9 @@ CANT = {
     "streamer_said": "BrainChat reads chat, not the stream, so it can't tell what the streamer said.",
     "line_count": "BrainChat counts Moments, not chat messages, so it can't say how many messages were sent.",
     "unresolved_ref": "There's no earlier answer to point at. Ask about a time, or open a Moment and ask there.",
+    "make_clip": "Making a clip isn't available here: BrainChat reads chat, not the video.",
+    "clip_activity": "The word search doesn't count viewer clips, so it can't rank Moments by how often they were clipped.",
+    "no_earlier": "There is no earlier result to use here. Try selecting another part of the stream.",
     None: "BrainChat couldn't turn that into a search. Try one of these:",
 }
 
@@ -811,6 +893,9 @@ def _cant(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     if reason == "on_stream" and q.get("phrase") and not q.get("at") and _search_chat(ctx, a, notes):
         return  # what chat said about it, from the text index, with the caveat
     if reason == "on_stream":
+        if notes.get("unobservable"):
+            a.line = ["Chat alone can’t establish someone’s feelings or what caused a change in activity."]
+            return
         q = a.query = q | {"phrase": None} if q.get("phrase") and not q.get("at") else q
         ids, a.scope_n, how = _closest(ctx, q, EXAMPLES)
         a.line = [CAUSE_UNKNOWN if q.get("asks_cause") else ON_STREAM + "."]
@@ -836,7 +921,7 @@ def _cant(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
         if q["time"] != "all":
             a.follow_ups.append(("all time", q_mod.tokens(q | {"time": "all"})))
         return
-    a.line = [CANT.get(reason, CANT[None])]
+    a.line = [CLIP_PICKS if reason == "make_clip" and os.environ.get(REPLAYFORGE_API) else CANT.get(reason, CANT[None])]
     a.ids = []
     if reason is None:
         a.suggestions = notes.get("suggestions") or _suggest(ctx)
@@ -887,20 +972,22 @@ def _text_reach(ctx: _Ctx, q: dict[str, Any], notes: dict[str, Any]) -> _Reach:
     it. Else the channels the question names, or the channel of the stream the ask was posted from
     (``notes["stream_id"]``), never every channel because none was named; all their kept chat,
     unless the question gives a time (``TIME_SPAN`` back from now, or the newest stream)."""
-    streams = {s.stream_id: s for s in ctx.page.streams(ctx.now)}
     if ctx.span is not None:
         sid, start, end = ctx.span
-        ch = streams[sid].channel if sid in streams else None
+        ch = notes.get("stream_channel") or next((s.channel for s in ctx.page.streams(ctx.now) if s.stream_id == sid), None)
         raw = notes.get("span") or [None, None]
         shown = {"channels": [ch] if ch else [], "time": "range", "stream_id": sid, "from_s": raw[0], "to_s": raw[1]}
         return _Reach([], start, end, sid, shown)
     channels = list(q.get("channel") or [])
-    posted = streams.get(notes.get("stream_id") or "")
-    if not channels and posted is not None:
-        channels = [posted.channel]
+    if not channels and notes.get("stream_id"):
+        posted = next((s for s in ctx.page.streams(ctx.now) if s.stream_id == notes["stream_id"]), None)
+        if posted is not None:
+            channels = [posted.channel]
     t = q.get("time")
     since, sid, time_ = None, None, "all"
-    if t in sql_mod.TIME_SPAN:
+    if notes.get("this_recording") and notes.get("stream_id"):
+        sid, time_ = notes["stream_id"], "stream"
+    elif t in sql_mod.TIME_SPAN:
         since, time_ = ctx.now - sql_mod.TIME_SPAN[t], t
     elif t == "last_stream":
         sid, time_ = sql_mod.last_stream(ctx.ro, channels), t
@@ -916,6 +1003,8 @@ def _scope_words(r: _Reach) -> str:
     if t == "range":
         return f"that part of {chans[0]}'s stream" if chans else "that part of the stream"
     whose = f"{chans[0]}'s" if len(chans) == 1 else f"{', '.join(chans[:-1])} and {chans[-1]}'s" if chans else ""
+    if t == "stream":
+        return f"the selected stream from {chans[0]}" if len(chans) == 1 else "the selected stream"
     if t == "last_stream":
         return f"{whose} last stream" if whose else "the last stream"
     base = f"{whose} kept chat" if whose else "the chat BrainChat still keeps"
@@ -940,6 +1029,134 @@ def _bases(ctx: _Ctx, stream_ids: set[str]) -> dict[str, datetime]:
             act = ctx.page.counts(sid, ctx.now)[1]
             out[sid] = act.started_at if act is not None else s.start
     return out
+
+
+def _games_step(a: Answer, notes: dict[str, Any]) -> str:
+    what = "the stream" if a.scope_n <= 1 else app_mod.plural(a.scope_n, "stream")
+    peak = " and the chat counts" if notes.get("game_detail") == "peak" else ""
+    return f"Read the games Twitch lists for {what}{peak}"
+
+
+def _at_offset(ctx: _Ctx, q: dict[str, Any], notes: dict[str, Any], base: datetime, end_s: float) -> float | None:
+    """The asked time (``q["at"]``) as seconds into the stream that starts at ``base``: an offset
+    when Studio sent stream times, else the local clock time that falls in the stream; None when
+    it falls outside it."""
+    h, m, s, has_sec = sql_mod._parse_at(q["at"])
+    if notes.get("stream_time") and has_sec:
+        off = h * 3600 + m * 60 + s
+        return float(off) if 0 <= off <= end_s else None
+    for inst in sql_mod.instants(base, base + timedelta(seconds=end_s), q["at"]):
+        off = (inst - base).total_seconds()
+        if 0 <= off <= end_s:
+            return off
+    return None
+
+
+def _games(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
+    """Which games Twitch had a stream under, read from the game parts stored with it, never from
+    chat, a title or a clip. Several streams (a period back from now, every saved stream, a pair):
+    each game and how many streams it was on (``games.history``). One stream: in the asked Moment,
+    the picked part, or all of it (the previous or latest stream when asked, else the one open, else
+    the named channel's newest, else the newest), with how long each game ran, whether it switched,
+    or what was on at a time or at its start or end when that was asked (``notes["game_detail"]``).
+    A stream whose games were never looked up is unknown."""
+    from . import games as games_mod
+
+    q, detail = a.query, notes.get("game_detail")
+    a.noun, a.ids = "stream", []
+    if notes.get("game_issue"):
+        return games_mod.issue(a, notes["game_issue"], q["time"])
+    if games_mod.across(q, notes):
+        return games_mod.history(ctx, a, notes)
+    streams = ctx.page.streams(ctx.now)
+    named = q.get("channel") or []
+    win = ctx.page.window(a.window_id) if a.window_id else None
+    lo = hi = None
+    selected = True
+    if notes.get("game_previous"):
+        sid, where, win = notes["game_previous"], None, None
+    elif win is not None:
+        sid, where = win.stream_id, "this Moment"
+    elif ctx.span is not None:
+        sid, where = ctx.span[0], "the picked part"
+    else:
+        open_sid = None if notes.get("game_latest") else notes.get("stream_id")
+        pick = [s for s in streams if s.stream_id == open_sid and (not named or s.channel in named)]
+        selected = bool(pick)
+        pick = pick or [s for s in streams if not named or s.channel in named]
+        if not pick:
+            a.line = ["No stream is stored" + (f" for {named[0]}." if named else ".")]
+            a.reach = {"channels": named, "time": q["time"], "stream_id": None, "from_s": None, "to_s": None}
+            a.category_summary = games_mod.summary([])
+            return
+        sid, where = pick[0].stream_id, None
+    stream = next((s for s in streams if s.stream_id == sid), None)
+    act = ctx.page.counts(sid, ctx.now)[1] if stream is not None else None
+    a.scope_n = 1
+    if win is not None:
+        a.ids = [win.window_id]
+    channel = stream.channel if stream is not None else (win.channel if win is not None else "")
+    whose = f"{channel}'s stream" if channel else "this stream"
+    if notes.get("game_previous"):
+        whose = f"{channel}'s previous stream" if channel else "the previous stream"
+    base = act.started_at if act is not None else (stream.start if stream is not None else None)
+    if base is not None and win is not None:
+        lo, hi = (win.start - base).total_seconds(), (win.end - base).total_seconds()
+    elif base is not None and ctx.span is not None and where is not None:
+        lo, hi = (ctx.span[1] - base).total_seconds(), (ctx.span[2] - base).total_seconds()
+    a.reach = {"channels": [channel] if channel else [], "time": "stream" if selected else "last_stream",
+               "stream_id": sid, "from_s": None, "to_s": None}  # fmt: skip
+    if where is not None and lo is not None and hi is not None:
+        where += f" ({offset_text(lo)}–{offset_text(hi)})"
+        a.reach.update(time="range", from_s=lo, to_s=hi)
+    a.chips = [c for c in a.chips if c.token.startswith(("channel:", "at:"))]
+    games = act.games if act is not None else None
+    end_s = (act.ended_at - act.started_at).total_seconds() if act is not None else 0.0
+    point = None
+    if games is not None and lo is None and q.get("at") and base is not None:
+        at_s = _at_offset(ctx, q, notes, base, end_s)
+        if at_s is None:
+            a.category_summary = games_mod.summary([games])
+            a.line = [f"{q['at']} is outside {whose}."]
+            return
+        lo, hi, point = at_s, at_s + 1, f"at {offset_text(at_s)}"
+    elif games and lo is None and detail == "point":
+        edge = notes.get("game_edge") or "start"
+        g = games[-1] if edge == "end" else games[0]
+        lo, hi = (g.end_s - 1, g.end_s) if edge == "end" else (g.offset_s, g.offset_s + 1)
+        point = "at its end" if edge == "end" else "at its start"
+    if games is not None and lo is not None and hi is not None:
+        hi = max(hi, lo + 1)
+        games = tuple(g for g in games if g.offset_s < hi and g.end_s > lo)
+    a.category_summary = games_mod.summary([games])
+    peak = (games_mod.single_peak(ctx, channel, sid, [lo, hi] if where and lo is not None else None)
+            if detail == "peak" else None)  # fmt: skip
+    if games is None:
+        fetch = " uv run chatbrain fill-games fetches them from Twitch." if sid.startswith("twvod-") else ""
+        a.line = [f"BrainChat has no games stored for {whose}.{fetch}"]
+    elif not games:
+        a.line = [f"Twitch lists no game for {where or whose}" + (f" {point}." if point else ".")]
+    else:
+        a.total = len(games)
+        parts = [f"{g.name} ({offset_text(g.offset_s)}–{offset_text(g.end_s)})" for g in games[:GAMES_SHOWN]]
+        listed = ", then ".join(parts) + (f", and {len(games) - GAMES_SHOWN} more" if len(games) > GAMES_SHOWN else "")
+        names = list(dict.fromkeys(g.name for g in games))
+        if point is not None:
+            a.line = [f"Twitch had {where or whose} under {listed} {point}."]
+        elif detail == "duration":
+            spent = {n: sum(g.length_s for g in games if g.name == n) for n in names}
+            ran = ", ".join(f"{n} for {offset_text(t)}" for n, t in sorted(spent.items(), key=lambda x: -x[1]))
+            a.line = [f"Twitch had {where or whose} under {ran}."]
+        elif detail == "multiple":
+            a.line = ([f"Yes: Twitch lists {app_mod.plural(len(names), 'game')} for {where or whose}, with"
+                       f" {len(games) - 1} {'switch' if len(games) == 2 else 'switches'}: {listed}."] if len(games) > 1
+                      else [f"No: Twitch lists only {listed} for {where or whose}."])  # fmt: skip
+        elif where is not None:
+            a.line = [f"Twitch had {where} under {listed}."]
+        else:
+            a.line = [f"Twitch lists {app_mod.plural(len(names), 'game')} for {whose}: {listed}."]
+    if peak:
+        a.line.append(peak)
 
 
 def offset_text(seconds: float) -> str:
@@ -984,23 +1201,36 @@ def _first_mention(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> None:
     time (the first ``HIT_LIST``), the count, the streams and the last time in a ``hits`` block."""
     q = a.query
     r = _text_reach(ctx, q, notes)
-    found = sql_mod.mentions(ctx.ro, q["phrase"], ctx.now, channels=r.channels, since=r.since, stream_id=r.stream_id,
-                             until=r.until)  # fmt: skip
-    a.noun, a.total, a.scope_n = "line", found.total, found.total
     count = q.get("sort") == q_mod.COUNT_MENTIONS
+    found = sql_mod.mentions(ctx.ro, q["phrase"], ctx.now, channels=r.channels, since=r.since, stream_id=r.stream_id,
+                             until=r.until, window_id=ctx.moment_id, count_occurrences=count)  # fmt: skip
+    a.noun, a.total, a.scope_n = "line", found.total, found.total
     if not found.hits:
         a.line = [f"Nothing in {_scope_words(r)} says “{q['phrase']}”."]
         _no_hits(a, r, "earliest", "count" if count else "first")
         return
     listed = found.hits[: sql_mod.HIT_LIST]
+    ordinal = q.get("ref")
+    if ordinal:
+        listed = listed[ordinal - 1:ordinal]
+        if not listed:
+            a.line = [f"Only {app_mod.plural(found.total, 'line')} matched “{q['phrase']}” in {_scope_words(r)}."]
+            _no_hits(a, r, "earliest", "first")
+            return
     last_hit = found.last or found.hits[-1]
     bases = _bases(ctx, {h.stream_id for h in [*listed, last_hit]})
     rows = [_hit_row(h.stream_id, h.channel, h.window_id, h.at, bases) for h in listed]
     last = _hit_row(last_hit.stream_id, last_hit.channel, last_hit.window_id, last_hit.at, bases)
     first = rows[0]
-    if count:
-        times = "once" if found.total == 1 else f"{found.total:,} times"
-        a.line = [f"“{q['phrase']}” was said {times} in {_scope_words(r)}."]
+    if count and found.occurrences is None:
+        a.line = [f"“{q['phrase']}” appeared in {app_mod.plural(found.total, 'matching line')} in {_scope_words(r)}."]
+    elif count:
+        uses = found.occurrences
+        times = "once" if uses == 1 else f"{uses:,} times"
+        across = f" across {app_mod.plural(found.total, 'line')}" if uses != found.total else ""
+        a.line = [f"“{q['phrase']}” was said {times}{across} in {_scope_words(r)}."]
+    elif ordinal and ordinal > 1:
+        a.line = [f"Matching line {ordinal} for “{q['phrase']}” was on {first['when']}, {_into(first)}."]
     else:
         a.line = [f"“{q['phrase']}” was first said on {first['when']}, {_into(first)}."]
     a.ids = list(dict.fromkeys(row["window_id"] for row in rows))
@@ -1018,12 +1248,12 @@ def _search_chat(ctx: _Ctx, a: Answer, notes: dict[str, Any]) -> bool:
     terms = sql_mod.search_terms(q["phrase"] or "")  # never empty: common words alone are searched as given
     r = _text_reach(ctx, q, notes)
     found = sql_mod.search(ctx.ro, terms, ctx.now, max(EXAMPLES, q["limit"]), channels=r.channels, since=r.since,
-                           stream_id=r.stream_id, until=r.until)  # fmt: skip
+                           stream_id=r.stream_id, until=r.until, window_id=ctx.moment_id)  # fmt: skip
     a.noun, a.total, a.scope_n = "window", len(found), len(found)
     caveat = q.get("reason") == "on_stream"
     words = " or ".join(terms) or f"“{q['phrase']}”"
     if not found:
-        a.line = [f"{SCREEN + ', and n' if caveat else 'N'}othing in {_scope_words(r)} says {words}."]
+        a.line = [f"{SCREEN + ', and n' if caveat else 'N'}othing in {_scope_words(r)} says {words}.", TRY_WORDS]
         _no_hits(a, r, "best", "search")
         return False
     bases = _bases(ctx, {m.stream_id for m in found})
@@ -1138,5 +1368,6 @@ _INTENTS = {
     "top_emotes": _top_emotes,
     "first_mention": _first_mention,
     "search_chat": _search,
+    "games": _games,
     "cant_answer": _cant,
 }

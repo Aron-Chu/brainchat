@@ -46,13 +46,17 @@ def _emote_counts(doc: dict, markers: set[str]) -> None:
 def _watch_and_picks(store: Store, doc: dict, markers: set[str]) -> None:
     """Rows in every ``watch_*`` and ``pick_*`` table, with markers where a table holds text."""
     first = doc["streams"][0]
-    note, body = "zqwatchnote", "zqpickbody"
-    markers.update((note, body))
+    note, body, why = "zqwatchnote", "zqpickbody", "zqrunnote"
+    markers.update((note, body, why))
     watch.ensure(store)
     watch.add_channel(store, first["channel"], NOW)
     watch.set_full_chat(store, first["channel"], True)
-    watch.put_vod(store, "fakevod1", first["channel"], NOW - timedelta(hours=2), "failed", NOW, tried=True, note=note)
-    watch.finish_run(store, watch.start_run(store, NOW), NOW, imported=1, done=0, failed=1, calls=2, code=1)
+    watch.put_vod(store, "fakevod1", first["channel"], NOW - timedelta(hours=2), "failed", NOW, tried=True)
+    run_id = watch.start_run(store, NOW)
+    watch.finish_run(store, run_id, NOW, imported=1, done=0, failed=1, calls=2, code=1)
+    with store.transaction() as c:  # old free-text notes must stay private too
+        c.execute("UPDATE watch_vods SET note = ? WHERE vod_id = 'fakevod1'", (note,))
+        c.execute("UPDATE watch_runs SET note = ? WHERE id = ?", (why, run_id))
     watch.mark_refetched(store)
     outbox.ensure(store)
     outbox.set_channel(store, first["channel"], True, NOW)

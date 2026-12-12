@@ -186,7 +186,7 @@ def test_the_world_fills_main_s_newer_tables(world):
         ).fetchone()  # fmt: skip
     assert all(n.values()), n
     assert emotes == streams > 0
-    assert {"zqtitle01", "ZqEmote01", "zqclip01", "zqwatchnote", "zqpickbody"} <= markers
+    assert {"zqtitle01", "ZqEmote01", "zqclip01", "zqwatchnote", "zqpickbody", "zqrunnote"} <= markers
     for name in ("brainchat_status", "brainchat_doctor"):
         assert leaks(tools.call(env, name, {}), markers) == []
 

@@ -51,7 +51,7 @@ def _facts(page, detail="peak", *, time="last_stream", **notes):
 @pytest.mark.parametrize("sid, label, peak, at", [
     (RECENT, "Orbit Rally", 40, "18:00"),
     (OLDER, "Paper Harbor", 45, "35:00"),
-    (UNKNOWN, "no games stored", 50, "2:00"),
+    (UNKNOWN, "game history is missing", 50, "2:00"),
 ])
 def test_peak_and_category_are_independent_local_facts(page, sid, label, peak, at):
     _, aid = ask.submit(page, QUESTION, stream_id=sid, stream_time=True)
@@ -66,7 +66,7 @@ def test_peak_and_category_are_independent_local_facts(page, sid, label, peak, a
     with page.store.transaction() as conn:
         conn.execute("INSERT INTO stream_activity_expired (stream_id) VALUES (?)", [sid])
     expired = ask.one(page, aid).answer
-    assert "no games stored" in expired.line_text and "peak" in expired.line_text
+    assert "game history is missing" in expired.line_text and "peak" in expired.line_text
     assert f"{peak} chatters" not in expired.line_text and not expired.category_summary["known"]
 
 
@@ -121,8 +121,8 @@ def test_a_slow_peak_lookup_preserves_the_local_category(page, monkeypatch):
 
 
 @pytest.mark.parametrize("question, said", [
-    ("How long did they play Paper Harbor?", "under Paper Harbor for 1:00:00"),
-    ("Did they play more than one game during this VOD?", "No: Twitch lists only Paper Harbor"),
+    ("How long did they play Paper Harbor?", "Twitch listed Paper Harbor for 1:00:00"),
+    ("Did they play more than one game during this VOD?", "No, Twitch listed only Paper Harbor"),
 ])
 def test_game_parts_give_play_time_and_switches(page, question, said):
     # Codex's single category could not say either; the game parts Twitch records can

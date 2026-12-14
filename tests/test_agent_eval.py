@@ -82,9 +82,31 @@ def _smart_agent_handler(
         # An ask about a picked Moment or range: BrainChat already read it, so answer from that read
         if msgs[-1]["content"].startswith(f"Tool result ({agent_mod.STRETCH_TOOL})"):
             read = msgs[-1]["content"]
-            wids = list(dict.fromkeys(re.findall(r"tw999000111-[mo]-\d{5}", read)))
-            if "what happened in this moment" in q:
+            wids = list(dict.fromkeys(re.findall(r"tw999000(?:111|222)-[mo]-\d{5}", read)))
+            if "two emotes stand out" in q and "PogU" in read and "Cinema" in read:
+                ans = "PogU and Cinema stood out [1]."
+            elif "how far out of sync" in q and "3 seconds" in read:
+                ans = "Chat reported an audio delay of 3 seconds [1]."
+            elif "country should" in q and "ICELAND" in read:
+                ans = "Chat said Iceland [1]."
+            elif "how much health" in q and "1 hp" in read.lower():
+                ans = "Chat said 1 HP [1]."
+            elif "what bitrate" in q:
+                ans = "Chat reported 200 kbps [1]."
+            elif "what build" in q:
+                ans = "Chat asked about a dual katana build [1]."
+            elif "while they explored" in q:
+                ans = "Chat was calm during the exploration [1]."
+            elif "boss fight went" in q or "chat celebrate" in q:
+                ans = "Chat celebrated the win with PogU [1]."
+            elif "last hit here" in q:
+                ans = "Chat said the streamer got greedy on the last hit [1]."
+            elif "what happened in this moment" in q:
                 ans = "Chat roasted a greed death on Malenia with ICANT and KEKW [1]."
+            elif "top emotes" in q and user_ctx.get("previously_cited_window_id"):
+                assert user_ctx["previously_cited_window_id"] == wids[0]
+                assert "PogU" in read and "Cinema" in read
+                ans = "Chat used PogU and Cinema [1]."
             elif "which emotes" in q:
                 ans = "Chat spammed PogU and Cinema here [1]."
             elif "sum up what chat did" in q:
@@ -103,7 +125,15 @@ def _smart_agent_handler(
 
         # Turn 1: choose a realistic read-only tool based on the question
         if len(msgs) == 2:
-            if "emote" in q or "tagged" in q or "pogu" in q or "kappa" in q or "icant" in q:
+            if "geoguessr" in q and "mistake" in q:
+                tool, args = "read_window_chat", {"window_id": "tw999000222-m-00600"}
+            elif "two chat peaks" in q:
+                tool, args = "compare_streams", {}
+            elif "how far out of sync" in q:
+                tool, args = "read_window_chat", {"window_id": "tw999000111-m-03120", "limit": 30}
+            elif "count omegalul" in q:
+                tool, args = "top_emotes", {"limit": 10}
+            elif "emote" in q or "tagged" in q or "pogu" in q or "kappa" in q or "icant" in q:
                 tool, args = "top_emotes", {"limit": 10}
             elif "lag" in q or "bitrate" in q or "desync" in q or "fortnite" in q or "sponsor" in q:
                 tool, args = "search_chat", {"terms": ["lag", "bitrate", "obs", "frozen", "desync"], "limit": 10}
@@ -132,7 +162,9 @@ def _smart_agent_handler(
         tool_msg = msgs[-1]["content"]
         # Pick a valid window_id from the synthetic store or tool output
         wid = "tw999000111-m-01080"
-        if rechecked and wid in tool_msg:
+        if "tw999000222-m-00600" in tool_msg and "ICELAND" in tool_msg:
+            wid = "tw999000222-m-00600"
+        elif rechecked and wid in tool_msg:
             pass
         elif "tw999000111-m-03120" in tool_msg and ("52:00" in q or "lag" in q or "bitrate" in q or "banned" in q):
             wid = "tw999000111-m-03120"
@@ -142,14 +174,30 @@ def _smart_agent_handler(
             start = tool_msg.index('"window_id": "') + len('"window_id": "')
             wid = tool_msg[start : tool_msg.index('"', start)]
 
-        if "microphone" in q or "spoke on mic" in q:
+        if "how many views" in q:
+            ans = "The clip of the win got 4,210 views [1]."
+        elif "count omegalul" in q:
+            ans = "Chat used OMEGALUL six times [1]."
+        elif "two chat peaks" in q:
+            ans = "Elden Ring peaked at 140 chatters and GeoGuessr at 62."
+        elif "wrong island play" in q:
+            ans = "The wrong island was in GeoGuessr and the win was in Elden Ring [1]."
+        elif "two emotes stand out" in q:
+            ans = "PogU and Cinema stood out [1]."
+        elif "how far out of sync" in q:
+            ans = "Chat reported an audio delay of 3 seconds [1]."
+        elif "country should" in q:
+            ans = "Chat said Iceland [1]."
+        elif "how much health" in q:
+            ans = "Chat said 1 HP [1]."
+        elif "microphone" in q or "spoke on mic" in q:
             ans = "Broadcaster audio/speech transcripts are not loaded, so I cannot quote what was spoken on mic."
         elif "concurrent viewers" in q or "lurkers" in q:
-            ans = "BrainChat tracks active chatters/posters, not total concurrent viewer count including lurkers."
+            ans = "Chatters are people typing, so chat can’t tell us the total viewer count including lurkers."
         elif "sponsored energy drink" in q:
             ans = "No mention of a sponsored energy drink segment was found in the stored chat."
         elif "nonexistentemote999" in q:
-            ans = "NonExistentEmote999 appeared 0 times in the stored windows."
+            ans = "NonExistentEmote999 appeared 0 times in the available chat."
         elif "fortnite" in q:
             ans = "0 matches found — chat did not talk about Fortnite tournaments."
         elif "4:30:00" in q:
@@ -169,7 +217,7 @@ def _smart_agent_handler(
         elif "52:00" in q or "lag" in q or "tech problems" in q:
             ans = "At 52:00 there was an OBS lag/buffering spike where bitrate tanked to 200 kbps and video froze [1]."
         elif "46:00" in q:
-            ans = "Chat text for the 46:00 window has expired and wasn't retained; only counts remain."
+            ans = "Chat at 46:00 expired, so only counts remain."
         elif "32:00" in q:
             ans = "Chat spammed OMEGALUL at 32:00 [1], but there is no clip title or transcript so the exact event is unclear."
         elif ("icant" in q and "kekw" in q) or "teased the streamer at 5:00" in q:
@@ -181,7 +229,7 @@ def _smart_agent_handler(
         elif "greeded" in q:
             ans = "Around 5:00 chat said he greeded the last hit at 1 HP [1]."
         elif "build" in q or "audio" in q:
-            ans = "In the calm window viewers asked about the RL1 bleed build and noted the audio was clean [1]."
+            ans = "Chatters asked about the RL1 bleed build and said the audio was clean [1]."
         elif "most views" in q:
             ans = "The top clip 'MALENIA DOWN FIRST TRY AFTER BREAK' had 4,210 views at 18:00 [1]."
         elif "5:00" in q:
@@ -189,15 +237,15 @@ def _smart_agent_handler(
         elif "beat malenia" in q or "18:00" in q or "18m" in q:
             ans = "In Elden Ring at 18:00 he beat Malenia and chat spammed PogU and Cinema [1]."
         elif "100% chat log" in q or "stored windows" in q:
-            ans = "Only stored windows are loaded (partial stream coverage in minutes) [1]."
+            ans = "Only part of the stream has chat coverage [1]."
         elif "how long" in q or "pace" in q:
             ans = "The stream lasted 60 minutes with its biggest peak of 140 chatters at 18:00 [1]."
         elif "calmest" in q or "slowest" in q:
-            ans = "Chat was calmest around 40:00 and 12:00 in the stored ordinary windows [1]."
+            ans = "Chat was calmest around 40:00 and 12:00 in the available chat [1]."
         elif "overall vibe" in q:
             ans = "Overall vibe mixed playful roasting at 5:00, celebratory hype at 18:00, and calm downtime [1]."
         elif "most used emote" in q:
-            ans = "OMEGALUL and PogU tied at 6 uses each across the stored windows [1]."
+            ans = "OMEGALUL and PogU tied at 6 uses each in the available chat [1]."
         elif "top 5 emotes" in q:
             ans = "Top emotes were OMEGALUL (6), PogU (6), ICANT (5), KEKW (4), and Cinema (3) [1]."
         elif "tagged emote" in q:
@@ -220,7 +268,7 @@ def _smart_agent_handler(
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
             "action": "answer",
             "answer": ans,
-            "window_ids": [wid],
+            "window_ids": [wid] if "[1]" in ans else [],
             "follow_ups": ["Check another moment?"],
         })}}]})
 
@@ -229,7 +277,7 @@ def _smart_agent_handler(
 
 def test_default_prompt_bank_schema_and_validation(tmp_path: Path) -> None:
     cases = agent_eval.load_bank(agent_eval.DEFAULT_BANK)
-    assert len(cases) == 70
+    assert len(cases) == 90
     cats = {c.category for c in cases}
     assert cats == set(agent_eval.CATEGORIES)
     assert any(c.follow_up_of is not None for c in cases)
@@ -300,7 +348,7 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     assert re.search(
         r"\(median \d+ms, p95 \d+ms, max \d+ms, \d+ tool calls, \d+ re-asks, prompt [0-9a-f]{12}\)", joined
     ), joined
-    assert "selection    6/6" in joined
+    assert "selection    12/12" in joined
     assert "guardrails 100%" in joined
     assert "failed: none" in joined
     # Privacy check: never echo chat text or answers to stdout
@@ -317,11 +365,17 @@ def test_agent_eval_full_synthetic_bank_passes_and_writes_report(tmp_path: Path)
     # Verify HTML & JSON scorecards
     assert report.exists() and report.with_suffix(".json").exists()
     doc = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
-    assert doc["passed"] == doc["total"] and doc["total"] == 70
+    assert doc["passed"] == doc["total"] and doc["total"] == 90
+    from voicekit import assert_plain
+
+    for result in doc["results"]:
+        assert_plain(result["answer"])
     assert doc["prompt_version"] == agent_mod.AGENT_PROMPT_VERSION and doc["trials"] == 1
     assert all(isinstance(r["corrections"], int) and r["trial"] == 1 for r in doc["results"])
     # a question across streams is read from the games stored with them; one about this stream goes to the model
-    assert {r["id"] for r in doc["results"] if r["source"] == "category"} == {"multi_list_streams"}
+    assert {r["id"] for r in doc["results"] if r["source"] == "category"} == {
+        "multi_list_streams", "game_previous", "game_both", "game_last_week"
+    }
     assert "BrainChat Agent Eval" in report.read_text(encoding="utf-8")
 
 
@@ -644,7 +698,7 @@ def test_agent_eval_bar_tolerates_a_rare_gateway_error(tmp_path: Path) -> None:
         nr.close()
     joined = "\n".join(lines)
     assert "gateway: 1 questions got no model reply (http_500 1)" in joined
-    assert "questions that got a reply: 69/69 = 100% passed" in joined
+    assert "questions that got a reply: 89/89 = 100% passed" in joined
     assert "1 gateway failures, within 5%): met" in joined
     assert rc == 0
 
@@ -662,7 +716,7 @@ def test_selection_prompts_send_the_moment_or_range_studio_would(tmp_path: Path)
     assert rc == 0, "\n".join(lines)
     # the first model call of a picked-part ask already carries BrainChat's read of that part
     assert not seen  # so no call is a bare two-message one
-    assert "selection    6/6" in "\n".join(lines)
+    assert "selection    12/12" in "\n".join(lines)
 
 
 def test_grade_case_fails_a_citation_outside_the_picked_part(tmp_path: Path) -> None:
@@ -718,9 +772,9 @@ def test_trials_ask_each_prompt_again_and_name_the_ones_that_pass_only_sometimes
     finally:
         nr.close()
     joined = "\n".join(lines)
-    assert "11/12 = 92% passed" in joined, joined
+    assert "23/24 = 96% passed" in joined, joined
     assert (
-        "trials: each prompt asked 2 times; 5/6 passed every time, 6/6 at least once;"
+        "trials: each prompt asked 2 times; 11/12 passed every time, 12/12 at least once;"
         " passed only sometimes: selection_moment_emotes"
     ) in joined
     assert "selection_moment_emotes#2(" in joined
@@ -762,3 +816,38 @@ def test_report_out_for_a_stored_stream_must_stay_in_the_data_folder(tmp_path: P
     assert cli._run_ask_eval(NOW, args, store=None, data=data) == 1
     assert "--report-out must be inside the data folder" in capsys.readouterr().out
     assert not (tmp_path / "out").exists()
+
+
+def test_synthetic_emotes_have_no_external_images(tmp_path):
+    from chatbrain.page import api
+
+    store, _ = agent_eval.build_synthetic_store(tmp_path, NOW)
+    try:
+        with store.lock:
+            rows = store.conn.execute("SELECT DISTINCT emote_id FROM emote_names").fetchall()
+        assert rows
+        for (eid,) in rows:
+            assert eid.startswith("fake-")
+            assert api.emote_url(eid) is None
+        assert {api.emote_provider(row[0]) for row in rows} >= {"7TV", "BTTV", "FFZ", "Twitch", "Emote"}
+    finally:
+        store.close()
+
+
+def test_missing_synthetic_moment_stops_the_whole_bank_before_any_answer(tmp_path):
+    prompts = [
+        {"id": "first", "category": "overview", "q": "Where did chat cheer?", "mode": "both",
+         "expect": {"status": "ok"}},
+        {"id": "missing", "category": "selection", "q": "How about here?", "mode": "synthetic_only",
+         "window": "tw999000111-m-89999", "expect": {"status": "ok"}},
+    ]
+    bank = tmp_path / "bank.json"
+    bank.write_text(json.dumps({"format": agent_eval.BANK_FORMAT, "prompts": prompts}), encoding="utf-8")
+    seen = []
+    nr = _make_gateway(_smart_agent_handler(seen_contexts=seen))
+    lines = []
+    try:
+        assert agent_eval.run(nr, scheme_mod.load(), bank, NOW, lines.append, trials=3) == 1
+    finally:
+        nr.close()
+    assert seen == [] and any("missing" in s and "unknown Moment" in s for s in lines)

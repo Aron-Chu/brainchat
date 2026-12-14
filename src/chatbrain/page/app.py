@@ -1482,6 +1482,7 @@ def create_app(
                 channel=channel,
                 stream_id=stream_id,
                 tagged_emotes=tagged_emotes or None,
+                show_moment_games=True,
             )
         except Refused as e:
             return refused(e)

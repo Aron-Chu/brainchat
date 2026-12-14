@@ -317,7 +317,10 @@ to private design notes that are not part of this repo.
    imported before it). It checks the selected recording, Moment or range first;
    a question that names a period or several streams reads those. A stream whose
    games were never looked up is unknown, even if its title mentions a game, and
-   Ask says so instead of guessing.
+   Ask says so instead of guessing. For a question like “Which games this week
+   had the funniest Moments?”, each time goes with the Twitch category on that
+   recording at that second. A category change belongs to the new game. A
+   duration inside a picked part counts only the overlap with that part.
 
    **How many times did chat say KEKW?** Ask counts literal uses in retained
    text. One line can contain several uses. Specify “in this stream” to limit
@@ -334,8 +337,26 @@ to private design notes that are not part of this repo.
    This example makes hosted requests and can consume provider credit.
 
    ```
-   uv run chatbrain ask-eval --mode agent --provider modelgateway --model NAME --no-fallback --report-out ./model-check.html
+   uv run chatbrain --data-dir ./scratch ask-eval --mode agent --provider modelgateway --model NAME --no-fallback --trials 3 --report-out ./agent.json
+   uv run chatbrain --data-dir ./scratch ask-eval --mode classic --provider modelgateway --model NAME --no-fallback --trials 3 --report-out ./classic.json
    ```
+
+   Each trial repeats the complete bank of 90 Agent questions or 60 Classic
+   questions. An Agent answer has to pass its evidence checks. Classic measures
+   how the question is read, including the requested filters. A local refusal
+   or category answer can pass without any model call. Check the attempts and
+   source before attributing a result to the model. During a provider cooldown
+   the evaluator may pause between questions.
+
+   **Model choice.** `gateway-models` shows the initial Ask order in each mode.
+   Agent prefers DeepSeek Flash. Classic prefers Sol 6.1 to read a question
+   and Flash to write an optional caption. A fast caption cannot change the
+   reader preference. The measured order and token allowances live in
+   `src/chatbrain/ask_models.json`. Game timings, gap totals and return
+   visits come from the recorded categories, including inside a selection.
+   Eligibility, price limits, cooldowns, recent failures and response times
+   still apply. The page honors an explicit `--model`. A catalog's selected
+   model is the starting choice for batch work.
 
    With `page --provider modelgateway` (store the key once with `uv run chatbrain key set`,
    or set `MODELGATEWAY_API_KEY`; owner-only on real chat), asking sends your question and
@@ -471,6 +492,7 @@ $cfg = "$env:LOCALAPPDATA\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config
 - `src/chatbrain/lstudio/client.py`: the loopback-only Label Studio client (projects, imports, exports, deletes, compaction) and `.env` loading.
 - `src/chatbrain/lstudio/sync.py`: push, pull with provenance, and adoption of tasks the store lost track of.
 - `src/chatbrain/ollama.py`: the one gate in front of Ollama: a loopback-only client with no proxies or redirects, and the 0.31.2 version check.
+- `src/chatbrain/prompts/` holds the shared voice, rules, worked examples and each reader’s instructions. The Run tab shows which reader ran and a hash of its prompt files. The version excludes chat and viewer questions.
 - `src/chatbrain/gateway.py`: ModelGateway (`https://www.modelgateway.co` only) recent-model selector, live health ranker, probe and failover narrator (`--provider modelgateway`).
 - `src/chatbrain/providers.py`: the hosted-provider registry. Each entry gives a name, label, base URL, allowed hosts, Credential Manager entry and optional status feed; `--provider` choices and `chatbrain key set [--provider NAME]` come from it. It ships with ModelGateway only.
 - `src/chatbrain/vod_export.py`: privacy-hardened public Twitch VOD exporter (`https://gql.twitch.tv/gql` + optional 7TV/BTTV/FFZ emote catalogs, or `--from-json`) producing validated `chatbrain-export/4` files (`/2` offline or with `--no-clips`).

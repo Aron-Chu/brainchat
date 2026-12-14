@@ -93,7 +93,6 @@ ASK_KEYS = ("q", "thread_id", "window_id", "stream_id", "tagged_emotes", "progre
 _ASK_TEXT_KEYS = ("q", "thread_id", "window_id", "stream_id", "progress_key")
 _PROGRESS_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
 PROGRESS_KEYS_MAX = 64  # the newest progress keys kept; an older key reads as not running
-DISCONNECT_POLL_S = 0.25  # how often an ask checks that whoever sent it is still waiting
 _EMOTE_PROVIDER_RANK = {"7TV": 0, "BTTV": 1, "FFZ": 2, "Twitch": 3, "Emote": 4}
 PREVIEW_LINES = 6  # chat lines per Moment in the world: the ones nearest its anchor
 LINES_MAX = 2000  # chat lines the lines route returns at most, from the window's start
@@ -110,7 +109,9 @@ _CDN_ID = re.compile(r"[A-Za-z0-9_]{1,80}")
 
 def emote_provider(emote_id: str) -> str:
     """Map an emote_id prefix to its provider label."""
-    eid = (emote_id or "").lower()
+    # Synthetic examples keep the provider hint inside the fake- namespace.
+    # Only the label uses this hint. emote_url never resolves synthetic IDs.
+    eid = (emote_id or "").lower().removeprefix("fake-")
     if eid.startswith("7tv-"):
         return "7TV"
     if eid.startswith("bttv-"):
@@ -819,23 +820,37 @@ def _finish_model_steps(page: app_mod.Page, ask_id: int) -> None:
 
 async def _finish_unless_gone(request: Request, page: app_mod.Page, ask_id: int) -> bool:
     """Run the ask's model steps. Studio's Stop aborts its request: when the request goes away first,
-    the ask is stopped as the page's Stop does (``model.stop``), which ends the model call in flight.
-    True when it went away."""
+    stop the ask and discard late replies. The provider may still report usage for a call already
+    sent. Return True when the client went away."""
     from ..ask import model as model_mod
 
-    work = asyncio.ensure_future(run_in_threadpool(_finish_model_steps, page, ask_id))
-    while True:
-        done, _ = await asyncio.wait({work}, timeout=DISCONNECT_POLL_S)
-        if done:
-            work.result()
+    async def disconnected() -> None:
+        # The body is already consumed. Listen until the client goes away.
+        # is_disconnected() cancels its receive immediately, so middleware
+        # that yields before delivering the event can hide a real Stop.
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                return
+
+    work = asyncio.create_task(run_in_threadpool(_finish_model_steps, page, ask_id))
+    gone = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            await work
             return False
-        if await request.is_disconnected():
+        await gone
+        return True
+    finally:
+        gone.cancel()
+        # The server can cancel the request task instead of sending http.disconnect.
+        # In either case, stop the model loop before releasing its worker.
+        if not work.done():
             try:
                 await run_in_threadpool(model_mod.stop, page, ask_id)
             except app_mod.Refused:
                 pass  # gone or expired meanwhile: nothing left to stop
-            await work
-            return True
+        await asyncio.gather(gone, work, return_exceptions=True)
 
 
 # What a hits row may carry to Studio (``ask.answer._hit_row``; a search row adds its line count).
@@ -884,8 +899,12 @@ def _hits(blocks: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any] | N
     total = block.get("total")
     streams = block.get("streams")
     asked = block.get("asked")
+    primary = block.get("primary")
     return {
         "rows": rows,
+        # One-based, like the citation labels. Absent on old recaps or if the
+        # primary result cannot be identified. Never infer it from the text.
+        **({"primary": primary} if type(primary) is int and 1 <= primary <= len(rows) else {}),
         "total": total if isinstance(total, int) else len(rows),
         "streams": streams if isinstance(streams, int) else len({r.get("stream_id") for r in rows}),
         "asked": asked if asked in ("first", "count", "search", "recap") else None,
@@ -913,7 +932,7 @@ RUN_WHY = {
 RUN_CONTEXT_KEYS = (
     "budget_s", "model_calls", "calls_max", "corrections", "cap_nudges", "tool_ms", "previous_turns",
     "tagged_emotes", "lines_seen", "part", "windows", "windows_read", "lines_read", "clip_titles", "emotes",
-    "stream_title", "games", "chars",
+    "stream_title", "games", "distinct_games", "chars",
 )  # fmt: skip
 RUN_TOOLS_MAX = 12
 RUN_ATTEMPTS_MAX = 12
@@ -942,13 +961,14 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
     (it in words), the gateway's ``error`` code, ``provider``, ``model``, ``ms``, ``budget_s``,
     ``tools``, ``context`` (counts of what it read, the calls it may make and made), each model try in
     ``attempts`` (model, code, ms) and how many records it ``cited``. Codes, counts and names only,
-    never chat. None without a model, or for a page that asks in classic mode."""
+    never chat. The prompt revision is the one stored at execution, also for Classic reads.
+    Older Classic asks and questions with no model have no run."""
     from ..ask import agent as agent_mod
     from ..ask.answer import ms_of
     from ..ask.model import WAITING
 
     nr = page.narrator
-    if nr is None or getattr(page, "ask_mode", "classic") != "agent":
+    if nr is None:
         return None
     row = page.store.ask(ask_id, page.now())
     if row is None:
@@ -956,10 +976,23 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
     notes = json.loads(row["query_json"]).get("notes") or {}
     m = notes.get("model") or {}
     ag = notes.get("agent") or {}
+    version = notes.get("prompt_version")
+    if not isinstance(version, str) or not re.fullmatch(r"[a-f0-9]{12}", version):
+        version = None
+    classic = "classic_model" in notes and version is not None
+    if not classic and not ag and getattr(page, "ask_mode", "classic") != "agent":
+        return None
     stage, read, ag_status = m.get("stage"), m.get("read"), ag.get("status")
     error = ag.get("error") if isinstance(ag.get("error"), str) else None
     if stage in WAITING:
         status, reason = "working", None
+    elif classic:
+        if read == "stopped":
+            status, reason = "stopped", "stopped"
+        elif read in ("same", "refined") or m.get("caption") == "written":
+            status, reason = "answered", None
+        else:
+            status, reason = "fell_back", read
     elif ag_status == "ok":
         status, reason = "answered", None
     elif ag_status in ("refused", "rate_limited"):
@@ -978,16 +1011,26 @@ def _run(page: app_mod.Page, ask_id: int) -> dict[str, Any] | None:
     budget = agent_mod.AGENT_TIMEOUT_S
     why = RUN_WHY[reason].format(s=f"{budget:.0f}", label=label) if reason in RUN_WHY else None
     ctx = ag.get("context") if isinstance(ag.get("context"), dict) else {}
-    model = ag.get("model") if isinstance(ag.get("model"), str) else None
+    model = notes.get("classic_model") if classic else ag.get("model")
+    if not isinstance(model, str) or not _RUN_MODEL.fullmatch(model):
+        model = None
+    times = notes.get("ms") or {}
+    ms = ms_of(times.get("agent"))
+    if classic:
+        ms = sum(ms_of(times.get(stage)) or 0 for stage in ("read", "caption"))
+        if reason == "timeout":
+            why = "The model ran out of time"
     return {
+        "mode": "classic" if classic else "agent",
+        "prompt_version": version,
         "status": status,
         "reason": reason,
         "why": why[0].upper() + why[1:] if why else None,
         "error": error,
         "provider": entry.label if entry is not None else "Local model",
         "model": model,
-        "ms": ms_of((notes.get("ms") or {}).get("agent")),
-        "budget_s": budget,
+        "ms": ms,
+        "budget_s": None if classic else budget,
         "tools": [t for t in ag.get("tools") or [] if isinstance(t, str)][:RUN_TOOLS_MAX],
         "context": {
             k: ctx[k] for k in RUN_CONTEXT_KEYS if isinstance(ctx.get(k), (bool, int, float, str))
@@ -1041,6 +1084,10 @@ def asked(page: app_mod.Page, thread_id: str, ask_id: int) -> dict[str, Any]:
         "refused": a.refused or ag_refused or (x.echo[len("[refused: "):-1] if x.refused else None),
         "reason": ag_refused or q.get("reason"),
         "line": a.line_text,
+        "uses_suggestions": a.uses_suggestions,
+        "basis": a.basis if not x.answer_parts else None,
+        "game_hits": [{k: hit[k] for k in (*HIT_KEYS, "game") if k in hit}
+                      for hit in a.game_hits] if not x.answer_parts else [],
         "caption": _caption_text(x.caption),
         "refined": bool(x.refined),
         "answer_model": x.answer_model,
@@ -1205,7 +1252,7 @@ def add_routes(app: FastAPI, page: app_mod.Page) -> None:
             thread_id, ask_id = await run_in_threadpool(
                 ask_mod.submit, page, body.get("q") or "", thread_id=body.get("thread_id"),
                 window_id=body.get("window_id"), channel=channel, stream_id=stream_id, stream_time=True,
-                tagged_emotes=tagged_emotes, span=span,
+                tagged_emotes=tagged_emotes, span=span, show_moment_games=True,
             )  # fmt: skip
             if progress_key is not None:
                 keys = page.api_progress_keys

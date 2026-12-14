@@ -163,7 +163,7 @@ def test_typed_follow_up_keeps_a_quoted_phrase(world, follow):
     assert f"phrase:{word}" in stored["notes"]["kept"]
     assert not any(t.startswith("phrase:") for t in stored["notes"]["ignored"])
     block = block_of(c, location, ask2)
-    assert re.search(rf"said: “{word}” · only windows whose text is still kept\s*<em>kept</em>", block)
+    assert re.search(rf"said: “{word}” · available chat only\s*<em>kept</em>", block)
     assert "ignored: phrase" not in pagekit.text(block)
 
 
@@ -233,7 +233,7 @@ def test_identity_refusal_offers_the_nearest_moment(world):
     _, ask_id, location = post_ask(c, f"who started it at {at}")
     page = c.get(location.split("#")[0]).text
     block = page[page.index(f'id="a{ask_id}"'):].split("</article>")[0]
-    assert "BrainChat doesn't track who people are." in pagekit.text(block)
+    assert "BrainChat keeps chatters anonymous and can’t link them across Moments." in pagekit.text(block)
     assert 'class="chip rch"' in block and "fake3-w0018" in block
     assert "11 posters joining" in pagekit.text(block)
 
@@ -310,7 +310,7 @@ def test_emote_names_outlive_text(world):
     _, ask_id, location = post_ask(c, "What does KEKW mean in fakechan01?")
     page = c.get(location.split("#")[0]).text
     block = page[page.index(f'id="a{ask_id}"'):].split("</article>")[0]
-    assert "KEKW showed up in 6 windows" in pagekit.text(block)
+    assert "Of the 6 parts where chat used KEKW" in pagekit.text(block)
 
 
 def test_history_rail_lists_threads_by_first_question(world):
@@ -430,7 +430,7 @@ def test_full_moment_page_asks_and_the_panel_does_not(world):
     assert 'class="ask pask"' not in c.get("/m/fake3-w0022?panel=1").text
     _, ask_id, location = post_ask(c, "was chat mad about the sponsor", window_id="fake3-w0022")
     block = block_of(c, location, ask_id)
-    assert "Chat alone can't show what happened on stream, so the cause is unknown." in pagekit.text(block)
+    assert "Chat was cheering" in pagekit.text(block) and ", but the cause is unclear." in pagekit.text(block)
     assert json.loads(asks(world)[-1]["result_window_ids_json"]) == ["fake3-w0022"]
 
 
@@ -438,7 +438,7 @@ def test_viewer_question_says_posters_not_viewers(world):
     c = pagekit.client(world)
     _, ask_id, location = post_ask(c, "how many people were watching")
     block = block_of(c, location, ask_id)
-    assert "BrainChat counts people who posted, not viewers." in pagekit.text(block)
+    assert "Chat activity can’t tell us how many people were watching." in pagekit.text(block)
     assert pagekit.cards(block)
 
 
@@ -657,7 +657,7 @@ def test_top_emotes_json_api_returns_ranked_emote(world):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["intent"] == "top_emotes"
-    assert "Most used emote across " in body["line"]
+    assert body["line"].startswith("KEKW led with 38 uses")
     assert body["ids"]
 
 

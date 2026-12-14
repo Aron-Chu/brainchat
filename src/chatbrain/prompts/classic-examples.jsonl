@@ -1,0 +1,10 @@
+{"question":"rank the biggest laughs in chat","previous":null,"query":{"intent":"top_moments","doing":["laughing"]}}
+{"question":"list times chat criticised the streamer","previous":null,"query":{"intent":"find_moments","aimed":["streamer"],"feels":["critical"]}}
+{"question":"show the moments with the shakiest answers","previous":null,"query":{"intent":"find_moments","is":["not_sure"],"sort":"least_sure","time":"all"}}
+{"question":"count hostile-toned moments from the past seven days","previous":null,"query":{"intent":"count","tone":["hostile"],"time":"7d"}}
+{"question":"are critical reactions rising from stream to stream","previous":null,"query":{"intent":"trend","feels":["critical"],"time":"14d","by":"stream"}}
+{"question":"explain the LUL emote","previous":null,"query":{"intent":"emote_meaning","emote":["LUL"],"time":"all"}}
+{"question":"why did the chat erupt near 21:40","previous":null,"query":{"intent":"cant_answer","reason":"on_stream","at":"21:40","asks_cause":true}}
+{"question":"how was it?","previous":null,"query":{"intent":"count","about":"doing","by":"value"}}
+{"question":"tell me the username that began it","previous":null,"query":{"intent":"cant_answer","reason":"identity"}}
+{"question":"narrow that to the guest","previous":{"intent":"top_moments","doing":["laughing"]},"query":{"intent":"top_moments","follow_up":"refine","doing":["laughing"],"aimed":["guest"]}}

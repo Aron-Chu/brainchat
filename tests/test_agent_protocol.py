@@ -61,8 +61,7 @@ def test_preloaded_range_can_answer_immediately(world):
     TOOL | {"answer": "discard-me"},
 ])
 def test_a_model_written_tool_name_is_never_logged_shown_or_listed(world, malformed, caplog):
-    # Wave 1 ends the run on a malformed action (no format retry); an unknown tool name is model
-    # output, so tools_used, the steps and the log say "unknown" instead
+    # A retry must not echo the raw reply. Unknown tool names stay out of the log and steps.
     caplog.set_level("INFO", logger=agent.log.name)
     result, _calls = _run(world, malformed, TOOL, ANSWER)
     assert result.status in ("ok", "fallback")
@@ -110,3 +109,43 @@ def test_a_window_of_a_stream_neither_counted_nor_listed_still_reads(world, monk
     monkeypatch.setattr(world.page, "streams", lambda now: [])
     res, used = agent._tool_read_window_chat(world.page, {"window_id": wid}, seen=[])
     assert "error" not in res and used == [wid]
+
+
+def test_unrecognized_first_object_shares_the_single_format_retry(world):
+    bad = {'action': 'unsupported', 'details': 'ignore-me'}
+    result, calls = _run(world, bad, TOOL, ANSWER)
+    assert result.status == 'ok' and len(calls) == 3
+    assert 'ignore-me' not in str(calls[1])
+    assert result.tools_used == ['get_stream_overview']
+    result, calls = _run(world, bad, bad, TOOL, ANSWER)
+    assert result.status == 'fallback' and len(calls) == 2
+
+
+def test_one_format_retry_covers_both_unreadable_json_and_an_unusable_object(world):
+    bad = {"action": "unsupported", "details": "ignore-me"}
+    # The object spends the retry, so unreadable JSON next is the end.
+    result, calls = _run(world, bad, narrator.StepFailed("bad_json"), TOOL, ANSWER)
+    assert result.status == "fallback" and len(calls) == 2
+    # And the other way round.
+    result, calls = _run(world, narrator.StepFailed("bad_json"), bad, TOOL, ANSWER)
+    assert result.status == "fallback" and len(calls) == 2
+
+
+@pytest.mark.parametrize("empty", [None, "", "   ", 5])
+def test_a_first_answer_with_no_text_gets_the_format_retry(world, empty):
+    result, calls = _run(world, {"action": "answer", "answer": empty}, TOOL, ANSWER)
+    assert result.status == "ok" and result.answer == ANSWER["answer"] and len(calls) == 3
+
+
+@pytest.mark.parametrize("wrong", [
+    {"answer": "discard-me", "citations": []},
+    {"action": "answer", "text": "discard-me", "citations": []},
+])
+def test_selected_answer_retries_wrong_fields_without_accepting_them(world, wrong):
+    result, calls = _run(world, wrong, ANSWER, span=[0, 90])
+    assert result.status == "ok" and result.answer == ANSWER["answer"]
+    assert len(calls) == 2 and "discard-me" not in str(calls[1])
+    for reminder in (agent.STRETCH_NOTE, calls[1][-1]["content"]):
+        assert '"action":"answer"' in reminder and '"window_ids"' in reminder
+    failed, calls = _run(world, wrong, wrong, ANSWER, span=[0, 90])
+    assert failed.status == "fallback" and failed.answer is None and len(calls) == 2

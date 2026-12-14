@@ -93,9 +93,9 @@ def test_the_four_questions_get_a_time_and_a_link(world):
     for question, reply in (("at", at), ("first", first), ("emote", emote)):
         assert reply["answered"] and reply["times"] and reply["times"][0]["link"], (question, reply)
         assert_no_chat(reply, question, env.data, markers)
-    assert at["times"][0]["time"] == top["time"] and at["answer"].startswith(top["time"])
-    assert first["answer"].startswith("“hype” was first said on") and first["unit"] == "line"
-    assert emote["answer"].startswith("Most used emote")
+    assert at["times"][0]["time"] == top["time"] and f"at {top['time']}" in at["answer"]
+    assert first["answer"].startswith("Chat first mentioned “hype”") and first["unit"] == "line"
+    assert re.search(r"(?:led|tied for first) with [\d,]+ uses?", emote["answer"])
 
 
 def _engine_hits(env, question: str) -> dict:
@@ -112,7 +112,7 @@ def test_a_first_mention_is_the_second_the_line_was_sent(world):
     env, markers = world
     reply = ask(env, "when was hype first mentioned")
     assert reply["answered"] and reply["refused"] is None and reply["unit"] == "line", reply
-    assert reply["answer"].startswith("“hype” was first said on") and "http" not in reply["answer"]
+    assert reply["answer"].startswith("Chat first mentioned “hype”") and "http" not in reply["answer"]
     hits = _engine_hits(env, "when was hype first mentioned")
     assert reply["matches"] == hits["total"] > 1
     row, first = hits["rows"][0], reply["times"][0]
@@ -252,6 +252,35 @@ def test_chat_wording_and_category_requests_stop_before_opening_a_store(tmp_path
     assert env.page is None
 
 
+def test_how_long_a_game_was_played_is_studio_only(world):
+    """These name no game word ``is_game_question`` knows; the gate checks the titles Twitch listed
+    (a made-up category, "Fake Game"), and the engine reads them as game questions for Studio only."""
+    from chatbrain import ask as ask_mod
+    from chatbrain.ask import games
+    from chatbrain.export_format import GameSegment
+
+    env, markers = world
+    with Store(env.data / cli.DB_NAME) as store:
+        sid = store.conn.execute("SELECT stream_id FROM stream_activity ORDER BY end_at DESC LIMIT 1").fetchone()[0]
+        act = store.stream_activity(sid, now=NOW)
+        length = int((act.ended_at - act.started_at).total_seconds())
+        assert store.put_stream_games(sid, (GameSegment(0, length, "Fake Game"),), NOW)
+    question = "How long was the fake game part?"
+    for text in (question, "How many minutes of fake game were there?", "How much time was spent in fake game?"):
+        assert not games.is_game_question(text)
+        for more in ({"stream_id": sid}, {}):
+            reply = ask(env, text, **more)
+            assert (reply["answered"], reply["refused"], reply["answer"]) == (
+                False, "not_chat", answers.GAMES_STUDIO_ONLY
+            ), reply
+            assert not reply["times"] and reply["matches"] is None
+            assert_no_chat(reply, text, env.data, markers)
+    studio = ask_mod.submit(env.page, question, stream_id=sid, stream_time=True, show_moment_games=True)[1]
+    assert ask_mod.one(env.page, studio).answer.line_text.startswith("Twitch listed Fake Game for")
+    connector = ask_mod.submit(env.page, question, stream_id=sid, stream_time=True, game_answers=False)[1]
+    assert "Fake Game" not in ask_mod.one(env.page, connector).answer.line_text
+
+
 def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
     env, _ = world
     top = biggest(env)
@@ -263,7 +292,7 @@ def test_an_older_stream_is_read_whole_and_a_time_in_it_needs_a_range(world):
     missed = ask(env, "what did I miss", stream_id=sid)  # a recap is of Moments, not a text answer
     assert missed["answered"] and missed["times"] and {p["stream_id"] for p in missed["times"]} == {sid}
     long = ask(env, "most used emote", stream_id=sid, from_s=0, to_s=9e6)  # an end past the stream is cut
-    assert long["answered"] and long["answer"].startswith("Most used emote")
+    assert long["answered"] and re.search(r"(?:led|tied for first) with [\d,]+ uses?", long["answer"])
     assert ask(env, "what happened at 1:00:00", stream_id=sid)["refused"] == "time_needs_range"
     for bad, code in (
         ({"from_s": 5}, "range_needs_both_ends"),
@@ -285,16 +314,16 @@ def test_find_reads_first_last_and_biggest(world):
     env, _ = world
     first, last = find(env, phrase="hype"), find(env, phrase="hype", order="last")
     assert first["matches"] == last["matches"] > 1 and first["unit"] == last["unit"] == "line"
-    assert first["answer"].startswith("“hype” was first said on") and last["answer"].startswith("“hype” was last said on")
+    assert first["answer"].startswith("Chat first mentioned “hype”") and last["answer"].startswith("“hype” was last said on")
     hits = _engine_hits(env, "when was hype first mentioned")
     assert last["times"] == [answers._hit_places(env.page, [hits["last"]])[0]] and len(last["times"]) == 1
     assert last["times"][0]["at_s"] >= first["times"][0]["at_s"]
     big = find(env, phrase="hype", order="biggest")  # a phrase of only common words is searched as given
-    assert big["unit"] == "window" and big["answer"].startswith("The best match for “hype” is"), big
+    assert big["unit"] == "window" and big["answer"].startswith("The closest chat match for “hype” was"), big
     lines, _ = kept(env.data)
     word = next(w for t in lines for w in guard.words(t) if w.isalpha() and len(w) >= 5 and not w.startswith("zq"))
     best = find(env, phrase=word, order="biggest")
-    assert best["unit"] == "window" and best["answer"].startswith("The best match for"), best
+    assert best["unit"] == "window" and best["answer"].startswith("The closest chat match for"), best
     assert find(env, emote="Clap")["unit"] == "Moment"
     assert find(env, emote="no-such-emote")["refused"] == "unknown_emote"
     assert find(env, phrase="hype", channel="nochan99")["refused"] == "unknown_channel"

@@ -70,13 +70,13 @@ IS_TEXT = {
     "not_sure": "not sure",
     "needs_review": "needs review",
     "labeled": "has your label",
-    "has_cause": "has a cause note",
+    "has_cause": "has a known cause",
     "has_text": "text still kept",
 }
 TIME_TEXT = {"last_stream": "last stream", "24h": "last 24 h", "7d": "last 7 days", "14d": "last 14 days", "all": "all time"}
 SORT_TEXT = {
-    "posters": "posters joining ↓",
-    "lines": "lines joining ↓",
+    "posters": "most chatters first",
+    "lines": "most messages first",
     "rate": "messages per minute ↓",
     "newest": "newest first",
     "oldest": "oldest first",
@@ -85,6 +85,14 @@ SORT_TEXT = {
 KEY_TEXT = {"doing": "doing", "aimed": "aimed at", "feels": "feels", "tone": "tone", "spread": "spread"}
 ABOUT_TEXT = {"doing": "doing", "aimed_at": "aimed at", "feeling": "feeling", "tone": "tone"}
 BY_TEXT = {"value": "value", "channel": "channel", "stream": "stream", "period": "this time vs the rest", "day": "day"}
+
+
+def compared_labels(q: dict[str, Any]) -> list[str]:
+    """A breakdown explicitly limited to two values of the same reaction field."""
+    key = QUESTION_KEY.get(q.get("about"))
+    if q.get("intent") == "count" and q.get("by") == "value" and key and len(q.get(key) or []) == 2:
+        return q[key]
+    return []
 
 
 def blank() -> dict[str, Any]:
@@ -430,6 +438,8 @@ class Chip:
 def chip_text(token: str, scheme: Scheme) -> str:
     k, _, v = token.partition(":")
     d = scheme.display
+    if v == "few_posters" and k == "spread":
+        return "a few chatters"
     if k in KEY_TEXT:
         return f"{KEY_TEXT[k]}: {d.get(v, v)}"
     if k == "is":
@@ -439,9 +449,9 @@ def chip_text(token: str, scheme: Scheme) -> str:
     if k == "sort":
         return f"sort: {SORT_TEXT.get(v, v)}"
     if k == "phrase":
-        return f"said: “{v}” · only windows whose text is still kept"
+        return f"said: “{v}” · available chat only"
     if k == "min_posters":
-        return f"posters joining: {v}+"
+        return f"{v}+ chatters"
     if k == "limit":
         return f"show: {v}"
     if k == "ref":

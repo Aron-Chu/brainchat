@@ -194,7 +194,7 @@ def test_chips_read_as_words(world):
     texts = [c.text for c in q_mod.chips(raw, pagekit.SCHEME)]
     assert "doing: laughing" in texts
     assert "aimed at: game/content" in texts
-    assert "sort: posters joining ↓" in texts
+    assert "sort: most chatters first" in texts
     assert "time: last stream" in texts
 
 

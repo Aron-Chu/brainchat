@@ -19,7 +19,10 @@ H = query.Held(("fakechan01", "fakechan02"), {"Waffle": (("fakechan02", "fake-Wa
     ("Could you get us a clip of that?", {"intent": "cant_answer", "reason": "make_clip"}),
     ("What is the rationale behind the hostile classification?", {"intent": "explain_answer"}),
     ("Count laughing moments by channel", {"intent": "count", "by": "channel"}),
-    ("Compare laughing vs cheering", {"by": None}),
+    # This compares reactions within the same scope, never two channels.
+    ("Compare laughing vs cheering", {
+        "intent": "count", "by": "value", "about": "doing", "doing": ["laughing", "cheering"], "channel": [],
+    }),
     ("Across all recordings, list the 6 moments with the most messages",
      {"intent": "top_moments", "sort": "lines", "limit": 6, "time": "all"}),
     ("Which 7 emotes got used most?", {"intent": "top_emotes", "limit": 7}),

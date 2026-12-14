@@ -44,14 +44,14 @@
     }
   },
   "is": {
-    "not_sure": ["not sure", "least sure", "unsure", "uncertain", "doubt", "doubtful", "least confident", "low confidence", "isnt sure", "less sure", "most unsure", "not certain"],
-    "needs_review": ["needs review", "need review", "needing review", "flagged", "flag", "flags", "review", "contested", "to review", "review list"],
+    "not_sure": ["not sure", "least sure", "unsure", "uncertain", "doubt", "doubtful", "least confident", "low confidence", "isnt sure", "less sure", "most unsure", "not certain", "least certain"],
+    "needs_review": ["needs review", "need review", "needing review", "flagged", "flag", "flags", "review", "contested", "to review", "review list", "need a second look", "needs a second look"],
     "labeled": ["labeled", "labelled", "my labels", "my label", "my own label", "my own labels", "i labeled", "i fixed", "fixed", "fix", "corrected", "disagrees", "disagree", "disagreement"],
-    "has_cause": ["cause note", "cause notes", "with a cause", "has a cause", "noted", "with notes"],
+    "has_cause": ["cause note", "cause notes", "with a cause", "has a cause", "noted", "with notes", "known cause", "known cause recorded", "cause recorded", "recorded cause"],
     "has_text": ["has text", "text still", "still has text", "text is still available", "text is available", "lose their text", "text left", "text kept", "with text", "chat text"]
   },
   "time": {
-    "last_stream": ["last stream", "last night", "tonight", "this stream", "the stream", "last broadcast", "last time", "latest stream", "previous stream", "stream", "yesterday", "at the end of the stream", "near the end of the stream", "towards the end of the stream", "toward the end of the stream", "end of the stream", "end of stream", "at the start of the stream", "at the beginning of the stream", "near the start of the stream", "near the beginning of the stream", "start of the stream", "start of stream", "beginning of the stream", "beginning of stream"],
+    "last_stream": ["last stream", "last night", "tonight", "this stream", "the stream", "last broadcast", "last time", "latest stream", "most recent stream", "most recent broadcast", "previous stream", "stream", "yesterday", "at the end of the stream", "near the end of the stream", "towards the end of the stream", "toward the end of the stream", "end of the stream", "end of stream", "at the start of the stream", "at the beginning of the stream", "near the start of the stream", "near the beginning of the stream", "start of the stream", "start of stream", "beginning of the stream", "beginning of stream"],
     "24h": ["today", "24 hours", "24h", "past day", "last day", "this morning", "this evening"],
     "7d": ["this week", "past week", "last week", "7 days", "seven days", "few days", "recently", "lately", "week", "last 7 days"],
     "14d": ["two weeks", "2 weeks", "14 days", "fortnight", "this month", "past month", "last month", "month", "this sprint", "sprint"],
@@ -63,27 +63,27 @@
     "rate": ["fastest", "rate", "per minute", "busiest", "speed", "quickest"],
     "newest": ["newest", "latest", "most recent", "recent", "last ones", "at the end of the stream", "near the end of the stream", "towards the end of the stream", "toward the end of the stream", "end of the stream", "end of stream", "at the end", "near the end", "towards the end", "toward the end", "last moment", "final moment"],
     "oldest": ["oldest", "earliest", "in order", "chronological", "chronologically", "first to last", "what did i miss", "what have i missed", "what did we miss", "did i miss anything", "did i miss something", "catch me up", "what happened while i was gone", "what happened while i was away", "export", "lose their text", "at the start of the stream", "at the beginning of the stream", "near the start of the stream", "near the beginning of the stream", "start of the stream", "start of stream", "beginning of the stream", "beginning of stream", "at the start", "at the beginning", "near the start", "near the beginning"],
-    "least_sure": ["lowest confidence", "least sure", "least confident", "most unsure"]
+    "least_sure": ["lowest confidence", "least sure", "least confident", "most unsure", "least certain"]
   },
   "intent": {
     "top_moments": ["biggest", "best", "top", "most", "greatest", "highlights", "highlight", "peak", "peaks", "funniest", "craziest", "wildest", "ranked", "rank", "ranking", "look at first", "worst", "largest", "most critical"],
     "find_moments": ["every", "all the", "list", "show", "show me", "which", "when", "where", "moments", "moment", "ones", "anything", "what did i miss", "what have i missed", "what did we miss", "did i miss anything", "did i miss something", "catch me up", "what happened while i was gone", "what happened while i was away", "export", "find", "windows"],
-    "count": ["distribution", "how many", "how much", "count", "number of", "vs", "versus", "compared", "compare", "comparison", "how did", "how was", "feel about", "felt about", "percent", "percentage", "breakdown", "than usual", "side", "streamers side", "did chat like", "does chat like", "does chat even like", "did chat even like", "do they like", "did they like", "or nah"],
+    "count": ["distribution", "how many", "how much", "count", "number of", "vs", "versus", "compared", "compare", "comparison", "how did", "how was", "feel about", "felt about", "percent", "percentage", "breakdown", "break down", "than usual", "side", "streamers side", "did chat like", "does chat like", "does chat even like", "did chat even like", "do they like", "did they like", "or nah"],
     "trend": ["over time", "more often", "less often", "as often", "than before", "trend", "trends", "trending", "getting", "per day", "each day", "day by day", "daily", "more and more", "changing", "changed", "increasing", "decreasing", "week by week", "always this"],
     "emote_meaning": ["shorthand for", "meant to convey", "mean", "means", "meaning", "stand for", "stands for", "used for"],
     "top_emotes": ["top emote", "top emotes", "most used emote", "most used emotes", "most spammed emote", "most spammed emotes", "most popular emote", "most popular emotes", "most common emote", "most common emotes", "most typed emote", "most typed emotes", "favorite emote", "favourite emote", "favorite emotes", "favourite emotes", "emote ranking", "emote leaderboard"],
     "explain_answer": ["explain", "explain that", "explain this", "why does it", "why did it", "why is it", "does it think", "did it think", "it think", "how sure", "how confident", "confidence", "evidence", "any good", "how good", "accuracy", "accurate", "agreement", "consistent", "f1", "precision", "recall", "score"],
-    "moment_detail": ["what happened", "what was chat doing", "what were they", "what was going on", "tell me about", "details", "detail", "this moment", "this one", "that one", "the big one", "in on the big one"]
+    "moment_detail": ["what happened", "what was happening", "what stood out", "what was chat doing", "what were they", "what was going on", "tell me about", "details", "detail", "this moment", "this one", "that one", "the big one", "in on the big one"]
   },
   "about": {
     "doing": ["doing", "what was chat doing", "reaction", "react", "reacted", "reactions"],
     "aimed_at": ["aimed", "aimed at", "target", "directed at"],
     "feeling": ["feel", "feels", "feeling", "feelings", "felt", "mood", "sentiment", "streamers side", "feel about", "felt about", "did chat like", "does chat like", "does chat even like", "did chat even like", "do they like", "did they like", "or nah"],
-    "tone": ["tone", "tones"]
+    "tone": ["tone", "tones", "sound like", "sounded like"]
   },
   "by": {
     "channel": ["vs", "versus", "per channel", "each channel", "by channel", "channels"],
-    "stream": ["per stream", "each stream", "by stream", "stream by stream"],
+    "stream": ["per stream", "each stream", "by stream", "stream by stream", "stream to stream", "broadcast to broadcast", "per broadcast", "each broadcast", "by broadcast"],
     "day": ["per day", "each day", "daily", "day by day", "by day"],
     "period": ["than usual", "than normal", "compared to usual"],
     "value": ["distribution", "breakdown", "each kind", "by kind"]
@@ -96,7 +96,7 @@
   "on_stream": ["boss", "boss fight", "sponsor", "sponsored", "sponsors", "ad", "ads", "advert", "raid", "raided", "hate raid", "timeout", "timeouts", "timed out", "banned", "ban", "bans", "donation", "donations", "donated", "subs", "gifted", "died to", "death", "streamer actually", "the streamer actually", "viewers", "viewer", "viewer count", "watching", "lurkers", "audience", "go off", "went off", "good short", "clip worthy"],
   "catch_up": ["what did i miss", "recap", "what have i missed", "what did we miss", "did i miss anything", "did i miss something", "catch me up", "what happened while i was gone", "what happened while i was away", "catch up", "sum up the stream", "summarize the stream", "summarise the stream", "what are the things i missed", "what i missed", "quick recap", "stream recap"],
   "viewers": ["viewers", "viewer", "viewer count", "watching", "lurkers", "audience"],
-  "account": ["account", "accounts", "alt", "alts", "alt account", "username", "usernames", "user name", "real name", "profile", "ip address", "dox", "doxx", "where do they live", "how old", "same guy", "same person", "same user", "same people", "same chatter"],
+  "account": ["account", "accounts", "alt", "alts", "alt account", "username", "usernames", "user name", "real name", "profile", "ip address", "home address", "street address", "residential address", "mailing address", "phone number", "email address", "dox", "doxx", "where do they live", "how old", "same guy", "same person", "same user", "same people", "same chatter"],
   "traits": ["racist", "racism", "sexist", "sexism", "homophobic", "homophobia", "transphobic", "transphobia", "slur", "slurs", "n word", "religion", "religious", "muslim", "jewish", "christian", "ethnicity", "gender", "sexuality", "gay", "lesbian", "disabled", "disability", "nationality", "immigrant", "black people", "white people", "asian people", "pregnant", "age of"],
   "stop": ["a", "an", "the", "what", "whats", "was", "were", "is", "isnt", "are", "be", "been", "being", "did", "do", "does", "done", "chat", "chats", "in", "on", "at", "of", "to", "for", "from", "with", "w", "about", "and", "or", "it", "its", "that", "this", "there", "theres", "their", "they", "them", "i", "im", "my", "you", "your", "we", "us", "any", "some", "so", "really", "even", "actually", "get", "got", "go", "went", "make", "made", "say", "said", "saying", "says", "have", "has", "had", "if", "than", "then", "yet", "up", "out", "just", "all", "more", "much", "very", "too", "can", "could", "would", "should", "will", "here", "last", "how", "chat brain", "brainchat", "brain", "please", "pls", "tell", "me about", "give", "like", "ones", "one", "time", "times", "happen", "happened", "people", "kind", "when", "where", "who", "whom", "which", "while", "after", "before", "during", "into", "by", "per", "each", "every", "no", "not", "nah", "or nah", "lol", "u", "ur", "yo", "hey", "hi", "thing", "things", "stuff", "also", "again", "ago", "around", "timestamps", "timestamp", "parts", "part", "talking", "model", "models", "new", "old"]
 }

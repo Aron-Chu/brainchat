@@ -290,16 +290,17 @@ def test_one_moment_gets_a_checked_caption(world):
     clock = world.windows["fake3-w0018"].anchor_at.astimezone().strftime("%H:%M:%S")
     cap = re.search(r'<div class="cap">(.*?)</div>', article, re.S)
     assert cap and '<span class="bd" data-state="model">local narrator</span>' in cap.group(1)
-    assert f"Chat was laughing at {clock} [1], with 11 posters joining." in said(cap.group(1))
+    assert f"Chat was laughing at {clock} [1], with 11 chatters." in said(cap.group(1))
     assert '<a class="cite" href="/m/fake3-w0018" data-open>[1]</a>' in cap.group(1)
     assert article.index('class="cap"') < article.index('class="fus"')
     row = stored(world, ask_id)
-    assert row["row"]["summary"] == f"Chat was laughing at {clock} [1], with 11 posters joining."
+    assert row["row"]["summary"] == f"Chat was laughing at {clock} [1], with 11 chatters."
     assert row["notes"]["model"] == {"stage": "done", "read": "same", "caption": "written"}
     assert "local narrator" in block_of(c, location, ask_id)  # the thread shows the stored caption
     (body,) = fake.captions
     user = body["messages"][-1]["content"]
-    assert "F2 = 11 posters joining" in user and "F4 = fakechan01" in user
+    assert "F2 = 11 chatters" in user and "F4 = fakechan01" in user
+    assert "most chatters first" not in user and "time: all time" not in user
     # a later fix changes what the caption was written from: it is hidden, not shown stale
     pagekit.label(world.store, "fake3-w0018", {"doing": ["sad"]}, at=9)
     stale = block_of(c, location, ask_id)
@@ -307,12 +308,13 @@ def test_one_moment_gets_a_checked_caption(world):
     assert "The caption was for earlier numbers, so it is hidden" in pagekit.text(stale)
 
 
-def test_one_moment_caption_prefixes_not_sure(world):
+def test_one_moment_caption_keeps_uncertainty_after_the_finding(world):
     fake = FakeOllama(caption=lambda body: "Chat went quiet after {F1}.")
     c = client(world, fake)
     _, _, article = moment_ask(world, c, fake, wid="fake3-w0021")
     cap = pagekit.text(re.search(r'<div class="cap">(.*?)</div>', article, re.S).group(1))
-    assert cap.startswith("local narrator BrainChat isn't sure about what chat was doing.")
+    assert cap.startswith("local narrator Chat went quiet after ")
+    assert ", but it’s hard to tell what chat was doing" in cap
 
 
 def test_failed_summary_keeps_template_line(world):
@@ -723,3 +725,27 @@ def test_page_command_builds_the_narrator(tmp_path, monkeypatch):
     assert second.narrator.model == "qwen3:14b" and second.cpu_captions
     assert third.narrator is None
     assert fake.requests == []  # building the page asks Ollama nothing; the preload runs with the server
+
+
+@pytest.mark.parametrize(("question", "attempt", "intent", "about"), [
+    ("What was chat doing here?", {"intent": "count", "by": "value"}, "moment_detail", "doing"),
+    ("How sure is that label?", {"intent": "cant_answer", "reason": "unresolved_ref"}, "explain_answer", None),
+    ("What stood out?", {"intent": "top_moments"}, "moment_detail", None),
+    ("What did chat sound like?", {"intent": "find_moments"}, "moment_detail", "tone"),
+    ("What were they complaining about?", {"intent": "find_moments"}, "moment_detail", "aimed_at"),
+    ("What was happening in the crowd?", {"intent": "count"}, "moment_detail", None),
+    ("What was chat doing here?", {"intent": "cant_answer", "reason": "identity"}, "cant_answer", None),
+])
+def test_classic_respects_the_selected_moment_and_real_refusals(world, question, attempt, intent, about):
+    fake = FakeOllama(read=lambda body: q_mod.blank() | attempt)
+    c = client(world, fake)
+    wid = "fake3-w0018"
+    _, aid, _ = post_ask(c, question, window_id=wid)
+    run_model(c, aid)
+    state = stored(world, aid)
+    q = state["query"]
+    assert (q["intent"], q["about"]) == (intent, about)
+    if intent != "cant_answer":
+        assert state["window_id"] == wid and json.loads(state["row"]["result_window_ids_json"]) == [wid]
+    else:
+        assert q["reason"] == "identity"

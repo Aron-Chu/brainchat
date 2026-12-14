@@ -8,8 +8,9 @@ from __future__ import annotations
 import functools
 import json
 import re
+import sqlite3
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..export_format import GameSegment, iso
@@ -72,6 +73,30 @@ _DURATION = re.compile(
     r"|\bhow long (?:was|were) (?:[\w'-]+ ){1,6}(?:played|streamed)\b"
     rf"|\b{_CATEGORY}\b.*\b(?:played|play|streamed) (?:the )?longest\b"
 )
+_SWITCH_COUNT = re.compile(
+    rf"\bhow (?:often|many times) {_AUX} {_PLAYER} (?:switch|change|switched|changed) (?:between )?{_CATEGORY}\b"
+    rf"|\b(?:how many|count(?: the)?|number of) (?=[^?.!]*\b(?:{_CATEGORY}|game[- ]title)\b)"
+    rf"(?:{_CATEGORY} )?(?:changes|switches|transitions)\b"
+)
+_TIMELINE = re.compile(
+    rf"\b(?:{_CATEGORY}|game[- ]title) (?:timeline|chronology)\b"
+    rf"|\b(?:list|show|give|tell)(?: me)? (?:the |each |every |all )?(?:{_CATEGORY}|game titles?)\b"
+    r".*\bin (?:the |chronological )?order\b"
+    rf"|\b(?:titles?|chapters?) in (?:chronological )?order\b.*\b{_CATEGORY}\b"
+)
+_LISTED = re.compile(
+    r"^(?:was|is) (?P<name>[\w&.+’' -]{1,80}?) (?:ever )?(?:listed|recorded|shown) "
+    rf"as (?:a |the )?{_CATEGORY}(?: here| (?:in|during|on|for) (?:this|the|my) (?:current )?{_RECORDING})?[?.!]*$",
+    re.I,
+)
+
+
+def listed_name(text: str) -> str | None:
+    """Literal comparison against the category list. The input never supplies a game to display."""
+    match = _LISTED.fullmatch(text)
+    return match["name"].casefold() if match else None
+
+
 _MULTIPLE = re.compile(
     rf"\b{_PLAYER} (?:play(?:ed)? (?:more than (?:one|1)|multiple|several|different)"
     rf"|(?:switch(?:ed)?|changed?)(?: between| to (?:a different|another|a new))?) {_CATEGORY}\b"
@@ -87,6 +112,8 @@ _OTHER = re.compile(
     # a ranking or a label of chat's reaction makes it a question about Moments, not a game lookup
     # ("this moment" only names where to look; "played the most" is about the games)
     r'funniest|funny|moments|laugh(?:s|ed|ing)?|hype|hyped|biggest|best|worst'
+    # The category list cannot establish an outcome or a game that was never played.
+    r'|(?:did|do|does) (?:the )?\w+ (?:win|lose|beat|skip)|(?:is|are) missing|not (?:play|stream)|didn(?:\x27)?t'
     r'|(?<!play )(?<!played )(?<!streamed )(?<!play the )(?<!played the )(?<!streamed the )most(?! recent(?:ly)?\b))\b'
     r'|["“”‘]|(?<!\w)\x27'
 )
@@ -109,12 +136,49 @@ def other_subject(text: str) -> bool:
     return bool(_OTHER.search(text) or _label_words().search(text))
 
 
+def timing_request(text: str, segments: Sequence[GameSegment]) -> tuple[str, str | None] | None:
+    """Recognize arithmetic about one recording. Resolve a title only from its categories."""
+    words = text.casefold()
+    if not re.search(r"\b(?:how long(?:er)?|how much|how many (?:minutes|hours|seconds)|longest|most (?:total )?(?:category )?time)\b", words):
+        return None
+    if other_subject(re.sub(r"\bmost (?=(?:total )?(?:category )?time\b)", "", words)):
+        return None
+    if re.search(r"\b(?:yesterday|weeks?|months?|days?|earlier|previous|other|last stream|streams|recordings|tonight|fortnight)\b", words):
+        return None
+    if re.search(r"\b(?:no categor(?:y|ies)|(?:category|game) (?:data|history) (?:missing|gaps?)|uncategorized|unlisted|untracked)\b", words):
+        return "unlisted", None
+    if re.search(r"\b(?:categories|category|games?) (?:recorded|covered|known)\b", words):
+        return "coverage", None
+    if re.search(r"\b(?:game|category) (?:has|had|got|gets|took) (?:the )?most (?:total )?(?:category )?time\b", words):
+        return "duration", None
+    titles = [n for k, n in names_of(segments).items() if re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", words)]
+    if len(titles) != 1:
+        return None
+    name = titles[0]
+    if re.search(r"\b(?:longer|shorter|difference)\b", words):
+        if re.search(r"\bfirst\b", words) and re.search(r"\bsecond\b", words):
+            return "compare_runs", name
+        return None
+    if re.search(r"\bfirst\b", words):
+        return "first_run", name
+    if re.search(r"\b(?:second|return)\b", words):
+        return "second_run", name
+    return "duration", name
+
+
 def game_intent(text: str) -> str | None:
     """Recognize requests for recording labels. Leave chat reactions and quotes to their own handlers."""
     words = " ".join(text.casefold().split()).replace("’", "'")
     words = words.replace("what's ", "what is ").replace("what'd ", "what did ")
+    # "Twitch category" names the same field. Keep Twitch as a subject
+    # ("what does Twitch list?") or part of a channel name.
+    words = re.sub(rf"(?<![\w@])twitch (?={_CATEGORY}\b)", "", words)
+    if re.search(r"\bgame[- ]wise\b", words):
+        words = re.sub(r"\b(what|which) did\b", r"\1 game did", words)
     # A peak can be answered alongside the category. Any other chat question stays separate.
     rest = _PEAK.sub(" ", words)
+    if timing := timing_request(rest, ()):
+        return timing[0]
     if other_subject(rest):
         return None
     # A short field request can omit the verb. The match must consume the
@@ -125,8 +189,24 @@ def game_intent(text: str) -> str | None:
     )
     if field:
         return "category"
-    if _DURATION.search(rest):
+    if listed_name(rest):
+        return "listed"
+    if _SWITCH_COUNT.search(rest):
+        return "switch_count"
+    if _TIMELINE.search(rest):
+        return "timeline"
+    if _DURATION.search(rest) or re.search(
+        rf"\b(?:how (?:long|much time|many (?:hours|minutes)) (?:was |in |on |for |did {_PLAYER} spend (?:in |on ))?(?:each|every) {_CATEGORY}"
+        rf"|{_CATEGORY} .*\b(?:for how long|time (?:spent|played))|time (?:spent )?per {_CATEGORY})\b", rest
+    ):
         return "duration"
+    if re.search(
+        rf"\b(?:when|what times?) (?:did|does) "
+        rf"(?:{_PLAYER} (?:switch|change) {_CATEGORY}|the {_CATEGORY} (?:switch|change))\b", rest
+    ):
+        return "switch_times"
+    if re.search(rf"\bhow many (?:different |distinct |unique )?{_CATEGORY}\b", rest) and _QUESTION.search(rest):
+        return "game_count"
     if _MULTIPLE.search(rest) or re.search(r"\b(?:did|does|has) the game (?:change|switch)(?:d)?\b", rest):
         return "multiple"
     if _QUESTION.search(rest) or _LABEL_REQUEST.search(rest) or (
@@ -135,7 +215,7 @@ def game_intent(text: str) -> str | None:
         if rest != words:
             return "peak"
         if re.search(rf"\b(?:start|finish|end|open|close)(?: (?:the|this|that) (?:{_RECORDING}|one))? (?:with|on)"
-                     r"|\b(?:at|near) (?:the )?(?:start|end|beginning)\b", words):
+                     r"|\b(?:at|near|towards?) (?:the )?(?:start|end|beginning)\b", words):
             return "point"
         return "category"
     return None
@@ -151,6 +231,10 @@ _PERIODS = {"24h": "24h", "7d": "7d", "14d": "14d", "fourteen days": "14d"}
 
 def time_scope(question: str, time: str | None) -> str:
     """A library inventory spans all saved streams unless the question gives a period."""
+    if RECORDING_DAY.search(question):
+        return "last_stream"
+    if listed_name(question) and re.search(r"\b(?:here|this (?:current )?\w+)\b", question, re.I):
+        return "last_stream"
     if re.search(r"\bmost recently\b", question, re.I):
         return "last_stream"  # "recently" alone can also denote the last week
     if _PAIR.search(question):
@@ -202,6 +286,63 @@ PREVIOUS = re.compile(
 )
 
 
+# "the earlier Elden Ring broadcast", "my other speedrun stream": another stream, named by its title or game
+NAMED_OTHER = re.compile(
+    r"\b(?:earlier|previous|prior|older|other)\s+(?P<topic>(?:[\w'’:.-]+\s+){1,5}?)(?:stream|broadcast|vod|recording)s?\b",
+    re.I,
+)
+# words that make "earlier ... stream" a part of this stream ("the earlier part of the stream"), not another one
+_NOT_A_NAME = frozenset(("of", "in", "on", "at", "during", "from", "this", "that", "part", "half", "bit", "section",
+                         "portion", "segment", "today", "tonight", "same"))  # fmt: skip
+
+
+def topic_stream(page: Any, channel: list[Any], groups: list[list[str]], *, exact: bool = False) -> str | None:
+    """Find a unique recording with chat evidence for each topic, within this channel only."""
+    if len(channel) < 2 or any(not group or len(group) > 6 for group in groups):
+        return None
+    candidates = {s.stream_id for s in channel}
+    try:
+        with sql.readonly(page.store.path) as ro:
+            for group in groups:
+                hits = sql.search(ro, group, page.now(), 32, channels=[channel[0].channel])
+                if len(hits) == 32 or ro.capped:
+                    return None  # Additional matches could make this ambiguous.
+                candidates &= {hit.stream_id for hit in hits if not exact or hit.all_words}
+    except (sql.Denied, sql.TooSlow, sqlite3.DatabaseError):
+        return None
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def named_stream(page: Any, question: str, selected: str, channel: list[Any]) -> str | None:
+    """The newest other stream on the channel whose stored title or games hold every word of the one the
+    question names ("the earlier Elden Ring broadcast"); "" when it names one and none matches; None
+    when it names none."""
+    m = NAMED_OTHER.search(question)
+    words = [w for w in re.findall(r"[a-z0-9]+", m["topic"].casefold()) if w not in ("the", "a", "an", "my", "our",
+             "their", "his", "her", "one")] if m else []  # fmt: skip
+    if not words or _NOT_A_NAME.intersection(words):
+        return None
+    now = page.now()
+    # An earlier recording cannot be newer than the one on screen.
+    if m and not m[0].lower().startswith("other "):
+        pos = next((i for i, s in enumerate(channel) if s.stream_id == selected), None)
+        if pos is None:
+            return ""
+        channel = channel[pos:]
+    for s in channel:
+        if s.stream_id == selected:
+            continue
+        act = page.counts(s.stream_id, now)[1]
+        names = [act.title or ""] + [g.name for g in (act.games or ())] if act else []
+        said = set(re.findall(r"[a-z0-9]+", " ".join(names).casefold()))
+        if said and all(w in said for w in words):
+            return s.stream_id
+    # A viewer may remember an event mentioned in chat, even when the title
+    # and category describe something else. Chat locates the recording only.
+    match = topic_stream(page, channel, [words], exact=True)
+    return match if match and match != selected else ""
+
+
 def previous_id(streams: Sequence[Any], selected: str | None) -> str | None:
     """The next older recording on this channel, using Page.streams' newest-first order."""
     for i, s in enumerate(streams):
@@ -210,7 +351,125 @@ def previous_id(streams: Sequence[Any], selected: str | None) -> str | None:
     return None
 
 
-def resolve_scope(question: str, held: query.Held, period: str, scope: dict[str, Any]) -> None:
+_CALENDAR = re.compile(
+    r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|months?|years?|\d{4}-\d\d?-\d\d?"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2}(?:st|nd|rd|th)?)\b"
+)
+_OFFSET = re.compile(r"(?<![\d:])(?:\d{1,2}:)?[0-5]?\d:[0-5]\d(?![\d:]|\s*(?:am|pm)\b)")
+
+
+# A relative range is resolved only after choosing the recording (it might be
+# the previous one). A negative start counts back from its actual end.
+_SMALL_NUMBERS = {"one": 1, "two": 2, "three": 3, "five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30}
+_QUANTITY = r"(\d{1,4}|" + "|".join(_SMALL_NUMBERS) + ")"
+_UNIT = r"(seconds?|secs?|minutes?|mins?|hours?)"
+_ELAPSED = re.compile(
+    rf"\b(?:(?:at (?:about |around )?|around |near |about ){_QUANTITY}\s*{_UNIT}\b"
+    rf"|{_QUANTITY}\s*{_UNIT} (?:in|into)\b)"
+)
+RECORDING_DAY = re.compile(
+    rf"\b{_RECORDING} (?:from )?{_QUANTITY} days? (earlier|before|ago)\b", re.I,
+)
+
+
+def recording_on_day(streams: Sequence[Any], selected: str, day: re.Match[str], now: datetime) -> str | None:
+    """Use the same calendar dates the viewer sees in Studio. Never guess between two streams."""
+    reference = next((s for s in streams if s.stream_id == selected), None)
+    if reference is None:
+        return None
+    base = now if day[2].casefold() == "ago" else reference.start
+    amount = day[1].casefold()
+    days = int(amount) if amount.isdigit() else _SMALL_NUMBERS[amount]
+    date = base.astimezone().date() - timedelta(days=days)
+    matches = [s.stream_id for s in streams if s.channel == reference.channel and s.start.astimezone().date() == date]
+    return matches[0] if len(matches) == 1 else None
+
+
+_EDGE_SPAN = re.compile(rf"\b(first|opening|last|final)\s+(?:{_QUANTITY}\s*)?{_UNIT}\b")
+_DISTANCE = re.compile(rf"\b((?:in|for|during|over) (?:the )?)?{_QUANTITY}\s*{_UNIT} (before|after)$")
+
+
+def _seconds(quantity: str, unit: str) -> int:
+    count = int(quantity) if quantity.isdigit() else _SMALL_NUMBERS.get(quantity, 1)
+    return count * {"s": 1, "m": 60, "h": 3600}[unit[0]]
+
+
+def _period_words(words: str) -> str:
+    """The words a period is read from. A span or point inside one recording ("the first 2 hours",
+    "2 hours in") is left to ``_stream_interval``; a day or more ("the last 48 hours") is a period."""
+    def drop(m: re.Match[str], length: int) -> str:
+        return " " if length < 86400 else m[0]
+
+    words = RECORDING_DAY.sub("", words)
+    words = _EDGE_SPAN.sub(lambda m: drop(m, _seconds(m[2] or "1", m[3])), words)
+    return _ELAPSED.sub(lambda m: drop(m, _seconds(m[1] or m[3], m[2] or m[4])), words)
+
+
+def _stream_interval(words: str, scope: dict[str, Any]) -> None:
+    """Keep a typed interval distinct from a point. A picked part takes priority."""
+    if scope.get("moment_id") or scope.get("span"):
+        return
+    hits = list(_OFFSET.finditer(words))
+    if not hits:
+        elapsed = list(_ELAPSED.finditer(words))
+        if elapsed:
+            if len(elapsed) != 1:
+                scope["game_issue"] = "interval"
+                return
+            m = elapsed[0]
+            offset = _seconds(m[1] or m[3], m[2] or m[4])
+            scope["game_bounds"] = [offset, offset + 1]
+            return
+        spans = _EDGE_SPAN.findall(words)
+        if len(spans) == 1:
+            edge, quantity, unit = spans[0]
+            length = _seconds(quantity, unit)
+            if length:
+                scope["game_bounds"] = [0, length] if edge in ("first", "opening") else [-length, None]
+            else:
+                scope["game_issue"] = "interval"
+        elif spans:
+            scope["game_issue"] = "interval"
+        return
+    offsets = []
+    for hit in hits:
+        seconds = 0
+        for part in hit[0].split(":"):
+            seconds = 60 * seconds + int(part)
+        offsets.append(seconds)
+    if len(hits) == 1:
+        before = words[:hits[0].start()].rstrip()
+        if distance := _DISTANCE.search(before):
+            # “Five minutes before” is a point. “In the five minutes before” is a range.
+            interval, quantity, unit, direction = distance.groups()
+            delta = _seconds(quantity, unit)
+            at = offsets[0]
+            other = at - delta if direction == "before" else at + delta
+            if other < 0 or not delta:
+                scope["game_issue"] = "interval"
+            else:
+                scope["game_bounds"] = sorted([at, other]) if interval else [other, other + 1]
+            return
+        lead = before.split()
+        if lead and lead[-1] in ("before", "until"):
+            scope["game_bounds"] = [0, offsets[0]]
+        elif lead and lead[-1] in ("from", "after", "since"):
+            scope["game_bounds"] = [offsets[0], None]
+    elif len(hits) == 2 and offsets[0] < offsets[1]:
+        link = words[hits[0].end():hits[1].start()].strip()
+        if link in ("to", "through", "until", "-", "–", "—") or (
+            link == "and" and words[:hits[0].start()].rstrip().endswith("between")
+        ):
+            scope["game_bounds"] = offsets
+            return
+        scope["game_issue"] = "interval"
+    else:
+        scope["game_issue"] = "interval"
+
+
+def resolve_scope(
+    question: str, held: query.Held, period: str, scope: dict[str, Any], *, stream_time: bool = False,
+) -> None:
     """Keep the screen's recording for a later 'this stream', even after a wider lookup."""
     words = " ".join(question.casefold().split()).replace("’", "'")
     tagged = re.findall(r"@(\w+)", words)
@@ -223,8 +482,14 @@ def resolve_scope(question: str, held: query.Held, period: str, scope: dict[str,
     elif re.search(r"\b(?:last|past|previous) (?:\d+|two|three|four|five|ten) (?:streams|vods|broadcasts)\b", words):
         scope["game_issue"] = "period"
     elif any(unit not in {"7 days", "14 days", "24 hours", "2 weeks", *_PERIODS}
-             for unit in re.findall(r"\b\d+(?: hours| days| weeks|d|h)\b", words)):
+             for unit in re.findall(r"\b\d+(?: hours| days| weeks|d|h)\b", _period_words(words))):
         scope["game_issue"] = "period"
+    elif _CALENDAR.search(words):
+        scope["game_issue"] = "period"
+    elif re.search(r"\b(?:after|before|during) (?:the |a |our )?(?:break|intermission)\b", words):
+        scope["game_issue"] = "interval"
+    elif stream_time and period == "last_stream":
+        _stream_interval(words, scope)
     if _PAIR.search(words):
         scope["game_pair"] = True
     if period == "last_stream" and _LATEST.search(words):
@@ -232,8 +497,6 @@ def resolve_scope(question: str, held: query.Held, period: str, scope: dict[str,
     if period != "last_stream" or scope.get("game_latest") or scope.get("game_issue"):
         for key in ("moment_id", "span", "last_hour"):
             scope.pop(key, None)
-
-
 
 
 _EDGE_END = re.compile(r"\b(?:finish|end|close)(?:ed|s)?\b(?: (?:the|this|that) (?:\w+|one))? (?:with|on)\b"
@@ -258,12 +521,27 @@ def parts(raw: Any) -> tuple[GameSegment, ...] | None:
         return None
 
 
-def summary(per_stream: Sequence[tuple[GameSegment, ...] | None]) -> dict[str, Any]:
-    """``category_summary`` for some streams' game parts (``Answer.category_summary``)."""
+def game_at(games: Sequence[GameSegment] | None, offset: float) -> str:
+    """A Moment belongs to the category at its anchor, including a switch at that exact second."""
+    if games is None:
+        return "game unknown"
+    return next((g.name for g in games if g.offset_s <= offset < g.end_s), "no category listed")
+
+
+def names_of(games: Sequence[GameSegment]) -> dict[str, str]:
+    """One name per category, preserving the first spelling and order of play."""
+    names: dict[str, str] = {}
+    for g in games:
+        names.setdefault(g.name.casefold(), g.name)
+    return names
+
+
+def _summary(per_stream: Sequence[tuple[GameSegment, ...] | None]) -> tuple[dict[str, Any], int]:
+    """Keep the full game count even if the preview is capped."""
     names: dict[str, list[Any]] = {}  # casefolded name -> [shown name, streams]
     known = 0
     for games in per_stream:
-        seen = {g.name.casefold(): g.name for g in games or ()}
+        seen = names_of(games or ())
         known += bool(seen)
         for key, name in seen.items():
             names.setdefault(key, [name, 0])[1] += 1
@@ -272,7 +550,12 @@ def summary(per_stream: Sequence[tuple[GameSegment, ...] | None]) -> dict[str, A
         "streams": len(per_stream), "known": known,
         "games": [{"name": n, "streams": k} for n, k in ranked[:SHOWN]],
         "partial": known < len(per_stream) or len(ranked) > SHOWN,
-    }
+    }, len(ranked)
+
+
+def summary(per_stream: Sequence[tuple[GameSegment, ...] | None]) -> dict[str, Any]:
+    """The top games and coverage for the Studio preview."""
+    return _summary(per_stream)[0]
 
 
 def _recordings(
@@ -344,9 +627,9 @@ def peak(
             args,
         )
     except sql.TooSlow:
-        return "The chat peak lookup timed out. Try a shorter period."
+        return "The chat peak lookup timed out."
     if not row:
-        return "I can't measure a chat peak without any complete 10-second counts in that selection."
+        return "There’s no complete 10-second count to measure the chat peak."
     channel, started, offset, count, seconds = row
     if count == 0:
         return "Every recorded interval had 0 chatters, so there was no chat peak."
@@ -356,7 +639,12 @@ def peak(
         at += f" in {channel}'s stream starting {date:%Y-%m-%d %H:%M} UTC"
     elif span:
         at += " in the selected range"
-    return f"The recorded chat peak came at {at} with {plural(count, 'chatter')} in {seconds} seconds."
+    return f"Chat peaked at {at} with {plural(count, 'chatter')} in {seconds} seconds."
+
+
+def with_peak(line: str, peak_line: str) -> str:
+    """A games-and-peak question has two independent facts. Preserve both, even when one is missing."""
+    return f"{line.rstrip('.')}, and {peak_line[0].lower()}{peak_line[1:]}"
 
 
 def single_peak(ctx: Any, channel: str, stream_id: str, span: Sequence[float] | None) -> str:
@@ -378,12 +666,18 @@ def issue(a: Any, kind: str, time: str) -> None:
     select, or no earlier stream. It never falls back to another stream's games."""
     a.chips = []
     a.reach = {"channels": [], "time": time, "stream_id": None, "from_s": None, "to_s": None}
-    if kind == "previous":
+    if kind == "day":
+        a.line = ["I couldn’t identify a single recording on that date for this channel."]
+    elif kind == "named":
+        a.line = ["I couldn’t match that description to another stream on this channel."]
+    elif kind == "previous":
         a.line = ["I couldn't find an earlier saved stream for this channel."]
+    elif kind == "interval":
+        a.line = ["Choose a part of the stream or give a time range like 2:00–8:00."]
     elif kind == "channel":
         a.line = ["I couldn't find that channel in the saved streams."]
     else:
-        a.line = ["I can't select that period. Try the last stream, 24 hours, 7 days, 14 days or all saved streams."]
+        a.line = ["Choose the last stream, 24 hours, 7 days, 14 days or all saved streams."]
 
 
 def history(ctx: Any, a: Any, notes: dict[str, Any]) -> None:
@@ -392,7 +686,7 @@ def history(ctx: Any, a: Any, notes: dict[str, Any]) -> None:
     channels, time = list(q["channel"]), q["time"]
     source, args = _recordings(ctx.ro, ctx.now, channels, time, None)
     per_stream = _stream_games(ctx.ro, source, args)
-    counts = summary(per_stream)
+    counts, game_total = _summary(per_stream)
     a.noun = "stream"
     a.total, a.scope_n = counts["known"], counts["streams"]
     a.reach = {"channels": channels, "time": time, "stream_id": None, "from_s": None, "to_s": None}
@@ -400,32 +694,31 @@ def history(ctx: Any, a: Any, notes: dict[str, Any]) -> None:
     a.chips = [c for c in a.chips if c.token.startswith(("channel:", "time:"))]
     if notes.get("game_pair") and a.scope_n != 2:
         a.chips, a.category_summary = [], None
-        a.line = ["I can't identify those two recordings. Choose a stream or ask about a specific period."]
+        a.line = ["Choose a stream or a time period to narrow this down to two streams."]
         return
-    scope = "the one saved stream" if a.scope_n == 1 else "saved streams"
+    scope = plural(a.scope_n, "saved stream") if a.scope_n else "any saved streams"
     if channels:
         scope += " from " + ", ".join(channels)
     if time in sql.TIME_SPAN:
-        scope += " over the " + query.TIME_TEXT[time]
+        scope += " over the " + ("last 24 hours" if time == "24h" else query.TIME_TEXT[time])
     if not a.scope_n:
-        a.line = [f"I couldn't find {scope}."]
+        a.line = [f"There aren’t {scope}."]
         return
-    every: dict[str, list[Any]] = {}
-    for games in per_stream:
-        for key, name in {g.name.casefold(): g.name for g in games or ()}.items():
-            every.setdefault(key, [name, 0])[1] += 1
-    ranked = sorted(every.values(), key=lambda x: (-x[1], x[0].casefold()))
-    if not a.total:
-        a.line = [f"BrainChat has no games stored for {scope}."]
-        if a.scope_n > 1:
-            a.line.append(f"None of the {a.scope_n} streams has its games stored.")
+    if not game_total:
+        if all(parts is not None for parts in per_stream):
+            a.line = [f"Twitch listed no games for the {scope}."]
+        else:
+            a.line = [f"The game history is missing for the {scope}."]
     else:
-        named = [f"{n} ({plural(k, 'stream')})" for n, k in ranked[:SHOWN]]
-        if len(ranked) > SHOWN:
-            named.append(f"{len(ranked) - SHOWN} more")
-        a.line = [f"Twitch lists {plural(len(ranked), 'game')} across {scope}: {', '.join(named)}."]
-        if a.scope_n > 1:
-            a.line.append(f"{a.total} of {a.scope_n} streams have their games stored.")
+        from .answer import _join
+
+        named = [f"{row['name']} ({plural(row['streams'], 'stream')})" for row in counts["games"]]
+        if game_total > SHOWN:
+            named.append(f"{game_total - SHOWN} more")
+        count = plural(game_total, "game")
+        coverage = f"{a.total} of {scope}" if a.total < a.scope_n else scope
+        a.line = [f"Twitch listed {count} across {coverage} — {_join(named)}."]
     if notes.get("game_detail") == "peak":
         since = ctx.now - sql.TIME_SPAN[time] if time in sql.TIME_SPAN else None
-        a.line.append(peak(ctx.ro, source, args, span=None, since=since, several=a.scope_n > 1))
+        activity = peak(ctx.ro, source, args, span=None, since=since, several=a.scope_n > 1)
+        a.line[0] = with_peak(a.line[0], activity)

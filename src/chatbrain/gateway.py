@@ -29,12 +29,13 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
-from . import fake, ingest, keystore, narrator
+from . import fake, ingest, keystore, narrator, prompts
 from .providers import MODELGATEWAY, Provider, url_ok
 from .scheme import Scheme
 from .store import Store
@@ -67,8 +68,9 @@ OBSERVED_TIMEOUT_MIN_S = 8.0
 # Batch callers keep the longer slice.
 INTERACTIVE_SLICE_S = 8.0
 INTERACTIVE_SLICE_MAX_S = 12.0
-# failures of one reply, not of the model; ``cut_off`` is JSON that stopped at ``max_tokens``
-CONTENT_FAILS = frozenset({"bad_json", "too_long", "cut_off"})
+# A blank completion (including an optional caption) does not establish an outage.
+# ``cut_off`` is JSON that stopped at ``max_tokens``.
+CONTENT_FAILS = frozenset({"bad_json", "too_long", "cut_off", "empty"})
 # One bad reply says nothing about the model, but this many in a row says it can't keep to the format:
 # it is benched for COOLDOWN_S and tried last, like a model that failed (until 11 Dec 2026 such a model
 # was tried first on every call).
@@ -111,32 +113,8 @@ _TIER1_INDEX: dict[str, int] = {name: i for i, name in enumerate(_TIER1_ORDER)}
 
 # General Step 1 clarifications for hosted OpenAI-compatible models that don't use Ollama's
 # grammar-constrained `format=schema` decoding (zero overlap with eval questions).
-_GATEWAY_READ_ADDENDUM = "\n".join((
-    "",
-    "Return one JSON object with all keys from the blank query. The examples above are abbreviated.",
-    "- Choose the operation separately from its filters. Listing matching records, including records"
-    " for review or export, is find_moments. Ranking moments is top_moments. Ranking emotes is top_emotes.",
-    "- Explain a prediction or assess model accuracy with explain_answer. Asking how often a label or"
-    " uncertainty occurred is a count. Asking to find disagreements is a list of labeled records.",
-    "- Chat reactions, sentiment and targets are observable. Distinguish the crowd's reaction from"
-    " an event or a person's state that would require seeing the stream (cant_answer, on_stream).",
-    "- Keep only requested filters. Do not infer additional emotions, targets or game events."
-    " Emote use alone does not establish how many people repeated a message.",
-    "- Explicit time wins. Otherwise use all for review, label disagreements, model quality, text"
-    " expiry and emote definitions. Keep the rules above for trends and follow-ups.",
-    "- Check the query before returning it. Use reason only for cant_answer and preserve the"
-    " exact words of a literal search. Do not include an explanation or a second object.",
-))
-
-_GATEWAY_SUGGEST_ADDENDUM = "\n".join((
-    "",
-    "Hosted-model JSON format reminder:",
-    "- Reply with strict JSON only (no prose or markdown outside the JSON object).",
-    '- Top-level keys must be exact question keys ("doing", "aimed_at", "feeling", "tone").',
-    '- Each key maps to {"value": <value_or_null>, "not_sure": [<reasons>]}.',
-    '- "doing".value is a non-empty list of allowed strings or null; every other question\'s'
-    " value is one allowed string or null. Never set both value and not_sure on the same question.",
-))
+_GATEWAY_READ_ADDENDUM = "\n" + prompts.SOURCE["hosted-read.md"].strip()
+_GATEWAY_SUGGEST_ADDENDUM = "\n" + prompts.SOURCE["hosted-suggest.md"].strip()
 
 _LEGACY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^gpt-(?:3|4o?|5)(?:$|[.-])"),
@@ -399,6 +377,55 @@ def _norm_id(model_id: str) -> str:
     return base.replace(".", "-")
 
 
+# Preferences apply only to eligible, interactive ModelGateway calls. The catalog,
+# probes, explicit pins and batch suggestions retain the provider order.
+ASK_MODES = ("agent", "classic", "caption")
+
+
+def _read_ask_models() -> str:
+    return files(__package__).joinpath("ask_models.json").read_text(encoding="utf-8")
+
+
+def _load_ask_models() -> dict[str, list[dict[str, Any]]]:
+    """``ask_models.json``, checked. A file that can't be read or has the wrong shape must not stop
+    ``import chatbrain.gateway`` (every command imports it): asks then keep the provider's order,
+    and one warning says so."""
+    try:
+        doc = json.loads(_read_ask_models())
+        if not isinstance(doc, dict):
+            raise ValueError("not an object")
+        for mode in ASK_MODES:
+            choices = doc[mode]
+            if not isinstance(choices, list):
+                raise ValueError(mode)
+            for choice in choices:
+                if not isinstance(choice, dict) or not MODEL_ID.fullmatch(str(choice.get("model", ""))):
+                    raise ValueError(mode)
+                for key in ("read_tokens", "caption_tokens"):
+                    n = choice.get(key, 1)
+                    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+                        raise ValueError(key)
+    except (OSError, ValueError, KeyError) as exc:
+        log.warning("ask_models.json is unusable (%s); asks keep the provider's model order", type(exc).__name__)
+        return {}
+    return {mode: doc[mode] for mode in ASK_MODES}
+
+
+_ASK_MODELS = _load_ask_models()
+_ASK_ORDER = {
+    mode: {_norm_id(choice["model"]): i for i, choice in enumerate(choices)}
+    for mode, choices in _ASK_MODELS.items()
+}
+_CAPTION_TOKENS = {
+    _norm_id(choice["model"]): choice["caption_tokens"]
+    for choice in _ASK_MODELS.get("classic", ()) if "caption_tokens" in choice
+}
+_READ_TOKENS = {
+    _norm_id(choice["model"]): choice["read_tokens"]
+    for choice in _ASK_MODELS.get("classic", ()) if "read_tokens" in choice
+}
+
+
 def classify_model(model_id: str) -> tuple[bool, int, str]:
     """Return ``(eligible_for_auto, tier, reason)`` for a model ID (any provider; vendor prefixes ignored)."""
     norm = _norm_id(model_id)
@@ -443,6 +470,17 @@ def _health_rank(h: ModelHealth | None) -> int:
     if h.status == "degraded":
         return 3
     return 4
+
+
+def _initial_rank(mid: str, health: ModelHealth | None, order: Mapping[str, int]) -> tuple[int, int]:
+    return (2 if _health_rank(health) >= 3 else 1, order.get(_norm_id(mid), len(order)))
+
+
+def ask_order(ranked: Sequence[RankedModel], mode: str) -> list[str]:
+    """Cold start order for the catalog command. A running page also learns from its calls."""
+    live = [r for r in ranked if r.runnable]
+    order = _ASK_ORDER.get(mode, {})
+    return [r.model_id for r in sorted(live, key=lambda r: _initial_rank(r.model_id, r.health, order))]
 
 
 def rank_models(
@@ -603,9 +641,18 @@ def fetch_catalog_details(
         mid = row.get("id")
         if not isinstance(mid, str) or not MODEL_ID.fullmatch(mid):
             continue
+        # null, [] or no list at all: the row isn't annotated, so it is kept. Only a list that names
+        # endpoints, none of them chat, drops it.
         types = row.get("supported_endpoint_types")
-        if types and isinstance(types, list) and not ({"chat", "openai"} & set(types)):
+        if isinstance(types, list) and types and not ("chat" in types or "openai" in types):
             continue
+        # Some catalogs publish protocols instead. A Responses or Messages
+        # route cannot take our Chat Completions payload. If both declarations
+        # are present they must agree. Older bare model IDs remain supported.
+        if "protocols" in row:
+            protocols = row["protocols"]
+            if not isinstance(protocols, list) or "chat" not in protocols:
+                continue
         out[mid] = CatalogModel(
             model_id=mid,
             pricing=_parse_catalog_pricing(row),
@@ -781,6 +828,7 @@ class GatewayNarrator:
         self._failovers = 0
         # per model, its last few results in this process: (when, answered, ms)
         self._recent: dict[str, deque[tuple[float, bool, int]]] = {}
+        self._caption_recent: dict[str, deque[tuple[float, bool, int]]] = {}
         self._content_streak: dict[str, int] = {}  # per model, bad replies in a row (CONTENT_FAIL_LIMIT)
         self._attempts = threading.local()  # see ``attempt_log``
 
@@ -957,36 +1005,42 @@ class GatewayNarrator:
     def preload(self) -> bool:
         return self.state(fresh=True).ok
 
-    def _record_ok(self, model_id: str, ms: int) -> None:
+    def _record_ok(self, model_id: str, ms: int, *, step: str = "") -> None:
         with self._lock:
             st = self._stats.setdefault(model_id, _ModelStats())
             st.ok += 1
             st.latencies_ms.append(ms)
             self._last_model = model_id
             self._content_streak.pop(model_id, None)
-            self._observe_locked(model_id, True, ms)
+            self._observe_locked(model_id, True, ms, step=step)
 
-    def _observe_locked(self, model_id: str, ok: bool, ms: int) -> None:
-        self._recent.setdefault(model_id, deque(maxlen=OBSERVED_KEEP)).append((self._clock(), ok, ms))
+    def _observe_locked(self, model_id: str, ok: bool, ms: int, *, step: str = "") -> None:
+        # Writing a short caption does not measure query accuracy. An outage affects both.
+        recent = self._caption_recent if step == "caption" else self._recent
+        for history in (recent,) if ok else (self._recent, self._caption_recent):
+            history.setdefault(model_id, deque(maxlen=OBSERVED_KEEP)).append((self._clock(), ok, ms))
 
-    def _interactive_order(self, candidates: list[str]) -> list[str]:
+    def _interactive_order(self, candidates: list[str], *, step: str = "") -> list[str]:
         """The order to try models in for a person waiting on an ask, from what this process has
         seen in the last ``OBSERVED_TTL_S``: models whose last call answered come first, fastest
-        (median of their recent answers) first; then models not tried lately, in the provider's
-        ranking; last, models whose last call failed or timed out, the longest-ago failure first.
-        Batch callers (``suggest_window``) keep the provider's ranking."""
+        (median of their recent answers) first. For untried pins, avoid degraded routes and
+        prefer the measured order for this reader, breaking ties by provider rank. Recent
+        failures come last, oldest first. Batch callers (``suggest_window``) keep the provider's ranking."""
+        mode = {"read": "classic", "caption": "caption", "agent": "agent"}.get(step, "")
+        order = _ASK_ORDER.get(mode, {}) if self.entry == MODELGATEWAY else {}
         with self._lock:
             now = self._clock()
             keys: dict[str, tuple[int, float]] = {}
+            recent = self._caption_recent if step == "caption" else self._recent
             for mid in candidates:
-                seen = [r for r in self._recent.get(mid, ()) if now - r[0] <= OBSERVED_TTL_S]
+                seen = [r for r in recent.get(mid, ()) if now - r[0] <= OBSERVED_TTL_S]
                 if not seen:
-                    keys[mid] = (1, 0.0)
+                    keys[mid] = _initial_rank(mid, self._health.get(mid), order)
                 elif seen[-1][1]:
                     oks = sorted(ms for _, ok, ms in seen if ok)
                     keys[mid] = (0, float(oks[len(oks) // 2]))
                 else:
-                    keys[mid] = (2, seen[-1][0])
+                    keys[mid] = (3, seen[-1][0])
         ranked = {mid: i for i, mid in enumerate(candidates)}
         return sorted(candidates, key=lambda mid: (*keys[mid], ranked[mid]))
 
@@ -1056,18 +1110,28 @@ class GatewayNarrator:
                 }
             return {"models": models, "failovers": self._failovers}
 
-    def _complete_stoppable(self, stop: threading.Event | None, model_id: str, messages: list[dict[str, str]],
-                            **kw: Any) -> tuple[str, int]:  # fmt: skip
-        """``_complete_once``; with ``stop``, the call runs on a worker thread and Stop ends the wait at
-        once (``narrator.Stopped``). The call left behind ends at its own timeout and its reply is dropped:
-        it may still be billed (its tokens are counted), but nothing reads it."""
-        if stop is None:
+    def _complete_stoppable(
+        self, stop: threading.Event | None, model_id: str, messages: list[dict[str, str]],
+        *, deadline: float | None, **kw: Any,
+    ) -> tuple[str, int]:
+        """Bound the interactive wait, including a response that keeps making small reads.
+
+        HTTP timeouts limit individual operations. ``deadline`` ends this try's wait: its slice, or
+        the step's deadline when that comes first. Stop or timeout discards the result. The worker
+        still records any reported usage, so it is left to finish (it ends when the provider's reply
+        does, or a read stalls past the slice). Batch suggestions keep their synchronous transport.
+        """
+        if deadline is None:
             return self._complete_once(model_id, messages, **kw)
         box: dict[str, Any] = {}
         done = threading.Event()
 
         def work() -> None:
             try:
+                if stop is not None and stop.is_set():
+                    raise narrator.Stopped
+                if self._clock() >= deadline:
+                    raise narrator.StepTimeout
                 box["value"] = self._complete_once(model_id, messages, **kw)
             except BaseException as exc:  # handed to the waiting thread, or dropped with a stopped call
                 box["error"] = exc
@@ -1075,11 +1139,19 @@ class GatewayNarrator:
                 done.set()
 
         threading.Thread(target=work, name="gateway-call", daemon=True).start()
-        while not done.wait(STOP_POLL_S):
-            if stop.is_set():
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise narrator.StepTimeout
+            if done.is_set():
+                break
+            if stop is not None and stop.is_set():
                 raise narrator.Stopped
+            done.wait(min(STOP_POLL_S, remaining) if stop is not None else remaining)
         if "error" in box:
             raise box["error"]
+        if stop is not None and stop.is_set():
+            raise narrator.Stopped
         return box["value"]
 
     def _complete_once(
@@ -1171,7 +1243,7 @@ class GatewayNarrator:
         if not candidates:
             raise GatewayError(f"No healthy recent {self.label} models are available")
         if interactive and self._preferred is None:
-            candidates = self._interactive_order(candidates)
+            candidates = self._interactive_order(candidates, step=step)
 
         attempt_limit = 1 if not self._allow_fallback else min(self._max_attempts, len(candidates))
         tried = 0
@@ -1186,7 +1258,7 @@ class GatewayNarrator:
             if stop is not None and stop.is_set():
                 log.info("%s stopped", step)
                 raise narrator.Stopped
-            remaining = deadline - self._clock()
+            remaining = min(limit, deadline - self._clock())
             if remaining <= 0:
                 raise narrator.StepTimeout
             with self._lock:
@@ -1207,12 +1279,24 @@ class GatewayNarrator:
                 else remaining
             )
             started = self._clock()
+            # The slice reaches httpx only as a per-read timeout, so a model that trickles bytes would
+            # hold the whole step and its backups would never run: the wait for each try ends at its
+            # own slice too, not only at the step's deadline.
+            try_deadline = min(deadline, started + attempt_timeout) if interactive or stop is not None else None
+            # A longer Classic response buffer fixes truncation on Flash. Choose
+            # per attempt so backup models keep their own cap on the same ask.
+            tokens = max_tokens
+            if step == "read" and self.entry == MODELGATEWAY:
+                tokens = _READ_TOKENS.get(_norm_id(cand), max_tokens)
+            elif step == "caption" and self.entry == MODELGATEWAY:
+                tokens = _CAPTION_TOKENS.get(_norm_id(cand), max_tokens)
             try:
                 content, ms = self._complete_stoppable(
                     stop,
                     cand,
                     messages,
-                    max_tokens=max_tokens,
+                    deadline=try_deadline,
+                    max_tokens=tokens,
                     json_mode=json_mode,
                     timeout_s=attempt_timeout,
                 )
@@ -1269,6 +1353,7 @@ class GatewayNarrator:
                     and self._max_attempts > 1 and deadline - self._clock() >= 1.0
                 ):
                     self._record_fail(cand, "empty", cooldown=False, ms=ms)
+                    self._log_attempt(cand, "empty", ms)
                     log.info("%s model=%s code=empty retry=1 ms=%d", step, cand, ms)
                     attempts.append(cand)
                     continue
@@ -1286,7 +1371,7 @@ class GatewayNarrator:
                 last_code = exc.code
                 continue
 
-            self._record_ok(cand, ms)
+            self._record_ok(cand, ms, step=step)
             self._log_attempt(cand, "ok", ms)
             log.info("%s model=%s code=ok ms=%d", step, cand, ms)
             return content, parsed
@@ -1365,6 +1450,8 @@ class GatewayNarrator:
         except narrator.StepFailed:
             return None
         problem = narrator.check_caption(text, facts=facts, cause_note=cause_note, cites=cites)
+        if problem is None and (len(narrator.sentences(text)) != 1 or re.search(r"(\*\*|\x60|__|\n|^#)", text)):
+            problem = "format"
         if problem is not None:
             log.info("caption refused code=%s", problem)
             return None

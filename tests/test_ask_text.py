@@ -102,8 +102,7 @@ def test_first_mention_in_a_calm_stretch_is_one_plain_sentence(page):
     # window 30 of the old stream starts 3,600 s in; the line is 2.0 s into it. Only the first time:
     # no count, no link (10 Dec 2026: the links are in the hits block, the count and last time too)
     when = (NOW - timedelta(days=20) + timedelta(seconds=3602)).astimezone()
-    assert a.line == [f"“zorblax quint” was first said on {when.day} {when:%b %Y} at {when:%H:%M}, 1:00:02 into"
-                      " fakechan01's stream."]  # fmt: skip
+    assert a.line == [f"Chat first mentioned “zorblax quint” 1:00:02 into fakechan01's stream on {when.day} {when:%b %Y}."]
     hits = next(b for b in a.blocks if b["kind"] == "hits")
     assert set(hits) == {"kind", "rows", "total", "order", "asked", "phrase", "streams", "last", "reach"}
     assert hits["reach"] == {"channels": ["fakechan01"], "time": "all", "stream_id": None, "from_s": None, "to_s": None}
@@ -121,9 +120,9 @@ def test_first_mention_in_a_calm_stretch_is_one_plain_sentence(page):
 @pytest.mark.parametrize(
     ("question", "sentence"),
     [
-        ("how many times did chat say zorblax quint", "“zorblax quint” was said 3 times in the chat BrainChat still keeps."),
-        ("how often was zorblax quint mentioned in fakechan01", "“zorblax quint” was said 3 times in fakechan01's kept chat."),
-        ("how many times did chat say zorblax alone", "“zorblax alone” was said once in the chat BrainChat still keeps."),
+        ("how many times did chat say zorblax quint", "Chat said “zorblax quint” 3 times in the available chat."),
+        ("how often was zorblax quint mentioned in fakechan01", "Chat said “zorblax quint” 3 times in fakechan01's available chat."),
+        ("how many times did chat say zorblax alone", "Chat said “zorblax alone” once in the available chat."),
     ],
 )
 def test_how_many_times_gets_the_count_only(page, question, sentence):
@@ -144,7 +143,7 @@ def test_no_text_answer_holds_a_link_or_a_path(page):
 
 def test_first_mention_of_something_never_said(page):
     a = _ask(page, "when was flumpotron first mentioned")
-    assert a.line == ["Nothing in the chat BrainChat still keeps says “flumpotron”."]
+    assert a.line == ["No one mentioned “flumpotron” in the available chat."]
 
 
 def test_half_remembered_moment_finds_where_chat_lost_it(page):
@@ -162,10 +161,10 @@ def test_half_remembered_moment_finds_where_chat_lost_it(page):
     assert hits["rows"][0]["link"].startswith("https://www.twitch.tv/videos/900000002?t=1h40m")
     assert hits["rows"][0]["lines"] >= 24
     if q.get("reason") == "on_stream":  # chat alone can't show the fight itself: the answer says so, briefly
-        assert line.startswith("Chat can't show the screen, but the best match by chat for “chat lost it over the boss"
-                               " fight” is 1:40:")  # fmt: skip
+        assert line.startswith("Chat can't show the screen, but the closest chat match for “chat lost it over the boss"
+                               " fight” was 1:40:")  # fmt: skip
     else:
-        assert line.startswith("The best match for “the part where chat lost it over the boss fight” is 1:40:")
+        assert line.startswith("The closest chat match for “the part where chat lost it over the boss fight” was 1:40:")
 
 
 def test_text_answers_never_read_expired_text(page):
@@ -200,13 +199,15 @@ def test_more_mention_forms_read_every_line_not_moments(page, question):
 @pytest.mark.parametrize(
     "question, reason, sentence",
     [
-        ("what did the streamer say at 1:40:00", "streamer_said", "reads chat, not the stream"),
-        ("when did the streamer say gg", "streamer_said", "reads chat, not the stream"),
-        ("write me a poem", "off_topic", "only answers questions about chat"),
-        ("Write me a message to send to chat", "off_topic", "only answers questions about chat"),
-        ("Which Moment got clipped most?", "clip_activity", "word search doesn't count viewer clips"),
-        ("Which moments got the most clips?", "clip_activity", "word search doesn't count viewer clips"),
-        ("how many messages yesterday", "line_count", "counts Moments, not chat messages"),
+        ("what did the streamer say at 1:40:00", "streamer_said", "no transcript of what the streamer said"),
+        ("when did the streamer say gg", "streamer_said", "no transcript of what the streamer said"),
+        ("Did the host apologize on the microphone?", "streamer_said", "no transcript"),
+        ("Was the broadcaster yelling into their mic?", "streamer_said", "no transcript"),
+        ("write me a poem", "off_topic", "only answers questions about livestream chat"),
+        ("Write me a message to send to chat", "off_topic", "only answers questions about livestream chat"),
+        ("Which Moment got clipped most?", "clip_activity", "rank Moments by viewer clips without a model"),
+        ("Which moments got the most clips?", "clip_activity", "rank Moments by viewer clips without a model"),
+        ("how many messages yesterday", "line_count", "doesn’t give a total message count"),
     ],
 )
 def test_what_chat_cant_answer_is_said_in_one_sentence(page, question, reason, sentence):
@@ -289,7 +290,7 @@ def test_a_first_mention_in_a_picked_range_reads_only_that_range(page):
     a = _asked_from(page, "how many times did chat say zorblax quint", channel="fakechan01", stream_id=NEW,
                     span=(4803.0, 4900.0))  # fmt: skip
     hits = _hits_of(a)
-    assert a.line == ["Nothing in that part of fakechan01's stream says “zorblax quint”."]
+    assert a.line == ["No one mentioned “zorblax quint” in that part of fakechan01's stream."]
     assert (hits["rows"], hits["total"], hits["asked"]) == ([], 0, "count")
     assert hits["reach"]["time"] == "range" and (hits["reach"]["from_s"], hits["reach"]["to_s"]) == (4803.0, 4900.0)
 
@@ -345,8 +346,8 @@ def test_an_ask_from_a_streams_page_that_names_no_channel_reads_that_channel(two
 @pytest.mark.parametrize(
     ("phrase", "sentence"),
     [
-        ("gg", "The best match for “gg” is "),  # every word common: searched as given
-        ("hype", "Nothing in the chat BrainChat still keeps says hype."),
+        ("gg", "The closest chat match for “gg” was "),  # every word common: searched as given
+        ("hype", "No messages in the available chat mentioned hype."),
     ],
 )
 def test_a_search_of_common_words_alone_searches_them(page, phrase, sentence):
@@ -392,7 +393,7 @@ def test_what_chat_said_about_something_searches_kept_chat(page, question):
     a = _ask(page, question)
     assert (a.query["intent"], a.query["phrase"], a.query["reason"]) == ("search_chat", "the boss fight", None)
     assert a.ids[0] == f"{NEW}-w050" and len(a.line) == 1
-    assert a.line[0].startswith("The best match for “the boss fight” is 1:40:")  # asked about chat: no screen caveat
+    assert a.line[0].startswith("The closest chat match for “the boss fight” was 1:40:")  # asked about chat: no screen caveat
     assert _hits_of(a)["rows"][0]["link"].startswith("https://www.twitch.tv/videos/900000002?t=1h40m")
 
 
@@ -411,10 +412,10 @@ def test_what_chat_said_about_something_never_said_says_what_wording_works(page)
     # "what did chat say about X" reads the last stream unless a period is named (reviewer, 12 Dec 2026)
     a = _ask(page, "what did chat say about flumpotron")
     assert a.query["intent"] == "search_chat" and a.ids == []
-    assert a.line == ["Nothing in the last stream says flumpotron.", answer_mod.TRY_WORDS]
+    assert a.line == ["No messages in the last stream mentioned flumpotron."]
     a = _ask(page, "what did chat say about flumpotron ever")
     assert (a.query["phrase"], a.query["time"]) == ("flumpotron", "all")
-    assert a.line == ["Nothing in the chat BrainChat still keeps says flumpotron.", answer_mod.TRY_WORDS]
+    assert a.line == ["No messages in the available chat mentioned flumpotron."]
 
 
 def _moment_rows(a):
@@ -429,7 +430,7 @@ def test_what_did_i_miss_is_a_short_recap_with_a_link_to_each_moment(page, quest
     # BC-AUD-02: it was the first five Moments as a list, with no time or link to any of them
     a = _asked_from(page, question, channel="fakechan01", stream_id=NEW)
     assert a.query["intent"] == "find_moments" and a.query["time"] == "last_stream"
-    assert len(a.line) == 1 and a.line[0].startswith("2 Moments in fakechan01's last stream; the biggest, at 1:40:")
+    assert a.line == ["Chat picked up at 1:40:30, the biggest of 2 Moments in fakechan01's last stream."]
     hits = _hits_of(a)
     assert (hits["asked"], hits["order"], hits["total"]) == ("recap", "earliest", 2)
     assert [w for w, _ in _moment_rows(a)] == [f"{NEW}-w008", f"{NEW}-w050"]  # oldest first
@@ -437,6 +438,8 @@ def test_what_did_i_miss_is_a_short_recap_with_a_link_to_each_moment(page, quest
     assert [r["offset"] for r in hits["rows"]] == ["16:30", "1:40:30"]  # each Moment's anchor, into the stream
     reply = api.asked(page, *ask_mod.submit(page, question, channel="fakechan01", stream_id=NEW, stream_time=True))
     assert reply["intent"] == "find_moments" and reply["hits"]["asked"] == "recap"
+    assert reply["hits"]["primary"] == 2
+    assert reply["hits"]["rows"][reply["hits"]["primary"] - 1]["offset"] in reply["line"]
     assert [r["link"] for r in reply["hits"]["rows"]] == [link for _, link in _moment_rows(a)]
 
 
@@ -456,7 +459,7 @@ def test_what_did_i_miss_without_a_recording_link_says_so(tmp_path):
         app = page_app.create_app(store, scheme_mod.load(), tmp_path / "models", imported_dir=tmp_path / "imported",
                                   clock=lambda: NOW, hourly=False)  # fmt: skip
         a = _asked_from(app.state.page, "what did i miss", channel="fakechan01", stream_id="fakestream-01")
-    assert a.line[1] == "No recording link is known for this stream, so each Moment opens here."
+    assert len(a.line) == 1 and a.line[0].endswith(", with no video link available.")
     assert [w for w, _ in _moment_rows(a)] == ["fakestream-01-w002", "fakestream-01-w006"]
     assert all(not link.startswith("http") for _, link in _moment_rows(a))
 
@@ -478,7 +481,7 @@ def test_a_clip_request_says_where_clips_are_made(page, monkeypatch, question):
     assert (a.query["intent"], a.query["reason"], a.ids) == ("cant_answer", "make_clip", [])
     monkeypatch.delenv(answer_mod.REPLAYFORGE_API, raising=False)
     assert ask_mod.one(page, ask_id).answer.line == [
-        "Making a clip isn't available here: BrainChat reads chat, not the video."
+        "Open the video in ReplayForge to make a clip."
     ]
     monkeypatch.setenv(answer_mod.REPLAYFORGE_API, "http://127.0.0.1:1")  # the pick bridge is on
     assert ask_mod.one(page, ask_id).answer.line == [answer_mod.CLIP_PICKS]
@@ -503,20 +506,22 @@ def test_open_moment_is_the_scope_of_a_search_and_its_rankings(page):
         assert not ask_mod.run(page, q, window_id=empty).ids
     ranking = _turn(page, "Most used emote here?", window_id=busy)
     assert ranking["intent"] == "top_emotes" and ranking["scope_n"] == 1
-    assert "No emotes" in ranking["line"]
+    assert ranking["line"] == "Chat used no emotes in this part of the stream."
     assert _turn(page, "What was chat doing?", window_id=busy)["intent"] == "moment_detail"
-    assert "not sure" in _turn(page, "What was chat doing?", window_id=busy)["line"]
+    assert "It’s unclear what chat was doing" in _turn(page, "What was chat doing?", window_id=busy)["line"]
 
 
 def test_repeat_occurrences_have_one_timed_record_per_line(page):
     # Eight lines contain three repetitions each and sixteen have one each.
     a = _turn(page, "How many times did chat say fight?", window_id=f"{NEW}-w050")
-    assert "40 times across 24 lines" in a["line"]
+    assert "40 times across 24 messages" in a["line"]
+    assert "including repeats" in a["basis"]
     assert a["hits"]["total"] == a["total"] == 24 and a["noun"] == "line"
     assert a["hits"]["asked"] == "count"
     assert len(a["hits"]["rows"]) == 20  # the display cap never caps the count
     overlap = _turn(page, "How many times did chat say fight fight?", window_id=f"{NEW}-w050")
     assert "8 matching lines" in overlap["line"] and "times" not in overlap["line"]
+    assert "one match per message" in overlap["basis"]
 
 
 def test_subject_and_time_followups_keep_a_literal_search(page):
@@ -583,4 +588,4 @@ def test_nonsense_does_not_borrow_the_open_moment_or_range(page):
 def test_selected_range_answers_the_reaction_asked_about(page):
     a = _turn(page, "Was chat excited in this part?", stream_id=NEW, span=(0, 6900))
     assert a["intent"] == "count" and a["scope_n"] == 2
-    assert "cheering" in a["line"].lower() and "sure" in a["line"]
+    assert a["line"] == "It’s unclear whether chat was cheering in the 2 Moments."

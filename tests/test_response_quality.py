@@ -61,7 +61,8 @@ def test_broadcast_references_respect_selection_and_channel():
 
     assert resolve("Prior recording highlights?") == "old"
     assert resolve("Go back one stream", selected="old") == "first"
-    assert resolve("Previous broadcast", selected="first") is None
+    # Explicitly unresolved must block tools on the open recording. None would use it.
+    assert resolve("Previous broadcast", selected="first") == ""
     assert resolve("What else from that same VOD?", ["a"]) == "first"
     assert resolve("Stay on that older broadcast", ["a", "c"]) is None
     assert resolve("On that stream?", ["b"]) is None

@@ -179,11 +179,11 @@ def _resolve_scope(
     if channel:
         notes["stream_channel"] = channel
 
-    if refinement in ("subject", "ordinal", "biggest") and not span and last_notes.get("span"):
+    if refinement in ("subject", "ordinal", "biggest", "next") and not span and last_notes.get("span"):
         if last_notes.get("stream_channel") == channel and stream_id in (None, last_notes.get("stream_id")):
             stream_id, span = last_notes.get("stream_id"), tuple(last_notes["span"])
     last_hour = refinement == "last_hour" or (
-        refinement in ("channel", "subject", "ordinal", "biggest") and last_notes.get("last_hour")
+        refinement in ("channel", "subject", "ordinal", "biggest", "next") and last_notes.get("last_hour")
     )
     if moment and refinement != "before" and not last_hour:
         return moment_scope(page, moment, now)
@@ -232,6 +232,8 @@ def submit(
     stream_time: bool = False,
     tagged_emotes: Sequence[str] | None = None,
     span: tuple[float, float] | None = None,
+    show_moment_games: bool = False,
+    game_answers: bool = True,
 ) -> tuple[str, int]:
     """Parse, check, run and store one typed question; returns ``(thread_id, ask_id)``.
 
@@ -239,7 +241,10 @@ def submit(
     names no channel to that one, as if it had named it. A question that names one keeps its own.
 
     ``span`` (seconds into ``stream_id``, which the caller checked) asks about that part of the
-    stream alone, over any time in the question; a follow-up that sends the thread alone keeps it."""
+    stream alone, over any time in the question; a follow-up that sends the thread alone keeps it.
+
+    ``game_answers`` False: the caller may not give game information (answers-only MCP, whose own
+    gate refuses game questions), so "how long was the <game> part" is not read as one."""
     started = time.monotonic()
     if not isinstance(question, str) or len(question) > QUESTION_MAX:
         raise Refused(400, f"Not asked: a question is at most {QUESTION_MAX} characters.")
@@ -319,6 +324,19 @@ def submit(
         text, page.scheme, held, previous=previous, window_id=window_id, stream_time=stream_time,
         previous_game=bool(last_notes.get("game_question")),
     )
+    game_name = None
+    # Game timing ("How long was the <game> part?") is game information: a caller that may not
+    # give it (answers-only MCP, ``game_answers=False``) never has a question read that way.
+    if (game_answers and stream_id and not window_id and not parsed.refused and not tagged_emotes
+            and re.search(r"\bhow (?:long|much|many (?:minutes|hours|seconds))\b", text, re.I)):
+        from . import games
+
+        activity = page.counts(stream_id, now)[1]
+        timing = games.timing_request(text, activity.games or ()) if activity else None
+        if timing and timing[1] and not games.named_channels(text, held):
+            detail, game_name = timing
+            parsed = keywords.Parsed(q_mod.blank() | {"intent": "games", "time": "last_stream"},
+                                     game_question=True, game_detail=detail)
     # a phrase carried from the earlier ask was checked against that ask's question; a new one must
     # appear in this question word for word
     carried = previous.get("phrase") if previous else None
@@ -335,8 +353,17 @@ def submit(
     if parsed.game_question:
         from . import games
 
-        games.resolve_scope(text, held, q["time"], scope)
-        if games.PREVIOUS.search(text) and not scope.get("game_issue"):
+        games.resolve_scope(text, held, q["time"], scope, stream_time=stream_time)
+        if scope.get("game_bounds"):
+            q = q | {"at": None}
+        day = games.RECORDING_DAY.search(text)
+        if day and not scope.get("game_issue") and not (scope.get("moment_id") or scope.get("span")):
+            target = games.recording_on_day(page.streams(now), scope.get("stream_id", ""), day, now)
+            if target:
+                scope["game_named"] = target
+            else:
+                scope["game_issue"] = "day"
+        elif games.PREVIOUS.search(text) and not scope.get("game_issue"):
             older = games.previous_id(page.streams(now), scope.get("stream_id"))
             if older and len(q["channel"]) <= 1:
                 scope["game_previous"] = older
@@ -344,6 +371,14 @@ def submit(
                     scope.pop(key, None)
             else:
                 scope["game_issue"] = "previous"
+        elif (scope.get("stream_id") and q["time"] == "last_stream" and games.NAMED_OTHER.search(text)
+              and not any(scope.get(k) for k in ("game_issue", "moment_id", "span"))):
+            on_channel = [s for s in page.streams(now) if s.channel == scope.get("stream_channel")]
+            target = games.named_stream(page, text, scope["stream_id"], on_channel)
+            if target:
+                scope["game_named"] = target
+            elif target == "":
+                scope["game_issue"] = "named"
     if scope.get("stream_channel") in held.channels and not q["channel"]:
         q = q | {"channel": [scope["stream_channel"]]}
     wid = scope.get("moment_id")
@@ -382,21 +417,51 @@ def submit(
             notes["default_reading"] = True
         if parsed.viewers:
             notes["viewers"] = True
+        if q["intent"] == "moment_detail" and re.search(
+            r"\b(?:how many|number of) (?:different |distinct |unique )?(?:people|ppl|chatters)\b", text, re.I
+        ):
+            notes["joining_count"] = True
         notes.update(scope)
+        if q["intent"] == "explain_answer" and re.search(
+            r"\b(?:how sure|how confident|uncertain|not sure|unsure|low confidence|least confident)\b", text, re.I
+        ):
+            notes["asks_uncertainty"] = True
         if parsed.unobservable:
-            notes["unobservable"] = True
+            notes["unobservable"] = parsed.unobservable
+        if parsed.clip_pick:
+            notes["clip_pick"] = True
         if q["intent"] in q_mod.TEXT_INTENTS and (
             parsed.this_recording or (parsed.refinement in ("subject", "ordinal") and last_notes.get("this_recording"))
         ):
             notes["this_recording"] = True
         kept_list = q["follow_up"] == "refine" and q["intent"] == "find_moments"
+        # Carry a list cursor only within its original selection. A filter
+        # change, new stream or picked part must start at the first match.
+        if (parsed.refinement == "next" and not agent_mode and q["intent"] in ("find_moments", "top_moments")
+                and all(notes.get(k) == last_notes.get(k) for k in ("stream_id", "span", "moment_id"))):
+            notes["result_offset"] = last_notes.get("result_offset", 0) + len(previous_ids)
         if parsed.catch_up or (kept_list and last_notes.get("catch_up")):
             notes["catch_up"] = True
+        # Only the page opts into showing game titles beside Moments. Other consumers,
+        # including answers-only MCP, keep their existing response contract.
+        if show_moment_games and q["intent"] in ("find_moments", "top_moments") and (
+            parsed.games_by_moment or (q["follow_up"] == "refine" and last_notes.get("games_by_moment"))
+        ):
+            notes["games_by_moment"] = True
         if parsed.game_question:
             notes["game_question"] = True
+            if game_name:
+                notes["game_name"] = game_name
             detail = last_notes.get("game_detail") if parsed.refinement else parsed.game_detail
+            if detail == "anchor" and not notes.get("moment_id"):
+                detail = None
+            if (not detail and notes.get("moment_id") and re.search(r"\b(?:game|category|title)\b", text, re.I)
+                    and not re.search(r"\b(?:games|categories|titles)\b", text, re.I)):
+                detail = "anchor"
             if detail:
                 notes["game_detail"] = detail
+            if detail == "listed":
+                notes["game_lookup"] = last_notes.get("game_lookup") if parsed.refinement else games.listed_name(text)
             if detail == "point":
                 notes["game_edge"] = last_notes.get("game_edge") if parsed.refinement else games.edge(text)
         if clean_emotes:
@@ -419,12 +484,16 @@ def submit(
         # stream (with its games), so it may answer about the one open; never across streams.
         local_games = q["intent"] == "games" and (
             not agent_mode or q["time"] != "last_stream"
-            or any(notes.get(k) for k in ("game_issue", "game_previous", "game_latest", "game_pair"))
+            or any(notes.get(k) for k in ("game_issue", "game_named", "game_previous", "game_latest", "game_pair", "game_bounds"))
+            or notes.get("game_name") or notes.get("game_detail") in (
+                "coverage", "unlisted", "duration", "switch_times", "switch_count", "game_count", "timeline", "anchor", "listed",
+            )
         )
         deterministic = (
-            local_games or notes.get("no_earlier") or notes.get("unobservable")
+            local_games or q_mod.compared_labels(q) or notes.get("games_by_moment") or notes.get("no_earlier") or notes.get("unobservable")
             or (q["intent"] == "first_mention" and q.get("sort") == q_mod.COUNT_MENTIONS)
             or q["reason"] == "make_clip"
+            or (not agent_mode and (parsed.clip_pick or "result_offset" in notes))
             # the agent reads the viewer clips stored with a stream; the word search doesn't
             or (q["reason"] == "clip_activity" and not agent_mode)
             or (notes.get("moment_id") and q["intent"] in (*q_mod.TEXT_INTENTS, "top_emotes"))
@@ -482,10 +551,12 @@ def edit(page: Any, ask_id: int, toks: list[str], *, drop: str | None = None, ad
             if key in before:
                 notes[key] = before[key]
     keep = ("catch_up",) if q["intent"] == "find_moments" else ()
+    if q["intent"] in ("find_moments", "top_moments"):
+        keep += ("games_by_moment",)
     if q["intent"] == "games":
-        keep = ("game_question", "game_detail", "game_edge")
+        keep = ("game_question", "game_detail", "game_edge", "game_lookup", "game_name")
         if q["channel"] == stored["query"]["channel"] and q["time"] == stored["query"]["time"]:
-            keep += ("game_previous", "game_latest", "game_pair", "game_issue")
+            keep += ("game_named", "game_previous", "game_latest", "game_pair", "game_issue", "game_bounds")
     for key in keep:
         if before.get(key):
             notes[key] = before[key]
@@ -498,7 +569,7 @@ def edit(page: Any, ask_id: int, toks: list[str], *, drop: str | None = None, ad
     refused = q["intent"] == "cant_answer" and q["reason"] in REFUSALS
     if not refused:
         notes["ms"] = {"words": words_ms, "run": round(answer.seconds * 1000)}
-        if q["intent"] != "games":
+        if q["intent"] != "games" and not notes.get("games_by_moment") and not q_mod.compared_labels(q):
             model.after_edit(page, notes, answer)  # edited chips skip step 1
     ids = [] if refused else answer.ids
     new_id = _store(

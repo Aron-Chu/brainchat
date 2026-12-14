@@ -227,16 +227,15 @@ def test_caption_input_never_holds_the_question():
     assert "F2 = 31 posters joining" in user
 
 
-def test_narrator_prefixes_not_sure():
+def test_narrator_puts_uncertainty_after_the_finding():
     fake = FakeOllama(caption=lambda body: "Chat was laughing at {F1}.")
     got = fake.narrator().summarize(
         chips_in_words="at: 21:14", facts=FACTS, not_sure={"tone": ["unclear"], "aimed_at": []}, cause_note=None,
         evidence=[],
     )  # fmt: skip
-    assert got == ("BrainChat isn't sure about the tone. BrainChat isn't sure about who chat aimed at."
-                   " Chat was laughing at 21:14:07.")  # fmt: skip
+    assert got == "Chat was laughing at 21:14:07, but it’s hard to tell the tone and what chat reacted to."
     _, user = caption_body(fake)
-    assert "Not sure: the tone (unclear); who chat aimed at" in user
+    assert "Not sure: the tone (unclear); what chat reacted to" in user
 
 
 def test_cause_line_added_by_server():
@@ -244,7 +243,7 @@ def test_cause_line_added_by_server():
     n = fake.narrator()
     got = n.summarize(chips_in_words="at: 21:14", facts=FACTS, not_sure={}, cause_note=None, evidence=[],
                       asks_cause=True)  # fmt: skip
-    assert got == "Chat was shocked at 21:14:07. " + narrator.ON_STREAM_CAUSE
+    assert got == "Chat was shocked at 21:14:07, but chat doesn’t show why."
     noted = n.summarize(chips_in_words="at: 21:14", facts=FACTS, not_sure={}, cause_note="raid came in",
                         evidence=[], asks_cause=True)  # fmt: skip
     assert noted == "Chat was shocked at 21:14:07."
@@ -260,6 +259,22 @@ def test_caption_fills_slots_cites_and_strips_names():
     assert narrator.finish("Hi @someone there.", facts={}, not_sure={}, cause_note=None, asks_cause=False) == (
         "Hi there."
     )
+
+
+def test_caption_prompt_asks_for_what_the_checks_pass_and_leaves_caveats_to_finish():
+    system = narrator.CAPTION_SYSTEM
+    assert "Never guess an answer listed as not sure" in system
+    # voice.md's "Write stream times like 1:40:00" is for other answers; the check refuses a written time
+    assert "a caption writes no digits, numbers, times or channel names itself" in system
+    assert narrator.check_caption("Chat seemed to cheer at 1:40:00.", facts=FACTS, cause_note=None) == "digits"
+    assert narrator.check_caption("Chat seemed to cheer at {F1}.", facts=FACTS, cause_note=None) is None
+    # finish() adds the not-sure and missing-cause clauses, so the caption is told to leave them out
+    assert "leave out what is not sure and any missing cause: BrainChat adds those itself" in system
+    got = narrator.finish("Chat seemed to cheer at {F1}.", facts=FACTS, not_sure={"tone": []}, cause_note=None,
+                          asks_cause=True)  # fmt: skip
+    assert got == "Chat seemed to cheer at 21:14:07, but the tone is unclear and chat doesn’t show why."
+    # the caption input never holds the question, so no rule may depend on what was asked
+    assert "only if requested" not in system and "will add missing causes" not in system
 
 
 @pytest.mark.parametrize(
@@ -418,3 +433,14 @@ def test_read_system_clarifies_time_question_vs_on_stream(world):
     assert "moment_detail with at" in system
     assert "what happened at 1:42:00?" in system
     assert "cant_answer with reason on_stream" in system
+
+
+@pytest.mark.parametrize("bad", [
+    "Chat was busy with {F2} chatters.",
+    "Chat sent {F3} messages at {F1}.",
+    "There were {F5} Moments here.",
+])
+def test_slot_already_carries_its_unit(bad):
+    facts = {"F1": "8:12", "F2": "4 chatters", "F3": "5 messages", "F5": "3 Moments"}
+    assert narrator.check_caption(bad, facts=facts, cause_note=None) == "repeated_unit"
+    assert narrator.check_caption("At {F1}, {F2} sent {F3}.", facts=facts, cause_note=None) is None

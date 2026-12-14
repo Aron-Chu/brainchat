@@ -1,6 +1,6 @@
 {
-  "lab_branch": "claude/astra-lab-integration-20261212",
-  "lab_commit": "a13215fcc662513d109a07ded93404e56efd45a8",
+  "lab_branch": "claude/lab-voice-integration-20261213",
+  "lab_commit": "9f8c882f74e63c413d1fe882f3668e18704a7b64",
   "lab_dirty": false,
   "base": "/studio/"
 }

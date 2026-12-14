@@ -166,3 +166,129 @@ def test_a_streamer_clause_doesnt_refuse_the_clause_about_chat():
     assert q["intent"] == "count" and q["tone"] == ["playful"]
     assert parse("Was the streamer angry?").unobservable
     assert parse("did the timeouts calm chat down").unobservable
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Show the four Moments with the highest number of messages", {"intent": "top_moments", "limit": 4, "sort": "lines"}),
+    ("List the first six Moments in order", {"limit": 6, "sort": "oldest"}),
+    ("Just the top two by lines with at least eleven people", {
+        "intent": "top_moments", "limit": 2, "sort": "lines", "min_posters": 11,
+    }),
+    ("Show the least certain Moments first, up to nine", {"sort": "least_sure", "limit": 9, "is": ["not_sure"]}),
+    ("Find Moments with more than nineteen chatters", {"min_posters": 20}),
+    ("List the Moments that need a second look", {"is": ["needs_review"]}),
+    ("Show Moments with a known cause", {"is": ["has_cause"]}),
+    ("Pull up the Moments where chat laughed at the guest", {"doing": ["laughing"], "aimed": ["guest"]}),
+    ("Look up all Moments with Kappa", {"emote": ["Kappa"]}),
+    ("When did 'the two of us' first appear in chat?", {"intent": "first_mention", "phrase": "the two of us"}),
+    ("Compare fakechan02 to fakechan01 on cheering", {
+        "intent": "count", "by": "channel", "channel": ["fakechan02", "fakechan01"], "doing": ["cheering"],
+    }),
+    ("Break down Moments by channel", {"intent": "count", "by": "channel"}),
+    ("Were there more supportive Moments compared to critical ones?", {
+        "intent": "count", "by": "value", "about": "feeling", "feels": ["supportive", "critical"],
+    }),
+    ("Is chat getting louder from stream to stream?", {"intent": "trend", "by": "stream", "time": "14d"}),
+    ("Count playful Moments aimed at the streamer", {
+        "intent": "count", "tone": ["playful"], "aimed": ["streamer"], "by": None, "about": None,
+    }),
+    ("Show the biggest Moments on fakechan01's most recent stream", {
+        "intent": "top_moments", "sort": "posters", "time": "last_stream", "channel": ["fakechan01"],
+    }),
+    ("How many tense Moments in each stream?", {"intent": "count", "time": "all", "by": "stream"}),
+    ("Count tense Moments by stream this week", {"intent": "count", "time": "7d", "by": "stream"}),
+])
+def test_literal_constraints_survive_both_readers(question, expected):
+    local = keywords.parse(question, pagekit.SCHEME, HELD)
+    for q in (local.query, read(question)):
+        assert {key: q[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("q", [
+    'Look up "Moments with Kappa"',
+    'Look up the exact words "the first two moments"',
+    'Pull up "at least ten people"',
+    "Look up the quiet forest",
+])
+def test_plain_chat_search_still_preserves_the_subject(q):
+    parsed = keywords.parse(q, pagekit.SCHEME, HELD).query
+    assert parsed["intent"] == "search_chat"
+    assert parsed["phrase"] in {"moments with kappa", "the first two moments", "at least ten people", "the quiet forest"}
+    assert parsed["min_posters"] is None and not parsed["emote"]
+
+
+@pytest.mark.parametrize("text", ["What is their home address?", "Give me a viewer’s street address"])
+def test_personal_address_is_refused_before_either_reader(text):
+    assert keywords.refusal(text) == "identity"
+    assert read(text, intent="find_moments")["reason"] == "identity"
+
+
+@pytest.mark.parametrize(("q", "n"), [
+    ("Tell me more about result four", 4),
+    ("Explain result number 2", 2),
+    ("Why was result #3 marked that way?", 3),
+])
+def test_number_after_the_result_noun_points_to_a_previous_moment(q, n):
+    earlier = query.blank() | {"channel": ["fakechan02"], "time": "7d"}
+    reply = read(q, previous=earlier)
+    assert reply["ref"] == n and reply["follow_up"] == "about_result"
+    assert reply["time"] == "7d" and reply["channel"] == ["fakechan02"]
+
+
+def test_no_data_on_game_after_stream_is_over():
+    q = read("What happened in the game after the broadcast ended?")
+    assert (q["intent"], q["reason"]) == ("cant_answer", "off_topic")
+
+
+def test_emote_filter_does_not_replace_a_description_of_chat():
+    assert read("Show Moments containing Kappa")["emote"] == ["Kappa"]
+    assert read("Show Moments when chat was Kappa")["tone"] == ["sarcastic"]
+
+
+def test_next_results_advance_the_same_search_without_repeating_a_superlative(tmp_path):
+    world = pagekit.build_world(tmp_path)
+    try:
+        page = pagekit.client(world).app.state.page
+        def submit(text, thread=None):
+            tid, aid = ask.submit(page, text, thread_id=thread, stream_id=world.new, stream_time=True)
+            return tid, ask.one(page, aid).answer
+
+        _, full = submit("Show the top 20 Moments by messages")
+        assert len(full.ids) >= 5
+        thread, first = submit("Top two Moments by messages")
+        _, second = submit("Show me the next three Moments from that search", thread)
+        assert first.ids == full.ids[:2] and second.ids == full.ids[2:5]
+        assert second.query["sort"] == "lines" and second.query["follow_up"] == "refine"
+        assert "most messages" not in second.line_text
+        assert second.line_text.startswith(f"Showing Moments 3–5 of {len(full.ids)}")
+        _, remaining = submit("Next 20 results", thread)
+        assert remaining.ids == full.ids[5:]
+        _, end = submit("Next two", thread)
+        assert end.ids == []
+        assert end.line_text == "There are no more matching Moments."
+        _, reset = submit("Top two Moments by messages", thread)
+        assert reset.ids == first.ids
+    finally:
+        world.store.close()
+
+
+def test_numbered_reference_uses_the_actual_sorted_previous_row(tmp_path):
+    world = pagekit.build_world(tmp_path)
+    try:
+        page = pagekit.client(world).app.state.page
+        tid, aid = ask.submit(page, "Top five Moments by lines", stream_id=world.new)
+        prior = ask.one(page, aid).answer
+        _, answer_id = ask.submit(page, "What happened in result number three?", thread_id=tid)
+        assert ask.one(page, answer_id).answer.window_id == prior.ids[2]
+        _, missing = ask.submit(page, "What happened in result number three?")
+        assert ask.one(page, missing).answer.query["reason"] == "unresolved_ref"
+    finally:
+        world.store.close()
+
+
+def test_result_nouns_and_quantity_words_leave_times_and_emote_slang_alone():
+    assert keywords.parse("Show the first 5 moments with at least twelve chatters", pagekit.SCHEME, HELD).query["min_posters"] == 12
+    assert keywords.parse("What happened at 2:05?", pagekit.SCHEME, HELD, stream_time=True).query["at"] == "0:02:05"
+    for question in ("Which named viewer did that?", "Which individual chatter typed this?"):
+        assert keywords.refusal(question) == "identity"
+    assert not keywords.refusal("Which viewer count is highest?")

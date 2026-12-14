@@ -103,6 +103,7 @@ _ABOUT_STREAMER = re.compile(
 )
 NO_LINES = "BrainChat doesn't share chat lines here, but brainchat_find can locate a phrase you supply."
 NOT_CHAT = "BrainChat reads chat, not the stream, so it can't say what the streamer did."
+GAMES_STUDIO_ONLY = "Game information is only available in Studio."
 TEXT_ONE_STREAM = (
     "BrainChat looks for what chat said in a channel's whole kept chat or its newest stream, not in an"
     " older stream or part of one; ask again without stream_id and the range."
@@ -400,6 +401,18 @@ def _read(
 # --- the two tools -----------------------------------------------------------------------------------
 
 
+def _game_timing(page: app_mod.Page, found: Any, question: str) -> bool:
+    """How long a game was played ("How long was the Elden Ring part?") is game information too, but
+    ``games.is_game_question`` can't see it without the titles Twitch listed. Check against those: the
+    stream asked about, or every kept stream when none was named."""
+    from chatbrain.ask import games
+
+    now = page.now()
+    ids = [found.stream_id] if found is not None else [s.stream_id for s in page.streams(now)]
+    segments = [g for sid in ids if (act := page.activity(sid, now)) is not None for g in act.games or ()]
+    return games.timing_request(question, segments) is not None
+
+
 def ask(env: Env, args: AskArgs) -> dict[str, Any]:
     from chatbrain import ask as ask_mod
     from chatbrain.ask import games, keywords
@@ -407,11 +420,13 @@ def ask(env: Env, args: AskArgs) -> dict[str, Any]:
     if _WANTS_LINES.search(args.question) or keywords.asks_for_chat_words(args.question):
         return _refusal("chat_lines_not_shared", NO_LINES)
     if games.is_game_question(args.question):
-        return _refusal("not_chat", "Game information is only available in Studio.")
+        return _refusal("not_chat", GAMES_STUDIO_ONLY)
     if _ABOUT_STREAMER.search(args.question):
         return _refusal("not_chat", NOT_CHAT)
     page = page_of(env)
     found = _stream(page, args.stream_id)
+    if _game_timing(page, found, args.question):
+        return _refusal("not_chat", GAMES_STUDIO_ONLY)
     span: tuple[float, float] | None = None
     if (args.from_s is None) != (args.to_s is None):
         raise ToolFailed("range_needs_both_ends")
@@ -433,7 +448,7 @@ def ask(env: Env, args: AskArgs) -> dict[str, Any]:
         try:
             thread_id, ask_id = ask_mod.submit(
                 page, args.question, channel=found.channel if found else None,
-                stream_id=found.stream_id if found else None, stream_time=True, span=span,
+                stream_id=found.stream_id if found else None, stream_time=True, span=span, game_answers=False,
             )  # fmt: skip
         except app_mod.Refused:
             raise ToolFailed("not_asked") from None

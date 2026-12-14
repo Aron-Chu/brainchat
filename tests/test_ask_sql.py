@@ -135,7 +135,7 @@ def test_each_intent_on_fake_data(world):
     assert len(emote.ids) <= 3 and emote.ids[0] == "fake3-w0018"  # most uses first
 
     cant = ask.run(page, q(intent="cant_answer", reason="on_stream", asks_cause=True))
-    assert cant.line_text.startswith("Chat alone can't show what happened on stream")
+    assert cant.line_text == "Chat doesn't show what caused the reaction."
     assert cant.ids  # the closest Moments
     assert t  # the truth labels were written
 
@@ -149,8 +149,9 @@ def test_not_sure_never_matches_a_value(world):
     found = ask.run(page, q(intent="find_moments", doing=["laughing"]))
     assert found.ids == [over]
     assert found.maybe >= 1  # w0018 and every other unanswered Moment are counted apart
-    assert found.more == f"+{found.maybe} more where BrainChat isn't sure."
-    assert found.line_text.endswith(found.more)
+    noun = "Moment" if found.maybe == 1 else "Moments"
+    assert found.more == f"{found.maybe} more {noun} might match"
+    assert found.line_text.endswith(f"; {found.maybe} more {noun} might match.")
     assert under not in found.ids
     # The owner's own "not sure" wins over a model that is sure, and still never matches
     pagekit.label(page.store, over, {}, {"doing": ["conflicting"]}, at=5)
@@ -180,7 +181,7 @@ def test_phrase_reaches_only_windows_with_text(world):
     hit = ask.run(page, asked)
     assert hit.ids
     chip = next(c for c in hit.chips if c.token.startswith("phrase:"))
-    assert "text" in chip.text  # says it only reaches windows whose text still exists
+    assert "available chat only" in chip.text  # says it only reaches windows whose text still exists
     last = max(world.windows[i].text_expires_at for i in hit.ids)
     t["now"] = last - timedelta(seconds=1)
     assert ask.run(page, asked).ids
@@ -230,7 +231,7 @@ def test_count_sides_show_their_not_sure(world):
     a = ask.run(page, q(intent="count", doing=["laughing"], by="stream", time="all"))
     rows = next(b for b in a.blocks if b["kind"] == "count")["rows"]
     assert [r["maybe"] for r in rows] == [0, 1]  # w0021 (last stream) has no label and no model
-    assert "1 not sure" in a.line_text
+    assert "1 uncertain" in a.line_text
     period = ask.run(page, q(intent="count", doing=["laughing"], by="period"))
     rows = next(b for b in period.blocks if b["kind"] == "count")["rows"]
     assert rows[0]["label"] == "last stream" and rows[0]["maybe"] == 1
@@ -240,9 +241,9 @@ def test_trend_says_how_much_history_it_covers(world):
     pagekit.truth_labels(world)
     page = page_of(world)
     two = ask.run(page, q(intent="trend", doing=["laughing"], time="all", by="stream"))
-    assert "Covers 2 streams." in two.line_text
+    assert "latest stream, with 2 of 7 compared with 3 of 5 on the previous stream" in two.line_text
     one = ask.run(page, q(intent="trend", doing=["laughing"], time="last_stream", by="stream"))  # run, not check
-    assert one.line_text.startswith("Not enough history: only 1 stream in reach.")
+    assert one.line_text.startswith("Only one stream is available, with 2 of 7 Moments matching.")
 
 
 def test_explain_without_a_moment_reads_the_model_report(world):
@@ -274,16 +275,18 @@ def test_moment_detail_has_every_answer_evidence_and_cause(world):
     b = next(b for b in a.blocks if b["kind"] == "moment")
     assert b["questions"] == list(page.questions)
     assert b["m"].lines  # chat lines (and evidence, with a model) are filled while text exists
-    assert "Cause unknown · no cause note." in a.line_text
+    assert "why" not in a.line_text
+    why = ask.run(page, q(intent="moment_detail", asks_cause=True, at=local_hm(world, "fake3-w0018")))
+    assert why.line_text.endswith(", but the cause is unclear.")
     pagekit.label(page.store, "fake3-w0018", {}, cause_note="raid came in", cause_source="clip", at=9)
-    noted = ask.run(page, q(intent="moment_detail", at=local_hm(world, "fake3-w0018")))
-    assert "Cause note: raid came in." in noted.line_text
+    noted = ask.run(page, q(intent="moment_detail", asks_cause=True, at=local_hm(world, "fake3-w0018")))
+    assert "(your note says “raid came in”)." in noted.line_text
 
 
 def test_no_match_offers_to_drop_the_narrowest_filter(world):
     pagekit.truth_labels(world)
     a = ask.run(page_of(world), q(intent="find_moments", doing=["laughing"], aimed=["tech_problem"], time="all"))
-    assert a.ids == [] and a.line_text.startswith("0 Moments match.")
+    assert a.ids == [] and a.line_text.startswith("No Moments matched")
     label, toks = a.follow_ups[0]
     assert label == "without aimed at: tech problem"
     assert "aimed:tech_problem" not in toks and "doing:laughing" in toks
@@ -294,7 +297,7 @@ def test_all_unsure_count_reads_naturally_and_end_of_stream_picks_last_moment(wo
     page = page_of(world)
     a = ask.run(page, q(intent="count", about="doing", by="value"))
     assert "nothing sure" not in a.line_text
-    assert a.line_text == f"BrainChat isn't sure what chat was doing in any of the {len(world.new_moments)} Moments."
+    assert a.line_text == f"It’s unclear what chat was doing in any of the {len(world.new_moments)} Moments."
 
     end_ans = ask.run(page, q(intent="moment_detail", sort="newest", time="last_stream"))
     assert end_ans.ids == [world.new_moments[-1]]
@@ -320,8 +323,8 @@ def test_top_emotes_ranks_stored_window_counts_and_handles_filters_and_empty(wor
 
     ans = ask.run(page, q(intent="top_emotes", time="last_stream"))
     assert ans.noun == "window"
-    assert "Most used emote across " in ans.line_text
-    assert "stored window" in ans.line_text
+    assert ans.line_text.startswith("KEKW led with 38 uses")
+    assert "window" not in ans.line_text
     bars = next(b for b in ans.blocks if b["kind"] == "bars")["rows"]
     assert bars and all("window_id" not in r for r in bars)
     assert [r["k"] for r in bars] == sorted((r["k"] for r in bars), reverse=True)
@@ -358,6 +361,37 @@ def test_top_emotes_ranks_stored_window_counts_and_handles_filters_and_empty(wor
             empty_store, pagekit.SCHEME, tmp_path / "models", imported_dir=tmp_path / "imp", hourly=False
         )
         empty_ans = ask.run(empty_app.state.page, q(intent="top_emotes"))
-        assert empty_ans.line_text == "No windows in reach."
+        assert empty_ans.line_text == "There’s no chat to check here."
     finally:
         empty_store.close()
+
+
+@pytest.mark.parametrize("question,key,values", [
+    ("Did chat cheer more than they complained?", "doing", ["cheering", "complaining"]),
+    ("What was more common, questions or advice?", "doing", ["asking", "advising"]),
+    ("Did they laugh or cheer more?", "doing", ["laughing", "cheering"]),
+    ("Was chat more supportive than critical?", "feels", ["supportive", "critical"]),
+    ("Was chat more often hostile or playful?", "tone", ["hostile", "playful"]),
+])
+def test_two_reactions_counted_separately_in_the_same_selection(world, question, key, values):
+    pagekit.truth_labels(world)
+    page = page_of(world)
+    _, aid = ask.submit(page, question, stream_time=True, stream_id=world.new)
+    x = ask.one(page, aid)
+    assert x.pending is None and x.answer.query["by"] == "value"
+    rows = x.answer.blocks[0]["rows"]
+    assert len(rows) == 2
+    expected = [ask.run(page, q(intent="count", **{key: [v]}), notes={"stream_id": world.new}).total for v in values]
+    assert [r["k"] for r in rows] == expected
+    if sum(expected):
+        assert all((f"in {n} " if n else "in none") in x.answer.line_text for n in expected)
+        assert " or " not in x.answer.line_text
+    else:
+        assert "No Moments clearly showed either reaction" in x.answer.line_text
+
+
+def test_no_labels_dont_mean_neither_reaction_happened(world):
+    page = page_of(world)
+    _, aid = ask.submit(page, "Did they laugh or cheer more?", stream_id=world.new)
+    a = ask.one(page, aid).answer
+    assert "unclear" in a.line_text and "0 Moments" not in a.line_text

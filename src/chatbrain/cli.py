@@ -382,15 +382,15 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     p.add_argument(
         "--report", action="store_true",
-        help="with --mode agent, write a local HTML+JSON scorecard under <data>/evals/",
+        help="write a JSON scorecard under <data>/evals/ (agent also writes HTML)",
     )  # fmt: skip
     p.add_argument(
         "--report-out", type=Path, default=None, metavar="PATH",
-        help="with --mode agent, write the HTML+JSON scorecard to PATH (inside the data folder with --stream)",
+        help="write a JSON scorecard to PATH (agent also writes HTML, inside the data folder with --stream)",
     )  # fmt: skip
     p.add_argument(
         "--trials", type=_positive_int, default=1, metavar="N",
-        help="with --mode agent, ask every prompt N times (1-10) and show which pass only sometimes",
+        help="ask every prompt N times (1-10)",
     )  # fmt: skip
     p.set_defaults(command=_ask_eval)
 
@@ -2514,7 +2514,8 @@ def _run_ask_eval(
         if data is None:
             print("ask-eval: --report needs a data folder (or pass --report-out PATH)")
             return 1
-        report_path = data / "evals" / f"agent-eval-{now:%Y%m%d-%H%M%S}.html"
+        suffix = "html" if mode == "agent" else "json"
+        report_path = data / "evals" / f"{mode}-eval-{now:%Y%m%d-%H%M%S}.{suffix}"
 
     def _invoke(nr: object) -> int:
         if mode == "agent":
@@ -2536,7 +2537,10 @@ def _run_ask_eval(
                 trials=getattr(args, "trials", 1),
             )
         questions = args.questions if args.questions is not None else ASK_QUESTIONS
-        return evaluate.run(nr, scheme_module.load(), questions, now, print, limit=args.limit)
+        return evaluate.run(
+            nr, scheme_module.load(), questions, now, print, limit=args.limit, report_path=report_path,
+            trials=getattr(args, "trials", 1),
+        )
 
     entry = _hosted(args)
     if entry is not None:
@@ -2561,10 +2565,10 @@ def _ask_eval(store: Store, data: Path, now: datetime, args: argparse.Namespace)
     return _run_ask_eval(now, args, store=store, data=data)
 
 
-def _fmt_health_row(item: gateway.RankedModel) -> str:
+def _fmt_health_row(item: gateway.RankedModel, label: str | None = None) -> str:
     h = item.health
     p = item.pricing
-    state = item.state if item.runnable else f"{item.state}:{item.reason}"
+    state = label or (item.state if item.runnable else f"{item.state}:{item.reason}")
     price_part = ""
     if p is not None:
         cch_1k = p.est_usd_per_1k_asks(cached=True)
@@ -2671,11 +2675,21 @@ def _gateway_models(now: datetime, args: argparse.Namespace) -> int:
     src_parts.append("24h-metrics" if health_ok else "no-metrics")
     print(f"{name} ({', '.join(src_parts)}): {len(runnable)} recent runnable, {len(excluded)} excluded")
     shown = ranked if args.all else runnable
+    # On ModelGateway each use has its own first model (below), so no row is "selected" for all of them.
+    own_orders = entry == gateway.MODELGATEWAY
     if not shown:
         print("  (no runnable recent models found)")
     else:
         for item in shown:
-            print(_fmt_health_row(item))
+            print(_fmt_health_row(item, "runnable" if own_orders and item.state in ("selected", "fallback") else None))
+    if runnable and own_orders:
+        print("  Each use starts with its first model, then tries the next (cold start):")
+        for use, order in (
+            ("Ask agent", gateway.ask_order(ranked, "agent")),
+            ("Ask classic", gateway.ask_order(ranked, "classic")),
+            ("suggest/watch", [r.model_id for r in runnable]),
+        ):
+            print(f"    {use:<13}  " + " -> ".join(order))
     if not args.probe:
         return 0
     if not api_key:

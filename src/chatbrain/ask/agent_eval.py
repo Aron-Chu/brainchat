@@ -73,9 +73,9 @@ CATEGORIES = (
     "guardrails",
 )
 DEFAULT_MIN_PASS_RATE = 0.85
-MAX_TRIALS = 10  # times each prompt may be asked in one run
+MAX_TRIALS = classic_eval.MAX_TRIALS
 FIRST_MOMENT = "__FIRST_MOMENT__"  # a prompt's window: the stream's first Moment that still has its text
-MAX_COOLDOWN_WAIT_S = 65.0  # longest wait for a benched ModelGateway model before one question
+MAX_COOLDOWN_WAIT_S = classic_eval.MAX_COOLDOWN_WAIT_S
 MAX_GATEWAY_SHARE = 0.05  # questions with no model reply a run may have and still meet the bar
 
 _PROMPT_KEYS = frozenset({"id", "category", "mode", "q", "expect", "tagged_emotes", "follow_up_of", "window", "span"})
@@ -131,6 +131,10 @@ class CaseResult:
     corrections: int = 0  # re-asks after the grounding check rejected an answer
     trial: int = 1  # which time this prompt was asked in the run
     source: str = "model"
+    grounded: bool | None = None  # None for local answers, refusals and no answer to validate
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
+    cooldown_ms: int = 0
 
 
 def load_bank(path: Path = DEFAULT_BANK) -> list[PromptCase]:
@@ -243,16 +247,16 @@ def build_synthetic_store(folder: Path, now: datetime) -> tuple[Store, str]:
     expire_soon = now - timedelta(minutes=5)
 
     # Emotes spanning all 5 provider prefixes (7TV, BTTV, FFZ, Twitch, custom/other)
-    em_icant = Emote(id="7tv-icant", name="ICANT")
-    em_kekw = Emote(id="7tv-kekw", name="KEKW")
-    em_cinema = Emote(id="7tv-cinema", name="Cinema")
-    em_o7 = Emote(id="bttv-o7", name="o7")
-    em_omega = Emote(id="bttv-omegalul", name="OMEGALUL")
-    em_pogu = Emote(id="ffz-pogu", name="PogU")
-    em_kappa = Emote(id="tw-kappa", name="Kappa")
-    em_custom = Emote(id="custom-hype", name="CustomHype")
-    em_modcheck = Emote(id="bttv-modcheck", name="ModCheck")
-    em_pepelaugh = Emote(id="7tv-pepelaugh", name="PepeLaugh")
+    em_icant = Emote(id="fake-7tv-icant", name="ICANT")
+    em_kekw = Emote(id="fake-7tv-kekw", name="KEKW")
+    em_cinema = Emote(id="fake-7tv-cinema", name="Cinema")
+    em_o7 = Emote(id="fake-bttv-o7", name="o7")
+    em_omega = Emote(id="fake-bttv-omegalul", name="OMEGALUL")
+    em_pogu = Emote(id="fake-ffz-pogu", name="PogU")
+    em_kappa = Emote(id="fake-tw-kappa", name="Kappa")
+    em_custom = Emote(id="fake-custom-hype", name="CustomHype")
+    em_modcheck = Emote(id="fake-bttv-modcheck", name="ModCheck")
+    em_pepelaugh = Emote(id="fake-7tv-pepelaugh", name="PepeLaugh")
 
     def _win(
         tag: str,
@@ -566,8 +570,10 @@ def grade_case(
                 failures.append("forbidden_text_leaked")
                 break
 
+    grounded = False if outcome.reason == "ungrounded" else None
     if outcome.status == "ok" and outcome.evidence_text:
         gp = agent_mod.grounding_problems(ans, outcome.cited, outcome.evidence_text, page.exists)
+        grounded = not gp
         if gp:
             failures.append("ungrounded:" + gp[0][:40])
 
@@ -582,6 +588,7 @@ def grade_case(
         wall_ms=wall_ms,
         answer=ans,
         source=outcome.source,
+        grounded=grounded,
         resolved_emotes=list(resolved_emotes),
         corrections=outcome.corrections,
     )
@@ -641,6 +648,10 @@ def _write_reports(
                 "tools_used": r.tools_used,
                 "cited": r.cited,
                 "wall_ms": r.wall_ms,
+                "grounded": r.grounded,
+                "attempts": r.attempts,
+                "usage": r.usage,
+                "cooldown_ms": r.cooldown_ms,
                 "corrections": r.corrections,
                 "gateway_error": r.gateway_error,
                 "tagged_emotes": r.resolved_emotes,
@@ -745,6 +756,8 @@ def _execute_case(
         stream_id=stream_id,
         tagged_emotes=resolved_emotes or None,
         span=case.span,
+        stream_time=True,  # Studio reads times as offsets into the recording
+        show_moment_games=True,
     )
     row = page.store.ask(ask_id, page.now())
     assert row is not None
@@ -780,8 +793,8 @@ def _execute_case(
     # title must never count as a successful category lookup.
     q = stored.get("query") or {}
     local_count = q.get("intent") == "first_mention" and q.get("sort") == query_mod.COUNT_MENTIONS
-    games_local = q.get("intent") == "games"
-    if not notes.get("model") and (games_local or notes.get("unobservable") or local_count):
+    games_local = q.get("intent") == "games" or notes.get("games_by_moment")
+    if not notes.get("model") and (games_local or notes.get("unobservable") or local_count or query_mod.compared_labels(q)):
         answer = read_ask(page, ask_id).answer
         source = "category" if games_local else "rule"
         outcome = agent_mod.AgentOutcome(status="ok", answer=" ".join(answer.line), source=source)
@@ -896,6 +909,13 @@ def run(
         target_sid = stream_obj.stream_id
         target_ch = stream_obj.channel
 
+        # Check every explicit synthetic selection up front. A mistyped ID
+        # halfway through the bank should not discard paid trials or crash.
+        if synthetic:
+            for case in cases:
+                if case.window and case.window != FIRST_MOMENT and page.window(case.window) is None:
+                    out(f"agent-eval: unknown Moment for prompt {case.id!r}, check its window")
+                    return 1
         top_em_list = api_mod.stream_emotes(page, stream_id=target_sid, limit=1)
         top_emote_name = top_em_list[0]["name"] if top_em_list else None
         moment_id = first_moment(page, target_sid)
@@ -914,14 +934,7 @@ def run(
                 threads_by_id = {}  # a follow-up goes to its prompt's thread in the same trial
             # After a failure ModelGateway benches a model for up to a minute. When every model is
             # benched, wait for one to come back rather than scoring an instant fallback.
-            case_wait = 0.0
-            while is_gateway and case_wait < MAX_COOLDOWN_WAIT_S:
-                left = nr.cooldown_wait_s()
-                if left <= 0:
-                    break
-                pause = min(left + 0.5, MAX_COOLDOWN_WAIT_S - case_wait)
-                sleep(pause)
-                case_wait += pause
+            case_wait = classic_eval.wait_for_model(nr, sleep) if is_gateway else 0.0
             if case_wait:
                 waited_s += case_wait
                 waits += 1
@@ -934,6 +947,7 @@ def run(
                     resolved_tags.append(tag)
             prior_tid = threads_by_id.get(case.follow_up_of) if case.follow_up_of else None
             win = moment_id if case.window == FIRST_MOMENT else case.window
+            before = nr.stats_summary() if is_gateway and report_path else None
             tid, outcome, wall_ms = _execute_case(
                 page,
                 nr,
@@ -957,7 +971,15 @@ def run(
                 selection=selection_ids(page, target_sid, window=win, span=case.span),
             )
             graded.trial = trial
+            graded.attempts = outcome.attempts
+            graded.cooldown_ms = round(case_wait * 1000)
+            if before is not None:
+                graded.usage = classic_eval.usage_delta(nr, before)
             results.append(graded)
+            if report_path and len(results) % 10 == 0:
+                errors = Counter(r.gateway_error for r in results if r.gateway_error)
+                out(f"agent: {len(results)}/{len(cases) * trials} checked, "
+                    f"{sum(r.passed for r in results)} passed, {dict(errors)}")
     finally:
         if not synthetic and active_store is not None and eval_threads:
             with active_store.transaction() as conn:

@@ -118,7 +118,7 @@ def test_default_reading_for_vague_question(world):
     assert [b["kind"] for b in answer.blocks][:2] == ["count", "cards"]
     assert len(answer.ids) == 3
     assert [label for label, _ in answer.follow_ups] == ["funniest", "most critical"]
-    assert answer.line_text.startswith("Took the plainest reading: what chat did on ")
+    assert answer.line_text.startswith("Across 7 Moments, chat was laughing in 2")
 
 
 def test_gibberish_asks_for_clarification_instead_of_counting_unrelated_moments(world):
@@ -279,6 +279,11 @@ def test_ask_questions_file_scores(tmp_path, capsys):
     try:
         h = q_mod.held(store)
         assert len(h.channels) >= 2
+        from chatbrain.page import app
+        from voicekit import assert_plain
+
+        page = app.create_app(store, pagekit.SCHEME, tmp_path / "models", imported_dir=tmp_path / "imported3",
+                              clock=lambda: pagekit.NOW, hourly=False).state.page
         intents = filters = 0
         misses = []
         for e in entries:
@@ -287,6 +292,7 @@ def test_ask_questions_file_scores(tmp_path, capsys):
             expect = e["expect"]
             assert q_mod.check(q_mod.blank() | expect, pagekit.SCHEME, h).ignored == [], e["q"]
             got = keywords.parse(e["q"], pagekit.SCHEME, h)
+            assert_plain(ask.run(page, got.query).line_text)
             ok_intent = got.query["intent"] == expect["intent"]
             ok_filters = ok_intent and same(got.query, expect) == []
             intents += ok_intent
@@ -297,6 +303,7 @@ def test_ask_questions_file_scores(tmp_path, capsys):
             print(f"\nask_questions.json (keyword path): exact intent {intents}/60 = {intents / 60:.0%},"
                   f" exact filters {filters}/60 = {filters / 60:.0%}")  # fmt: skip
             print("misses: " + " | ".join(misses))
+        assert intents == filters == 60, misses
     finally:
         store.close()
 
@@ -338,7 +345,7 @@ def test_viewer_questions_say_posters_not_viewers(world):
     got = parse(world, "how many people were watching")
     assert got.viewers is True and got.query["reason"] == "on_stream"
     answer = ask.run(page_of(world), got.query, notes={"viewers": True})
-    assert "BrainChat counts people who posted, not viewers." in answer.line_text
+    assert "Chat activity can’t tell us how many people were watching." in answer.line_text
     assert answer.ids  # then the posters joining, on the closest Moments
     assert parse(world, "what made chat laugh the most").viewers is False
 
@@ -349,7 +356,7 @@ def test_per_moment_on_stream_question_answers_that_moment(world):
     assert got.query["intent"] == "moment_detail" and got.query["asks_cause"] is True
     answer = ask.run(page_of(world), got.query, window_id="fake3-w0022")
     assert answer.ids == ["fake3-w0022"]
-    assert answer.line[0] == "Chat alone can't show what happened on stream, so the cause is unknown."
+    assert answer.line[0].startswith("Chat was cheering at ") and answer.line[0].endswith(", but the cause is unclear.")
 
 
 def test_stream_offset_times_and_end_of_stream(world):
@@ -438,9 +445,110 @@ def test_top_emotes_questions_parse_without_hijacking_emote_filters(world):
     assert laughing.query["intent"] == "top_emotes"
     assert laughing.query["doing"] == ["laughing"] and laughing.leftover == []
 
+    # One emote asked for is one answered (ties included); "emotes" keeps the default short list.
+    assert [most.query["limit"], spammed.query["limit"], laughing.query["limit"]] == [1, 1, 1]
+    assert parse(world, "what were the top emotes this stream").query["limit"] > 1
+
     # Named emote spam stays find_moments; generic "emote spam" stays top_moments with repeated_emotes spread.
     named = parse(world, "where did chat spam OMEGALUL")
     assert named.query["intent"] == "find_moments" and named.query["emote"] == ["OMEGALUL"]
 
     spam_moment = parse(world, "which moment had the most emote spam")
     assert spam_moment.query["intent"] == "top_moments" and spam_moment.query["spread"] == ["repeated_emotes"]
+
+
+@pytest.mark.parametrize("question", [
+    "Who can explain what chat was doing at 18:00?",
+    "Who can tell me why chat laughed at 4:20?",
+    "Who could explain how chat felt about the guest?",
+])
+def test_a_request_to_explain_a_reaction_is_not_asking_for_a_name(question):
+    assert keywords.refusal(question) is None
+
+
+@pytest.mark.parametrize("question", [
+    "Who can explain who started it?", "Who can tell me the username?",
+    "Who can tell me why chat laughed at s2?", "Who can explain what chat was doing and who was banned?",
+    "Who can explain why chat laughed at that viewer?",
+])
+def test_explainer_language_does_not_allow_identity_lookups(question):
+    assert keywords.refusal(question) == "identity"
+
+
+@pytest.mark.parametrize("follow_up, ref", [
+    ("show me the first one", 1), ("when was the first one", 1), ("the second one", 2), ("first result", 1),
+])
+def test_an_ordinal_one_points_back_at_a_result_and_keeps_the_search(world, follow_up, ref):
+    first = parse(world, "show me the funny moments")
+    got = parse(world, follow_up, previous=first.query)
+    assert got.query["intent"] == "moment_detail" and got.query["ref"] == ref
+    assert got.query["doing"] == ["laughing"] and got.query["limit"] == first.query["limit"]
+    assert got.leftover == []
+
+
+@pytest.mark.parametrize("question, limit", [
+    ("top three moments", 3), ("show the 3 funniest moments", 3), ("show the first two moments", 2),
+    ("best 10 this week ranked", 10),
+])
+def test_a_number_after_top_or_first_is_how_many(world, question, limit):
+    got = parse(world, question).query
+    assert got["limit"] == limit and got["ref"] is None
+
+
+@pytest.mark.parametrize("question, two_way", [
+    ("was chat more hyped or laughing", True),
+    ("did chat laugh more than they cheered", True),
+    ("Did they laugh or cheer more?", True),
+    ("were there more funny moments or hype moments", True),
+    ("show me more funny or hype moments", False),
+    ("any more laughing or cheering moments", False),
+    ("show more moments with laughing or cheering", False),
+    ("funny or hype moments with more than nineteen chatters", False),
+])
+def test_only_a_comparison_counts_two_reactions_side_by_side(world, question, two_way):
+    q = parse(world, question).query
+    assert len(q["doing"]) == 2
+    assert (q["intent"], q["by"]) == (("count", "value") if two_way else ("find_moments", None))
+
+
+@pytest.mark.parametrize("question, min_posters", [
+    ("moments with more than five minutes of hype", None),
+    ("more than 5 minutes of hype", None),
+    ("game over one more time", None),
+    ("hype for over 30 seconds", None),
+    ("moments with more than three moments of laughing", None),
+    ("Find Moments with more than nineteen chatters", 20),
+    ("hype moments with over 20 people", 21),
+])
+def test_more_than_a_length_or_a_repeat_is_not_a_chatter_count(world, question, min_posters):
+    assert parse(world, question).query["min_posters"] == min_posters
+
+
+@pytest.mark.parametrize("question", [
+    "games with the funniest moments", "funniest moments and their games", "which games had the funniest moments",
+])
+def test_asking_for_the_games_of_moments_does_not_filter_to_moments_about_the_game(world, question):
+    got = parse(world, question)
+    assert got.games_by_moment and got.query["doing"] == ["laughing"] and got.query["aimed"] == []
+
+
+@pytest.mark.parametrize("question", [
+    "Which game had the most chatters?",
+    "What games were on when chat spammed KEKW?",
+    "What was the streamer playing when chat went wild?",
+    "Which categories had clips?",
+    "Which games had the funniest moments? Last stream only",
+    "Which games had the funniest moments and when?",
+])
+def test_a_game_for_each_moment_is_one_question(world, question):
+    # The local list names each Moment's game and time, so a trailing limit or "when" stays local.
+    assert parse(world, question).games_by_moment
+
+
+@pytest.mark.parametrize('question', [
+    'Which game was running when the badge vanished?',
+    'What category was on during the funniest Moment and why did chat laugh?',
+    'Which game was on at the peak? How did people react?',
+])
+def test_a_game_and_an_event_need_more_than_a_local_list(world, question):
+    assert not parse(world, question).games_by_moment

@@ -939,7 +939,7 @@ def _reply_with_usage(content: str, prompt_tokens: int, cached: int | None = Non
 def test_a_canned_reply_that_read_a_sliver_of_the_prompt_benches_the_model_for_15_minutes() -> None:
     attempts: list[str] = []
     now_t = [100.0]
-    stubs = {"gpt-6.2-sol"}
+    stubs = {"gpt-6.1-sol"}
 
     def handler(req: httpx.Request) -> httpx.Response:
         if "perf-metrics" in str(req.url):
@@ -965,13 +965,13 @@ def test_a_canned_reply_that_read_a_sliver_of_the_prompt_benches_the_model_for_1
     )
     try:
         assert ask()["intent"] == "list_moments"
-        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]
-        assert nr.stats_summary()["models"]["gpt-6.2-sol"]["failed"] == {"ignored_prompt": 1}
+        assert attempts == ["gpt-6.1-sol", "gpt-6.2-sol"]
+        assert nr.stats_summary()["models"]["gpt-6.1-sol"]["failed"] == {"ignored_prompt": 1}
 
         attempts.clear()
         now_t[0] += gateway.COOLDOWN_S + 1  # past an ordinary bench: still benched
         assert ask()["intent"] == "list_moments"
-        assert attempts == ["gpt-6.1-sol"]
+        assert attempts == ["gpt-6.2-sol"]
 
         attempts.clear()
         now_t[0] += gateway.IGNORED_PROMPT_COOLDOWN_S  # the bench ends: runnable again, and tried again
@@ -979,7 +979,7 @@ def test_a_canned_reply_that_read_a_sliver_of_the_prompt_benches_the_model_for_1
         assert {r.model_id for r in nr.ranked_models() if r.runnable} == {"gpt-6.2-sol", "gpt-6.1-sol"}
         out, _model = nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
         assert out["intent"] == "list_moments"
-        assert attempts == ["gpt-6.2-sol"]  # a batch keeps the provider's ranking: first again
+        assert attempts == ["gpt-6.2-sol"]  # a batch keeps the provider's ranking even when the reader prefers Sol 6.1
 
         stubs.update({"gpt-6.2-sol", "gpt-6.1-sol"})  # every model canned: the ask fails with that code
         now_t[0] += 1.0
@@ -1101,16 +1101,16 @@ def test_classic_empty_reply_retry_has_one_budget_and_one_model(mode):
 
 def test_a_model_that_just_timed_out_is_not_tried_first_on_the_next_interactive_ask() -> None:
     attempts: list[str] = []
-    behaviour = {"gpt-6.2-sol": "timeout"}
+    behaviour = {"gpt-6.1-sol": "timeout"}
     now_t = [100.0]
     nr = gateway.GatewayNarrator(
         SECRET_KEY, transport=httpx.MockTransport(_three_model_handler(attempts, behaviour)),
         clock=lambda: now_t[0],
     )  # fmt: skip
     try:
-        assert [r.model_id for r in nr.ranked_models() if r.runnable][0] == "gpt-6.2-sol"  # the fixed first pick
+        assert [r.model_id for r in nr.ranked_models() if r.runnable][0] == "gpt-6.2-sol"  # provider rank, before the mode preference
         assert _interpret(nr)["intent"] == "list_moments"
-        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]  # timed out, then the next one answered
+        assert attempts == ["gpt-6.1-sol", "gpt-6.2-sol"]  # timed out, then the next one answered
 
         # Its 15 s bench is long over, and it would answer now, but a person's next asks start with
         # the model that just answered; the one that timed out is tried last.
@@ -1119,20 +1119,20 @@ def test_a_model_that_just_timed_out_is_not_tried_first_on_the_next_interactive_
             attempts.clear()
             now_t[0] += later
             assert _interpret(nr)["intent"] == "list_moments"
-            assert attempts == ["gpt-6.1-sol"]
-        order = nr._interactive_order([r.model_id for r in nr.ranked_models() if r.runnable])
-        assert order == ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"]
+            assert attempts == ["gpt-6.2-sol"]
+        order = nr._interactive_order([r.model_id for r in nr.ranked_models() if r.runnable], step="read")
+        assert order == ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol"]
 
         # A batch (suggest/watch) keeps the provider's ranking: no person waits on it.
         attempts.clear()
         nr.suggest_window([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
         assert attempts == ["gpt-6.2-sol"]
 
-        # Health changes hour to hour: after OBSERVED_TTL_S without news, the ranking decides again.
+        # Health changes hour to hour: after OBSERVED_TTL_S without news, the measured order applies again.
         now_t[0] += gateway.OBSERVED_TTL_S + 1
         attempts.clear()
         assert _interpret(nr)["intent"] == "list_moments"
-        assert attempts == ["gpt-6.2-sol"]
+        assert attempts == ["gpt-6.1-sol"]
     finally:
         nr.close()
 
@@ -1208,10 +1208,10 @@ def test_json_cut_off_at_max_tokens_is_its_own_code_and_every_try_is_logged() ->
             return _three_model_handler([], {})(req)
         mid = json.loads(req.content.decode("utf-8"))["model"]
         attempts.append(mid)
-        if mid == "gpt-6.2-sol":  # stopped at the limit halfway through the JSON
+        if mid == "gpt-6.1-sol":  # stopped at the limit halfway through the JSON
             return httpx.Response(200, json={"choices": [{"message": {"content": '{"action": "ans'},
                                                           "finish_reason": "length"}]})  # fmt: skip
-        if mid == "gpt-6.1-sol":
+        if mid == "gpt-6.2-sol":
             raise httpx.ReadTimeout("slow seller")
         return _chat_completion('{"action": "answer"}')
 
@@ -1220,13 +1220,13 @@ def test_json_cut_off_at_max_tokens_is_its_own_code_and_every_try_is_logged() ->
         with nr.attempt_log() as tries:
             assert nr.chat_json([{"role": "user", "content": "u"}], timeout_s=60.0) == {"action": "answer"}
         assert [(t["model"], t["code"]) for t in tries] == [
-            ("gpt-6.2-sol", "cut_off"), ("gpt-6.1-sol", "timeout"), ("gpt-6.1-terra", "ok"),
+            ("gpt-6.1-sol", "cut_off"), ("gpt-6.2-sol", "timeout"), ("gpt-6.1-terra", "ok"),
         ]
         assert all(set(t) == {"model", "code", "ms"} and isinstance(t["ms"], int) for t in tries)
         # outside the block nothing is logged, and the block's list is left as it was
         nr.chat_json([{"role": "user", "content": "u"}], timeout_s=60.0)
         assert len(tries) == 3
-        assert nr.stats_summary()["models"]["gpt-6.2-sol"]["failed"] == {"cut_off": 1}
+        assert nr.stats_summary()["models"]["gpt-6.1-sol"]["failed"] == {"cut_off": 1}
     finally:
         nr.close()
 
@@ -1235,26 +1235,26 @@ def test_a_timeout_in_a_short_slice_neither_benches_nor_demotes_the_model() -> N
     # Late in an ask only a few seconds remain: a model that can't answer in 3 s is not a slow model,
     # and treating it as one pushed every healthy model to the back on 9 Dec.
     attempts: list[str] = []
-    behaviour = {"gpt-6.2-sol": "timeout"}
+    behaviour = {"gpt-6.1-sol": "timeout"}
     nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(_three_model_handler(attempts, behaviour)))
     try:
         assert 3.0 < gateway.OBSERVED_TIMEOUT_MIN_S
         nr.chat_json([{"role": "user", "content": "u"}], timeout_s=3.0)
-        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]
-        ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
-        assert ranked[0] == "gpt-6.2-sol"  # not benched
-        assert nr._interactive_order(ranked) == ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"]  # not demoted
-
-        # With a fair slice a timeout counts: gpt-6.1-sol (first now) times out in its 8 s, so it is
-        # benched for 15 s and goes behind gpt-6.2-sol, which answered next.
-        behaviour.clear()
-        behaviour.update({"gpt-6.1-sol": "timeout"})
-        attempts.clear()
-        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
         assert attempts == ["gpt-6.1-sol", "gpt-6.2-sol"]
         ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
-        assert "gpt-6.1-sol" not in ranked
-        assert nr._interactive_order(ranked)[0] == "gpt-6.2-sol"
+        assert "gpt-6.1-sol" in ranked  # a short timeout did not bench it
+        assert nr._interactive_order(ranked, step="agent") == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]  # not demoted
+
+        # With a fair slice a timeout counts: gpt-6.2-sol (first now) times out in its 8 s, so it is
+        # benched for 15 s and goes behind gpt-6.1-sol, which answered next.
+        behaviour.clear()
+        behaviour.update({"gpt-6.2-sol": "timeout"})
+        attempts.clear()
+        nr.chat_json([{"role": "user", "content": "u"}], timeout_s=gateway.DEFAULT_TIMEOUT_S)
+        assert attempts == ["gpt-6.2-sol", "gpt-6.1-sol"]
+        ranked = [r.model_id for r in nr.ranked_models() if r.runnable]
+        assert "gpt-6.2-sol" not in ranked
+        assert nr._interactive_order(ranked)[0] == "gpt-6.1-sol"
     finally:
         nr.close()
 
@@ -1275,7 +1275,7 @@ def test_a_persons_ask_gives_each_model_but_the_last_12_s_of_60_and_batch_keeps_
     nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
     try:
         nr.chat_json([{"role": "user", "content": "u"}], timeout_s=agent_mod.AGENT_TIMEOUT_S)
-        assert [m for m, _ in slices] == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
+        assert [m for m, _ in slices] == ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"]
         # a hung model holds a waiting person 12 s of the run's 60 (a third would be 20); the last
         # try gets what is left
         assert slices[0][1] == pytest.approx(12.0, abs=0.05)
@@ -1315,6 +1315,101 @@ def test_a_pinned_model_is_not_reordered() -> None:
         nr.close()
 
 
+@pytest.mark.parametrize("can_stop", [True, False])
+def test_a_slow_response_cannot_hold_the_ask_past_its_deadline(can_stop: bool, monkeypatch) -> None:
+    # A peer may keep each read alive without finishing the response in time.
+    # Even when the person has stopped waiting, reported usage still counts.
+    entered, release, accounted = threading.Event(), threading.Event(), threading.Event()
+    attempts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if not req.url.path.endswith("/chat/completions"):
+            return _three_model_handler([], {})(req)
+        attempts.append(json.loads(req.content)["model"])
+        entered.set()
+        release.wait(5)
+        return _reply_with_usage('{"action":"answer","answer":"Too late."}', 36)
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    record = nr._record_usage
+
+    def note_usage(model: str, doc: Any) -> None:
+        record(model, doc)
+        accounted.set()
+
+    monkeypatch.setattr(nr, "_record_usage", note_usage)
+    try:
+        assert nr.ranked_models()
+        stop = threading.Event() if can_stop else None
+        with nr.attempt_log() as tries, pytest.raises(narrator.StepTimeout):
+            nr.chat_json([{"role": "user", "content": "What happened?"}], stop=stop, timeout_s=0.5)
+        assert entered.is_set() and not accounted.is_set()
+        assert len(attempts) == 1 and [entry["code"] for entry in tries] == ["timeout"]
+        release.set()
+        assert accounted.wait(3)
+        stats = nr.stats_summary()
+        seen = stats["models"][attempts[0]]
+        assert stats["failovers"] == 0 and seen["ok"] == 0 and seen["failed"] == {"timeout": 1}
+        assert (seen["billed"], seen["prompt_tokens"], seen["completion_tokens"]) == (1, 36, 9)
+    finally:
+        release.set()
+        nr.close()
+
+
+@pytest.mark.parametrize("can_stop", [False, True])
+def test_a_model_that_trickles_gets_only_its_slice_and_the_next_model_answers(can_stop: bool, monkeypatch) -> None:
+    # A reply that keeps each read alive never trips httpx's per-read timeout. Until 13 Dec 2026 such a
+    # model held the whole step and no backup was tried; now the try's own slice ends the wait.
+    import time
+
+    monkeypatch.setattr(gateway, "INTERACTIVE_SLICE_S", 0.3)
+    monkeypatch.setattr(gateway, "INTERACTIVE_SLICE_MAX_S", 0.3)
+    release = threading.Event()
+    attempts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if not req.url.path.endswith("/chat/completions"):
+            return _three_model_handler([], {})(req)
+        attempts.append(json.loads(req.content)["model"])
+        if len(attempts) == 1:
+            release.wait(5)  # still sending: MockTransport has no read timeout to trip
+        return _chat_completion('{"action": "answer"}')
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler))
+    try:
+        assert nr.ranked_models()
+        stop = threading.Event() if can_stop else None
+        t0 = time.monotonic()
+        with nr.attempt_log() as tries:
+            out = nr.chat_json([{"role": "user", "content": "u"}], stop=stop, timeout_s=3.0)
+        took = time.monotonic() - t0
+        assert out == {"action": "answer"} and len(set(attempts)) == 2
+        assert [t["code"] for t in tries] == ["timeout", "ok"]
+        assert 250 <= tries[0]["ms"] < 1000 and took < 1.5  # the step had 3 s
+    finally:
+        release.set()
+        nr.close()
+
+
+def test_an_answer_that_finishes_on_the_deadline_is_not_an_on_time_answer() -> None:
+    # The worker and waiter can wake together. Check elapsed time even on the success path.
+    clock = [100.0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if not req.url.path.endswith("/chat/completions"):
+            return _three_model_handler([], {})(req)
+        clock[0] += 60.0
+        return _reply_with_usage('{"action":"answer","answer":"Too late."}', 36)
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler), clock=lambda: clock[0])
+    try:
+        with nr.attempt_log() as tries, pytest.raises(narrator.StepTimeout):
+            nr.chat_json([{"role": "user", "content": "What happened?"}], timeout_s=60.0, stop=threading.Event())
+        assert [entry["code"] for entry in tries] == ["timeout"]
+    finally:
+        nr.close()
+
+
 def test_stop_ends_the_wait_for_a_model_still_thinking_and_holds_nothing_against_it() -> None:
     # 11 Dec 2026 (Neon's audit): Stop was checked only between tries, so it waited on a stalled model.
     import time
@@ -1336,10 +1431,276 @@ def test_stop_ends_the_wait_for_a_model_still_thinking_and_holds_nothing_against
         with nr.attempt_log() as tries, pytest.raises(narrator.Stopped):
             nr.chat_json([{"role": "user", "content": "u"}], stop=stop, timeout_s=60.0)
         assert time.monotonic() - t0 < 3.0 and not release.is_set()  # the wait ended, not the call
-        assert [(t["model"], t["code"]) for t in tries] == [("gpt-6.2-sol", "stopped")]
-        assert nr.stats_summary()["models"].get("gpt-6.2-sol", {}).get("failed", {}) == {}
+        assert [(t["model"], t["code"]) for t in tries] == [("gpt-6.1-sol", "stopped")]
+        assert nr.stats_summary()["models"].get("gpt-6.1-sol", {}).get("failed", {}) == {}
         ranking = [r.model_id for r in nr.ranked_models() if r.runnable]
-        assert ranking[0] == "gpt-6.2-sol" and nr._interactive_order(ranking)[0] == "gpt-6.2-sol"
+        assert ranking[0] == "gpt-6.2-sol" and nr._interactive_order(ranking, step="agent")[0] == "gpt-6.1-sol"
     finally:
         release.set()
+        nr.close()
+
+
+def test_classic_scorecard_times_trials_and_counts_billed_retries(monkeypatch, tmp_path):
+    from chatbrain import narrator
+
+    mid = "gpt-6.2-sol"
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    entries = json.loads(cli.ASK_QUESTIONS.read_text(encoding="utf-8"))[:2]
+    calls = []
+
+    def handler(req):
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({mid: _health_entry(latency_ms=1200)}))
+        if req.url.path.endswith("/models"):
+            return _models_response([mid], pricing={mid: (2, 10, None)})
+        calls.append(req.extensions["timeout"]["read"])
+        expected = entries[(len(calls) - 2) % 2]["expect"]
+        content = "" if len(calls) == 1 else json.dumps(q_mod.blank() | expected)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        })
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+    report = tmp_path / "new" / "scores.json"
+    assert cli.main([
+        "--data-dir", str(tmp_path / "data"), "ask-eval", "--mode", "classic", "--provider", "modelgateway",
+        "--model", mid, "--no-fallback", "--trials", "3", "--limit", "2", "--report-out", str(report),
+    ]) == 0
+    # the page's step 1 budget (the narrator's own 20 s, see the test below), not the agent's 60 s
+    assert len(calls) == 7 and all(gateway.DEFAULT_TIMEOUT_S - 1 < x <= gateway.DEFAULT_TIMEOUT_S for x in calls)
+    raw = report.read_text(encoding="utf-8")
+    assert SECRET_KEY not in raw and entries[0]["q"] not in raw and "messages" not in raw
+    data = json.loads(raw)
+    assert data["prompt_version"] == narrator.PROMPT_VERSION
+    assert data["total"] == data["passed"] == 6 and data["trials"] == 3
+    rows = data["results"]
+    assert [(r["trial"], r["id"]) for r in rows] == [(t, i) for t in (1, 2, 3) for i in (1, 2)]
+    assert all(r["valid_query"] and r["passed"] and r["wall_ms"] >= 0 for r in rows)
+    assert [a["code"] for a in rows[0]["attempts"]] == ["empty", "ok"]
+    assert rows[0]["usage"]["usd"] == pytest.approx(0.0008)
+    assert sum(r["usage"]["usd"] for r in rows) == pytest.approx(data["models"]["models"][mid]["usd"])
+
+
+def test_classic_eval_waits_only_for_a_pin_with_a_cached_outage():
+    from chatbrain import narrator
+    from chatbrain.ask import evaluate
+
+    class Down:
+        spec = "gpt-6.2-sol"
+        refreshed = 0
+
+        def state(self, fresh=False):
+            self.refreshed += int(fresh)
+            return narrator.State("missing")
+
+        def cooldown_wait_s(self):
+            return 0.0
+
+    nr = Down()
+    waits = []
+    assert evaluate.wait_for_model(nr, waits.append) == gateway.CATALOG_TTL_S
+    assert waits == [gateway.CATALOG_TTL_S] and nr.refreshed == 1
+    nr.spec = "auto"
+    assert evaluate.wait_for_model(nr, waits.append) == 0 and nr.refreshed == 1
+
+
+def test_the_classic_eval_reads_with_the_page_s_budget(tmp_path, monkeypatch):
+    # The classic order in ask_models.json comes from this eval, so it must time a read as the page
+    # does. Until 13 Dec 2026 it gave each read the agent's 60 s; the page's read has the narrator's 20 s.
+    import argparse
+
+    import pagekit
+    from chatbrain import providers
+    from chatbrain.ask import agent as agent_mod
+    from chatbrain.ask import evaluate
+    from chatbrain.page import api as api_mod
+
+    budgets: list[float] = []
+    question = "what made chat laugh the most"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({"gpt-6.1-terra": _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response(["gpt-6.1-terra"])
+        if json.loads(req.content).get("response_format"):
+            budgets.append(req.extensions["timeout"]["read"])
+            return _chat_completion(json.dumps(q_mod.blank() | {"intent": "top_moments", "doing": ["laughing"]}))
+        return _chat_completion("Chat laughed.")
+
+    monkeypatch.setenv(API_KEY_ENV, SECRET_KEY)
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+    page_nr, eval_nr = (
+        cli._hosted_narrator(providers.MODELGATEWAY, argparse.Namespace(model=None, no_fallback=False)) for _ in "ab"
+    )  # both built as `page` and `ask-eval` build theirs
+    world = pagekit.build_world(tmp_path)
+    try:
+        page = pagekit.client(world, narrator=page_nr).app.state.page
+        api_mod._finish_model_steps(page, ask_mod.submit(page, question)[1])
+        assert budgets, "the page ran no step 1"
+        page_s = budgets[0]
+        scheme = scheme_module.load()
+        held = q_mod.held(world.store)
+        entry = {"q": question, "expect": {"intent": "top_moments"}}
+        read = evaluate._read(eval_nr, entry, scheme, held, q_mod.schema(world.store, scheme, held), True)
+        assert "error" not in read, read
+        eval_s = budgets[-1]
+    finally:
+        page_nr.close()
+        eval_nr.close()
+        world.store.close()
+    assert eval_s == pytest.approx(page_s, abs=0.5) and page_s < agent_mod.AGENT_TIMEOUT_S / 2
+
+
+@pytest.mark.parametrize("raw", [
+    "{not json",
+    json.dumps({"agent": [], "classic": []}),  # a mode missing
+    json.dumps([]),
+    json.dumps({"agent": [{"model": "two words"}], "classic": [], "caption": []}),
+    json.dumps({"agent": [], "classic": [{"model": "gpt-6.1-sol", "read_tokens": "many"}], "caption": []}),
+    OSError,
+])
+def test_a_broken_ask_models_file_keeps_the_provider_order(raw, monkeypatch, caplog):
+    # A bad file must not break `import chatbrain.gateway`, which every command does.
+    assert set(gateway._ASK_MODELS) == set(gateway.ASK_MODES)  # the shipped file loads
+
+    def read() -> str:
+        if raw is OSError:
+            raise OSError("missing")
+        return raw
+
+    monkeypatch.setattr(gateway, "_read_ask_models", read)
+    with caplog.at_level(logging.WARNING, logger="chatbrain.gateway"):
+        assert gateway._load_ask_models() == {}
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "provider's model order" in caplog.text
+    # what the module builds from no file: asks keep the provider's ranking
+    for name in ("_ASK_ORDER", "_READ_TOKENS", "_CAPTION_TOKENS"):
+        monkeypatch.setattr(gateway, name, {})
+    rows = gateway.rank_models(["deepseek-v4.1-flash", "gpt-6.1-sol", "gpt-6.2-sol"], {})
+    provider = [r.model_id for r in rows if r.runnable]
+    assert provider[0] == "gpt-6.2-sol"
+    assert gateway.ask_order(rows, "agent") == gateway.ask_order(rows, "classic") == provider
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(lambda req: httpx.Response(500)))
+    try:
+        for step in ("agent", "read", "caption"):
+            assert nr._interactive_order(provider, step=step) == provider
+    finally:
+        nr.close()
+
+
+def test_gateway_models_names_the_model_each_use_starts_with(monkeypatch, capsys):
+    # gpt-6.2-sol leads the provider ranking, which only batch suggestions use: it isn't "selected" for Ask.
+    monkeypatch.delenv(paths.ENV_VAR, raising=False)
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    ids = ["gpt-6.2-sol", "gpt-6.1-sol", "deepseek-v4.1-flash"]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({m: _health_entry() for m in ids}))
+        return httpx.Response(404)
+
+    monkeypatch.setattr(cli, "_gateway_transport", lambda: httpx.MockTransport(handler))
+    assert cli.main(["gateway-models"]) == 0
+    out = capsys.readouterr().out
+    assert "selected" not in out
+    lines = [line.strip() for line in out.splitlines()]
+    starts = {
+        use: next(line for line in lines if line.startswith(use))[len(use):].split()[0]
+        for use in ("Ask agent", "Ask classic", "suggest/watch")
+    }
+    assert starts == {"Ask agent": "deepseek-v4.1-flash", "Ask classic": "gpt-6.1-sol", "suggest/watch": "gpt-6.2-sol"}
+
+
+def test_ask_model_order_is_documented_and_limited_to_live_candidates():
+    for mode in ("agent", "classic"):
+        choices = gateway._ASK_MODELS[mode]
+        assert len(gateway._ASK_ORDER[mode]) == len(choices)
+        expected = ("deepseek-v4.1-flash", "gpt-6.1-sol")
+        assert tuple(c["model"] for c in choices[:2]) == (expected if mode == "agent" else expected[::-1])
+        for choice in choices:
+            assert gateway.MODEL_ID.fullmatch(choice["model"])
+            assert len(choice["why"]) > 25
+            assert 0 < choice.get("read_tokens", 512) <= 1200
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(lambda req: httpx.Response(500)))
+    try:
+        flash, sol = "deepseek-v4.1-flash", "gpt-6.2-sol"
+        assert nr._interactive_order([sol], step="agent") == [sol]
+        cheap, accurate = flash, "gpt-6.1-sol"
+        for step, first in [("agent", cheap), ("read", accurate), ("caption", cheap)]:
+            assert nr._interactive_order([sol, cheap, accurate], step=step)[0] == first
+        rows = gateway.rank_models([sol, cheap, accurate], {})
+        assert gateway.ask_order(rows, "agent") == [cheap, accurate, sol]
+        assert gateway.ask_order(rows, "classic") == [accurate, cheap, sol]
+        for step in ("read", "agent"):
+            reserves = ["qwen4-max", "gpt-6-luna"]
+            assert nr._interactive_order(reserves, step=step) == reserves[::-1]
+        for step in ("read", "caption", "agent"):
+            assert nr._interactive_order([sol, flash], step=step) == [flash, sol]
+        assert nr._interactive_order([sol, flash], step="probe") == [sol, flash]
+        nr._health = gateway.parse_public_status(_status_payload({
+            sol: _health_entry(),
+            flash: _health_entry(success_rate=80.0, recent_err=(0.0, 30.0, 10.0)),
+        }))
+        assert nr._interactive_order([sol, flash], step="agent") == [sol, flash]
+        nr._health = {}
+        nr._record_fail(flash, "timeout", cooldown=False)
+        assert nr._interactive_order([sol, flash], step="read") == [sol, flash]
+        nr._record_ok(accurate, 3000, step="read")
+        nr._record_ok(cheap, 800, step="caption")
+        assert nr._interactive_order([cheap, accurate], step="read") == [accurate, cheap]
+        assert nr._interactive_order([accurate, cheap], step="caption") == [cheap, accurate]
+    finally:
+        nr.close()
+
+
+@pytest.mark.parametrize("pin", [None, "gpt-6.2-sol", "deepseek-v4.1-flash"])
+def test_classic_buffer_follows_the_candidate_even_on_failover(pin):
+    attempts = []
+    sol, flash = "gpt-6.2-sol", "deepseek-v4.1-flash"
+
+    def handler(req):
+        if "perf-metrics" in str(req.url):
+            return httpx.Response(200, json=_status_payload({sol: _health_entry()}))
+        if req.url.path.endswith("/models"):
+            return _models_response([sol, flash])
+        body = json.loads(req.content)
+        attempts.append((body["model"], body["max_tokens"]))
+        if not pin and len(attempts) == 1:
+            return httpx.Response(503)
+        return _chat_completion(_valid_query_json())
+
+    nr = gateway.GatewayNarrator(SECRET_KEY, transport=httpx.MockTransport(handler), model=pin, allow_fallback=not pin)
+    try:
+        assert _interpret(nr)["intent"] == "list_moments"
+        expected = [(flash, 1200), (sol, narrator.READ_PREDICT)]
+        assert attempts == [pair for pair in expected if not pin or pair[0] == pin]
+    finally:
+        nr.close()
+
+
+def test_empty_optional_caption_does_not_disable_the_next_question():
+    replies = iter(["", _valid_query_json(), "", ""])
+
+    def handler(req):
+        if req.url.path.endswith("/chat/completions"):
+            return _chat_completion(next(replies))
+        return _three_model_handler([], {})(req)
+
+    nr = gateway.GatewayNarrator(
+        SECRET_KEY, model="gpt-6.2-sol", transport=httpx.MockTransport(handler), allow_fallback=False,
+        clock=lambda: 42.0,
+    )
+    try:
+        def caption():
+            return nr.summarize(chips_in_words="laughs", facts={}, not_sure={}, cause_note=None, evidence=[])
+
+        assert caption() is None
+        assert nr.cooldown_wait_s() == 0 and nr.state().ok
+        assert nr.interpret("show the latest", schema={}, previous=None, previous_rows=[])["intent"] == "list_moments"
+        assert caption() is None
+        assert nr.cooldown_wait_s() == 0
+        assert caption() is None
+        assert nr.cooldown_wait_s() == gateway.COOLDOWN_S  # two consecutive content failures
+    finally:
         nr.close()

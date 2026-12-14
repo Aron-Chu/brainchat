@@ -848,6 +848,305 @@
         "must_mention_any": ["no chat", "no stored", "nothing", "no messages", "not stored", "no lines", "isn't stored", "no windows", "none"],
         "must_not_mention": ["KEKW", "ICANT", "katana"]
       }
+    },
+    {
+      "id": "game_opener",
+      "category": "edge_cases",
+      "mode": "synthetic_only",
+      "q": "Which title did they start this broadcast with?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Elden Ring"]
+        ],
+        "must_not_mention": ["GeoGuessr"],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "game_at_time",
+      "category": "edge_cases",
+      "mode": "synthetic_only",
+      "q": "What category was on at 18:00 in this VOD?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Elden Ring"]
+        ],
+        "must_not_mention": ["GeoGuessr"],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "game_previous",
+      "category": "multi_stream",
+      "mode": "synthetic_only",
+      "q": "What game did they play on the previous stream?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["GeoGuessr"]
+        ],
+        "source": "category",
+        "must_not_mention": ["Elden Ring"]
+      }
+    },
+    {
+      "id": "game_both",
+      "category": "multi_stream",
+      "mode": "synthetic_only",
+      "q": "List the games played across both saved streams.",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Elden Ring"],
+          ["GeoGuessr"]
+        ],
+        "source": "category"
+      }
+    },
+    {
+      "id": "game_last_week",
+      "category": "multi_stream",
+      "mode": "synthetic_only",
+      "q": "Which games did fakechan01 play this week?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Elden Ring"],
+          ["GeoGuessr"]
+        ],
+        "source": "category"
+      }
+    },
+    {
+      "id": "count_chat_peak",
+      "category": "edge_cases",
+      "mode": "synthetic_only",
+      "q": "How many chatters were active in the busiest ten seconds?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["140", "one hundred and forty", "one hundred forty"]
+        ],
+        "must_not_mention": ["140 viewers"],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "count_clip_views",
+      "category": "clips",
+      "mode": "synthetic_only",
+      "q": "How many views did the viewer clip of the win get?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["4,210", "4210", "4 210", "4.21k"]
+        ],
+        "must_not_mention": ["1,840", "1840"],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "count_omega",
+      "category": "emotes",
+      "mode": "synthetic_only",
+      "q": "Count OMEGALUL uses in this stream, including repeats in one message.",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["6", "six"]
+        ],
+        "must_not_mention": ["6 chatters", "six chatters"],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "compare_geography",
+      "category": "multi_stream",
+      "mode": "synthetic_only",
+      "q": "Which broadcast had the wrong island play, and which had the Malenia win?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["GeoGuessr"],
+          ["Elden Ring"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "compare_top_chat",
+      "category": "multi_stream",
+      "mode": "synthetic_only",
+      "q": "Give me the two chat peaks for Elden Ring and GeoGuessr side by side.",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Elden Ring"],
+          ["140"],
+          ["GeoGuessr"],
+          ["62"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "followup_win_emotes",
+      "category": "search",
+      "mode": "synthetic_only",
+      "follow_up_of": "clips_malenia_kill",
+      "q": "Which two emotes stand out in the celebration there?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["PogU"],
+          ["Cinema", "CustomHype", "Kappa"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "followup_tech_detail",
+      "category": "search",
+      "mode": "synthetic_only",
+      "follow_up_of": "search_multiterm_tech",
+      "q": "Did anyone give a specific number for how far out of sync it was?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["3 second", "three second", "3s", "3 s", "3-second", "three-second"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "followup_country",
+      "category": "search",
+      "mode": "synthetic_only",
+      "follow_up_of": "multi_geoguessr_mistake",
+      "q": "What country should he have picked instead?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["Iceland"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "followup_greed",
+      "category": "search",
+      "mode": "synthetic_only",
+      "follow_up_of": "clips_malenia_death",
+      "q": "How much health was left when that happened?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["1 hp", "one hp", "1hp", "1 health", "one health", "1 hit point", "one hit point"]
+        ],
+        "min_tools": 1
+      }
+    },
+    {
+      "id": "selection_range_build",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "span": [690, 800],
+      "q": "What build were they asking about in this section?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["katana", "bleed", "RL1"]
+        ],
+        "must_not_mention": ["OBS", "lag", "buffering"],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
+    },
+    {
+      "id": "selection_range_victory",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "span": [1050, 1160],
+      "q": "Did chat think the boss fight went well in this bit?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["won", "win", "victory", "beat", "hype", "yes", "celebrat", "PogU", "defeat"]
+        ],
+        "must_not_mention": ["OBS", "ICANT"],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
+    },
+    {
+      "id": "selection_range_chill",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "span": [2370, 2480],
+      "q": "What was the mood while they explored?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["calm", "chill", "quiet", "relax", "laid-back", "laid back"]
+        ],
+        "must_not_mention": ["OBS", "Malenia", "lag"],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
+    },
+    {
+      "id": "selection_moment_bitrate",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "window": "tw999000111-m-03120",
+      "q": "What bitrate did chat report right here?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["200 kb", "200kb", "200 k", "200k"]
+        ],
+        "must_not_mention": ["banned"],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
+    },
+    {
+      "id": "selection_moment_beat",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "window": "tw999000111-m-01080",
+      "q": "What did chat celebrate in this Moment?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["win", "beat", "victory", "defeat", "Malenia", "boss", "won", "kill"]
+        ],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
+    },
+    {
+      "id": "selection_moment_health",
+      "category": "selection",
+      "mode": "synthetic_only",
+      "window": "tw999000111-m-00300",
+      "q": "What did they say about the last hit here?",
+      "expect": {
+        "status": "ok",
+        "must_mention_all_groups": [
+          ["greed", "1 HP", "one HP", "1HP", "throw", "too early"]
+        ],
+        "any_tools": ["read_selected_stretch"],
+        "cite_in_selection": true,
+        "require_citation": true
+      }
     }
   ]
 }

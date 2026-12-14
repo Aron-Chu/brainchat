@@ -1,4 +1,4 @@
-"""``chatbrain ask-eval``: how well the local model reads the 60 test questions (Task 10c).
+"""``chatbrain ask-eval``: how well a model reads the 60 test questions (Task 10c).
 
 Step 1 (``Narrator.interpret``, then ``query.check``) reads every question in
 ``tests/data/ask_questions.json`` against a made-up three-channel world built in a temporary
@@ -14,6 +14,8 @@ it as needed, with keep_alive 30 minutes).
 from __future__ import annotations
 
 import json
+import time
+from contextlib import nullcontext
 import statistics
 import tempfile
 from collections import Counter
@@ -26,8 +28,11 @@ from .. import fake, gateway, ingest, narrator, ollama
 from ..scheme import Scheme
 from ..store import Store
 from . import keywords
+from .model import READ_TIMEOUT_S
 from . import query as q_mod
 
+MAX_TRIALS = 10
+MAX_COOLDOWN_WAIT_S = 65.0
 BAR_INTENT = 0.9
 BAR_FILTERS = 0.75
 LIST_KEYS = ("doing", "aimed", "feels", "tone", "spread", "is", "emote", "channel")
@@ -70,6 +75,68 @@ def _format_gateway_models(summary: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def wait_for_model(nr: gateway.GatewayNarrator, sleep: Callable[[float], None]) -> float:
+    """Wait out a bench between questions. A cooldown is outside the question's time budget."""
+    waited = 0.0
+    while waited < MAX_COOLDOWN_WAIT_S:
+        left = nr.cooldown_wait_s()
+        if left <= 0:
+            # A pin can disappear from the live ranking for a minute. Don't score the rest
+            # of the bank from that single cached outage or hammer the provider's catalog.
+            if nr.spec == "auto" or nr.state().problem not in ("missing", "off"):
+                break
+            pause = min(gateway.CATALOG_TTL_S, MAX_COOLDOWN_WAIT_S - waited)
+            sleep(pause)
+            waited += pause
+            nr.state(fresh=True)
+            break
+        pause = min(left + 0.5, MAX_COOLDOWN_WAIT_S - waited)
+        sleep(pause)
+        waited += pause
+    return waited
+
+
+def usage_delta(nr: gateway.GatewayNarrator, before: dict[str, Any]) -> dict[str, Any]:
+    """Serial evaluator only. Report catalog estimates for replies with usage, never impute missing cost."""
+    usage = {"billed": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    usd = 0.0
+    priced = True
+    for model, current in nr.stats_summary()["models"].items():
+        old = before["models"].get(model, {})
+        if current["billed"] == old.get("billed", 0):
+            continue
+        for key in usage:
+            usage[key] += current[key] - old.get(key, 0)
+        if current["usd"] is None:
+            priced = False
+        else:
+            usd += current["usd"] - (old.get("usd") or 0)
+    return {**usage, "usd": round(usd, 10) if priced and usage["billed"] else None}
+
+
+def _read(
+    nr: Any, entry: dict[str, Any], scheme: Scheme, held: Any, schema: dict[str, Any], hosted: bool
+) -> dict[str, Any]:
+    # Classic reads a query, not a prose answer. Expose only validation, mismatched keys and codes.
+    # The page's step 1 budget (``ask.model.READ_TIMEOUT_S``), so the eval measures what the page runs.
+    try:
+        raw = nr.interpret(
+            entry["q"], schema=schema, previous=None, previous_rows=[], scheme=scheme, timeout_s=READ_TIMEOUT_S,
+        )
+    except narrator.StepTimeout:
+        return {"error": "timeout"}
+    except narrator.StepFailed as exc:
+        return {"error": exc.code}
+    except (ollama.OllamaError, gateway.GatewayError):
+        return {"error": "gateway" if hosted else "ollama"}
+    checked = q_mod.check(raw, scheme, held, question=entry["q"])
+    if "unusable" in checked.codes:
+        return {"error": "unusable"}
+    intent = checked.query["intent"] == entry["expect"]["intent"]
+    mismatches = same(checked.query, entry["expect"])
+    return {"intent": intent, "passed": intent and not mismatches, "mismatches": mismatches}
+
+
 def run(
     nr: Any,
     scheme: Scheme,
@@ -79,9 +146,15 @@ def run(
     *,
     limit: int | None = None,
     summary: dict[str, Any] | None = None,
+    trials: int = 1,
+    report_path: Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """``nr`` None reads the keyword path alone. ``summary``, when given, is filled with the same
     numbers as the output (counts, rates' parts and codes only), for the private MCP server."""
+    if not 1 <= trials <= MAX_TRIALS:
+        out(f"ask-eval: trials must be 1 to {MAX_TRIALS}")
+        return 1
     entries = json.loads(Path(questions).read_text(encoding="utf-8"))
     if limit is not None:
         entries = entries[:limit]
@@ -101,7 +174,8 @@ def run(
             if summary is not None:
                 summary["problem"] = st.problem or "unknown"
             return 1
-    n = len(entries)
+    n = len(entries) * trials
+    rows: list[dict[str, Any]] = []
     m_intent = m_filters = k_intent = k_filters = 0
     failed: Counter[str] = Counter()
     with tempfile.TemporaryDirectory(prefix="chatbrain-ask-eval-") as tmp:
@@ -111,33 +185,45 @@ def run(
             ingest.import_export(store, folder / "e3.json", folder / "imported", now)
             held = q_mod.held(store)
             schema = q_mod.schema(store, scheme, held)
-            for e in entries:
-                expect = e["expect"]
-                got = keywords.parse(e["q"], scheme, held).query
-                if got["intent"] == expect["intent"]:
-                    k_intent += 1
-                    k_filters += same(got, expect) == []
-                if nr is None:
-                    continue
-                try:
-                    raw = nr.interpret(e["q"], schema=schema, previous=None, previous_rows=[], scheme=scheme)
-                except narrator.StepTimeout:
-                    failed["timeout"] += 1
-                    continue
-                except narrator.StepFailed as exc:
-                    failed[exc.code] += 1
-                    continue
-                except (ollama.OllamaError, gateway.GatewayError):
-                    failed["gateway" if is_gateway else "ollama"] += 1
-                    continue
-                checked = q_mod.check(raw, scheme, held, question=e["q"])
-                if "unusable" in checked.codes:
-                    failed["unusable"] += 1
-                    continue
-                q = checked.query
-                if q["intent"] == expect["intent"]:
-                    m_intent += 1
-                    m_filters += same(q, expect) == []
+            for trial in range(1, trials + 1):
+                for index, e in enumerate(entries, 1):
+                    expect = e["expect"]
+                    got = keywords.parse(e["q"], scheme, held).query
+                    if got["intent"] == expect["intent"]:
+                        k_intent += 1
+                        k_filters += same(got, expect) == []
+                    if nr is None:
+                        continue
+                    waited = wait_for_model(nr, sleep) if is_gateway else 0.0
+                    before = nr.stats_summary() if is_gateway and report_path else None
+                    started = time.monotonic()
+                    with nr.attempt_log() if is_gateway else nullcontext([]) as attempts:
+                        result = _read(nr, e, scheme, held, schema, is_gateway)
+                    elapsed = round((time.monotonic() - started) * 1000)
+                    if "error" in result:
+                        failed[result["error"]] += 1
+                    m_intent += int(result.get("intent", False))
+                    m_filters += int(result.get("passed", False))
+                    if report_path:
+                        rows.append({
+                            "id": index, "trial": trial, "passed": False, "intent": False, **result,
+                            "valid_query": "error" not in result, "wall_ms": elapsed, "attempts": attempts,
+                            "cooldown_ms": round(waited * 1000),
+                            "usage": usage_delta(nr, before) if before is not None else None,
+                        })
+                        if len(rows) % 10 == 0:
+                            out(f"classic: {len(rows)}/{n} checked, {m_filters} exact, {dict(failed)}")
+    if report_path and nr is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "format": "chatbrain-classic-eval-report/1", "generated_at": now.isoformat(),
+            "provider": provider, "model": nr.spec if is_gateway else nr.model,
+            "prompt_version": narrator.PROMPT_VERSION, "trials": trials, "total": n,
+            "passed": m_filters, "intent": m_intent, "failed": dict(failed),
+            "models": nr.stats_summary() if is_gateway else None, "results": rows,
+        }
+        report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        out(f"Classic scorecard written to {report_path}")
     met = n and m_intent / n >= BAR_INTENT and m_filters / n >= BAR_FILTERS
     if summary is not None:
         summary.update(

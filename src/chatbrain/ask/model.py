@@ -48,12 +48,13 @@ from .. import ollama, providers
 from ..export_format import parse_dt
 from ..gateway import GatewayError
 from ..page import app as app_mod
+from ..page import shown as shown_mod
 
 PROVIDER_ERRORS = (ollama.OllamaError, GatewayError)
 from ..page.app import Refused
 from ..providers import Provider
 from . import query as q_mod
-from .answer import ABOUT_LEAD, EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _size, at_read_note, ms_of, run
+from .answer import EMOTE_MIN, PER_WINDOW, REFUSALS, Answer, Step, StepState, _read_as, _size, ms_of, run
 
 log = logging.getLogger("chatbrain.ask")
 
@@ -61,6 +62,10 @@ WAITING = ("read", "caption", "agent")  # the stages a page script still posts f
 NO_ASK = "No such ask: it may have expired."
 LOCK_POLL_S = 0.2
 REFS_MAX = 20  # previous rows sent to step 1 as refs
+# Step 1's budget. None is the narrator's own: on ModelGateway ``gateway.DEFAULT_TIMEOUT_S`` (20 s, a
+# try 8 s), on Ollama 20 s on the GPU and 60 s on the CPU. ``ask.evaluate`` reads with it too, so the
+# classic eval measures the budget the page runs (until 13 Dec 2026 it gave each read the agent's 60 s).
+READ_TIMEOUT_S: float | None = None
 
 HEAD_OFF = "Asking is limited: the local model isn't running."
 HEAD_TIMEOUT = "Asking is limited: the local model didn't answer in time."
@@ -183,7 +188,7 @@ def _caption_problem(problem: str | None) -> str:
 
 def wants_words(answer: Answer, notes: dict[str, Any]) -> bool:
     """A caption helps one Moment, an emote's meaning and a vague question; never a list."""
-    if answer.refused or answer.query.get("intent") == "cant_answer":
+    if answer.refused or answer.query.get("intent") == "cant_answer" or notes.get("asks_uncertainty"):
         return False
     for b in answer.blocks:
         if b["kind"] in ("moment", "evidence"):
@@ -307,7 +312,7 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
         try:
             raw = nr.interpret(
                 row["question"] or "", schema=q_mod.schema(page.store, page.scheme, held), previous=previous,
-                previous_rows=previous_rows(page, prev_ids), scheme=page.scheme, stop=ev,
+                previous_rows=previous_rows(page, prev_ids), scheme=page.scheme, stop=ev, timeout_s=READ_TIMEOUT_S,
             )  # fmt: skip
         except nar.Stopped:
             keep.outcome = "stopped"
@@ -333,6 +338,13 @@ def _read(page: Any, nr: nar.Narrator, row: dict[str, Any], stored: dict[str, An
             }  # fmt: skip
             out = {"query": refused, "window_id": None, "notes": {"model": {"stage": "done", "read": "refused"}}}
             return _Write(out, f"[refused: {q['reason']}]", [], None, "refused", f"refused:{q['reason']}", keep.codes)
+        # The interpreter sees text and history, but cannot see the Moment
+        # selected in Studio. Keep a resolved detail or explanation anchored.
+        # A genuine refusal above or an unrelated question still takes priority.
+        if (m.get("window") and q0["intent"] in ("moment_detail", "explain_answer")
+                and (q["intent"] in ("find_moments", "top_moments", "count", "trend", "moment_detail", "explain_answer")
+                     or q.get("reason") == "unresolved_ref")):
+            q = q0
         # Tags are explicit UI filters and aren't part of the model's input.
         if q["intent"] != "cant_answer" and notes.get("tagged_emotes"):
             tags = [name for name in notes["tagged_emotes"] if name in held.emotes]
@@ -393,7 +405,7 @@ def _refined(
         new["stream_time"] = True
     if notes.get("at_bare_two_part"):
         new["at_bare_two_part"] = True
-    for key in ("stream_channel", "stream_id", "span", "moment_id", "last_hour", "tagged_emotes"):
+    for key in ("stream_channel", "stream_id", "span", "moment_id", "last_hour", "tagged_emotes", "joining_count"):
         if key in notes:
             new[key] = notes[key]
     if notes.get("default_reading") and q["intent"] == "count" and q.get("about") == "doing" and q.get("by") == "value":
@@ -461,6 +473,12 @@ def caption_input(page: Any, answer: Answer, notes: dict[str, Any]) -> CaptionIn
     asks_cause = bool(answer.query.get("asks_cause"))
     for b in answer.blocks:
         if b["kind"] in ("moment", "evidence"):
+            # A query can assume the wrong reaction, or carry an unrelated
+            # default sort from a previous list. Neither is Moment evidence.
+            focus = answer.query.get("about") or next((
+                q_mod.KEY_QUESTION[k] for k in q_mod.VALUE_KEYS if answer.query.get(k)
+            ), "doing")
+            words = "One Moment, focus on " + nar.NOT_SURE_ABOUT.get(focus, "what chat was doing")
             m = b["m"]
             w = m.win
             if notes.get("stream_time"):
@@ -478,7 +496,9 @@ def caption_input(page: Any, answer: Answer, notes: dict[str, Any]) -> CaptionIn
                     continue
                 if s.sure:
                     said = ", ".join(page.scheme.display.get(v, v) for v in s.values)
-                    facts[f"F{len(facts) + 1}"] = ABOUT_LEAD.get(qk, f"{qk} ") + said
+                    lead = {"doing": "chat was ", "aimed_at": "aimed at ", "feeling": "chat felt ", "tone": "tone "}
+                    prefix = "model suggestion: " if s.source == shown_mod.SUGGESTION_SOURCE else ""
+                    facts[f"F{len(facts) + 1}"] = prefix + lead.get(qk, f"{qk} ") + said
                 else:
                     not_sure[qk] = list(s.not_sure)
             evidence, msgs, seen = [], [], set()
@@ -494,11 +514,11 @@ def caption_input(page: Any, answer: Answer, notes: dict[str, Any]) -> CaptionIn
                                 msgs[: nar.EVIDENCE_MAX])  # fmt: skip
         if b["kind"] == "mix":
             n = b["n"]
-            facts = {"F1": answer.query["emote"][0], "F2": app_mod.plural(n, "window"),
+            facts = {"F1": answer.query["emote"][0], "F2": app_mod.plural(n, "part"),
                      "F3": app_mod.plural(b["moments"], "Moment")}  # fmt: skip
             for label, rows in b["groups"]:
                 for r in rows[:2]:
-                    facts[f"F{len(facts) + 1}"] = f"{label.lower()}: {r['label']} in {r['k']} of {app_mod.plural(n, 'window')}"
+                    facts[f"F{len(facts) + 1}"] = f"{label.lower()}: {r['label']} in {r['k']} of {app_mod.plural(n, 'part')}"
             return CaptionInput(words, facts, {}, None, [], _cards(answer), asks_cause)
         if b["kind"] == "count" and notes.get("default_reading") and b["rows"]:
             n = b["rows"][0]["n"]
@@ -576,10 +596,10 @@ def _agent_failure(asked: Any, reason: str, notes: dict[str, Any]) -> None:
     """Use the same failure state on first render, reload and the Studio API."""
     a = asked.answer
     problem = {
-        "timeout": "The model timed out.",
-        "ungrounded": "I couldn’t verify the model’s answer against the recording.",
-        "busy": "The model is busy.",
-    }.get(reason, "The model couldn’t answer this question.")
+        "timeout": "The model ran out of time, so try asking about a shorter stretch.",
+        "ungrounded": "The answer didn’t match the chat, so try picking a specific Moment.",
+        "busy": "The model is busy, so try again in a moment.",
+    }.get(reason, "The model couldn’t answer, so try asking about a specific moment in chat.")
     if _use_local_result(a.query, notes):
         # The steps and the run block already say why no model answer came (Ask agent Wave 1), so
         # the recognized lookup's line stays as it is.
@@ -589,7 +609,7 @@ def _agent_failure(asked: Any, reason: str, notes: dict[str, Any]) -> None:
     # A fresh answer also drops provisional counts, suggested filters and unrelated citations.
     asked.answer = Answer(
         query=a.query | {"intent": "cant_answer", "reason": None},
-        line=[f"{problem} Please try again."],
+        line=[problem],
         steps=a.steps,
         reach=a.reach,
         made_up=a.made_up,
@@ -727,7 +747,21 @@ def advance(page: Any, ask_id: int) -> None:
                     return  # Stop (or expiry) came first: the late result is dropped
                 if w.outcome != "refused":  # a refusal keeps nothing, not even times
                     ms = dict((stored.get("notes") or {}).get("ms") or {}) | {stage: took}
-                    w.stored = w.stored | {"notes": (w.stored.get("notes") or {}) | {"ms": ms}}
+                    # Keep the revision that actually ran. An old answer must not acquire
+                    # the current prompt's version just because the page was reloaded.
+                    from .agent import AGENT_PROMPT_VERSION
+
+                    version = AGENT_PROMPT_VERSION if stage == "agent" else nar.PROMPT_VERSION
+                    trace = {"ms": ms, "prompt_version": version}
+                    if stage != "agent":
+                        # The narrator can still name the previous ask after a failed call.
+                        # Keep a successful reader if a later caption could not be written.
+                        previous = stored.get("notes") or {}
+                        if w.outcome in ("same", "refined", "written"):
+                            trace["classic_model"] = nr.model
+                        else:
+                            trace["classic_model"] = previous.get("classic_model") if stage == "caption" else None
+                    w.stored = w.stored | {"notes": (w.stored.get("notes") or {}) | trace}
                 _rewrite(page, row, w.stored, question=w.question, ids=w.ids, summary=w.summary,
                          summary_msgs=w.summary_msgs)  # fmt: skip
         finally:
@@ -803,6 +837,7 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
             if row.get("summary"):
                 cited = [w for w in (ag.get("cited") or []) if isinstance(w, str)]
                 a.steps = ag_steps
+                a.uses_suggestions = bool((ag.get("context") or {}).get("contains_suggestions"))
                 a.line = [row["summary"]]
                 a.more = None
                 a.chips = []
@@ -824,6 +859,7 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
             return
         if status in ("refused", "rate_limited") and row.get("summary"):
             a.steps = ag_steps
+            a.uses_suggestions = False
             a.line = [row["summary"]]
             a.more = None
             a.chips = []
@@ -868,10 +904,13 @@ def view(page: Any, asked: Any, row: dict[str, Any], notes: dict[str, Any]) -> N
         if (ci is not None and made.get("facts") == ci.facts and made.get("cites") == ci.cites
                 and msgs is not None and page.store.holds_messages(msgs)):  # fmt: skip
             a.steps.append(Step(WROTE, "done", ms_of(ms.get("caption"))))
-            parts = _parts(row["summary"], ci.cites)
+            summary = row["summary"]
             if notes.get("at_read_as"):
-                parts = [at_read_note(notes["at_read_as"]) + " ", *parts]
-            asked.caption = parts
+                summary = summary.rstrip(".!?") + f" ({_read_as(notes['at_read_as'])})."
+            asked.caption = _parts(summary, ci.cites)
+            if isinstance(notes.get("classic_model"), str):
+                asked.answer_model = notes["classic_model"]
+            a.uses_suggestions |= any(value.startswith("model suggestion: ") for value in ci.facts.values())
         else:
             asked.no_caption = STALE
     elif cap in NO_CAPTION:

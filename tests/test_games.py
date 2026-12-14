@@ -338,21 +338,21 @@ def test_the_keyword_reader_names_the_games_for_a_moment_a_part_and_the_stream(w
     a = _ask(c, {"q": "what games were played in this moment", "window_id": first, "stream_id": world.new})
     assert a["intent"] == "games"
     lo, hi = _offsets(world, first)
-    assert a["line"] == (f"Twitch had this Moment ({off(lo)}–{off(hi)}) under Fake Game One (0:00–{off(mid)}),"
-                         f" then Fake Game Two ({off(mid)}–{off(span)}).")  # fmt: skip
+    assert a["line"] == (f"Twitch listed Fake Game One ({off(lo)}–{off(mid)}), then Fake Game Two ({off(mid)}–{off(hi)})"
+                         " during this Moment.")  # fmt: skip
     assert a["steps"][-1]["label"] == "Read the games Twitch lists for the stream"
     assert "Fake Game One" not in _ask(c, {"q": "what game was this", "window_id": last, "stream_id": world.new})["line"]
 
     part = _ask(c, {"q": "what game was played here", "stream_id": world.new, "from_s": 0, "to_s": 60})
-    assert part["line"] == f"Twitch had the picked part (0:00–1:00) under Fake Game One (0:00–{off(mid)})."
+    assert part["line"] == "Twitch listed Fake Game One during the picked part (0:00–1:00)."
 
     whole = _ask(c, {"q": "what games were played", "stream_id": world.new})
-    assert whole["line"] == (f"Twitch lists 2 games for fakechan01's stream: Fake Game One (0:00–{off(mid)}),"
-                             f" then Fake Game Two ({off(mid)}–{off(span)}).")  # fmt: skip
+    assert whole["line"] == (f"Twitch listed Fake Game One (0:00–{off(mid)}),"
+                             f" then Fake Game Two ({off(mid)}–{off(span)}) for fakechan01's stream.")  # fmt: skip
     assert "fakechan01's stream" in _ask(c, {"q": "what did fakechan01 play"})["line"]  # the newest stream
 
     old = _ask(c, {"q": "what games were played", "stream_id": world.old})
-    assert old["line"] == "BrainChat has no games stored for fakechan01's stream."
+    assert old["line"] == "The game history is missing for fakechan01's stream."
 
 
 def test_the_agent_gets_the_games_for_the_moment_the_part_and_the_stream(world):
@@ -361,15 +361,24 @@ def test_the_agent_gets_the_games_for_the_moment_the_part_and_the_stream(world):
     first, last = world.new_moments[0], world.new_moments[-1]
 
     doc, _ = agent_mod._read_selected_stretch(page, stream_id=None, span=None, window_id=first)
-    assert [g["game"] for g in doc["games"]] == ["Fake Game One", "Fake Game Two"]
-    assert doc["games"][1]["from"] == agent_mod._fmt_offset(mid)
+    lo, hi = _offsets(world, first)
+    assert doc["games"] == [
+        {"game": "Fake Game One", "from": off(lo), "to": off(mid)},
+        {"game": "Fake Game Two", "from": off(mid), "to": off(hi)},
+    ]
     doc, _ = agent_mod._read_selected_stretch(page, stream_id=None, span=None, window_id=last)
     assert [g["game"] for g in doc["games"]] == ["Fake Game Two"]
     doc, _ = agent_mod._read_selected_stretch(page, stream_id=world.new, span=[0, 60], window_id=None)
-    assert doc["games"] == [{"game": "Fake Game One", "from": "0:00", "to": agent_mod._fmt_offset(mid)}]
+    # The selected minutes agree with the keyword reader. Only the whole stream shows the full game.
+    assert doc["games"] == [{"game": "Fake Game One", "from": "0:00", "to": "1:00"}]
+    assert "selection" in doc["game_times"]
 
     over, _ = agent_mod._tool_get_stream_overview(page, {}, default_stream_id=world.new)
-    assert [g["game"] for g in over["target_stream"]["games"]] == ["Fake Game One", "Fake Game Two"]
+    assert over["target_stream"]["games"] == [
+        {"game": "Fake Game One", "from": "0:00", "to": off(mid)},
+        {"game": "Fake Game Two", "from": off(mid), "to": off(span)},
+    ]
+    assert "game_times" not in over["target_stream"]
     over, _ = agent_mod._tool_get_stream_overview(page, {"stream_id": world.old}, default_stream_id=None)
     assert "games" not in over["target_stream"]  # never fetched for this stream
     assert "`games`" in agent_mod.AGENT_SYSTEM

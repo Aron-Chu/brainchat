@@ -666,7 +666,7 @@ class Found:
     maybe: int
 
 
-def found(ro: ReadOnly, sc: Scope, sort: str, limit: int, *, only_cur: bool = False) -> Found:
+def found(ro: ReadOnly, sc: Scope, sort: str, limit: int, *, only_cur: bool = False, offset: int = 0) -> Found:
     """find_moments, top_moments: matches sorted by ``sort`` (a count for top), then the counts.
 
     ``limit`` 0 reads the counts only. ``only_cur`` keeps a period scope's own range.
@@ -674,9 +674,42 @@ def found(ro: ReadOnly, sc: Scope, sort: str, limit: int, *, only_cur: bool = Fa
     ids: list[str] = []
     if limit > 0:
         where = "hit AND cur" if only_cur else "hit"
-        rows = sc.rows(ro, f"SELECT window_id FROM scored WHERE {where} ORDER BY {ORDER_SQL[sort]} LIMIT ?", [limit])
+        rows = sc.rows(ro, f"SELECT window_id FROM scored WHERE {where} ORDER BY {ORDER_SQL[sort]} LIMIT ? OFFSET ?",
+                       [limit, offset])
         ids = [r[0] for r in rows]
     return Found(ids, *_tally(ro, sc))
+
+
+def clip_choice(
+    ro: ReadOnly, sc: Scope, now: datetime, span: tuple[str, datetime, datetime] | None,
+) -> tuple[str, int | None] | None:
+    """Rank matching Moments by the 10 s count at their anchor, then by chatters joining in.
+
+    A regular Moment can straddle the selection. Recommend only anchors inside
+    it, and use the activity count only for a complete interval inside it.
+    """
+    bounds, params = "", [iso(now)]
+    if span:
+        bounds = " AND s.anchor_at >= ? AND s.anchor_at < ?"
+        params.extend([iso(span[1]), iso(span[2]), iso(span[1]), iso(span[2])])
+    inside = "" if not span else """
+        AND bin * bin_s >= round((julianday(?) - julianday(origin)) * 86400, 3)
+        AND (bin + 1) * bin_s <= round((julianday(?) - julianday(origin)) * 86400, 3)"""
+    row = sc.one(ro, f"""
+        , candidates AS (
+            SELECT s.window_id, s.anchor_at, s.posters, a.counts_json, a.start_at AS origin, a.bin_s,
+                   CAST(round((julianday(s.anchor_at) - julianday(a.start_at)) * 86400, 3) / a.bin_s AS INTEGER) AS bin
+            FROM scored s LEFT JOIN stream_activity a
+              ON a.stream_id = s.stream_id AND a.channel = s.channel AND a.expires_at > ?
+              AND NOT EXISTS (SELECT 1 FROM stream_activity_expired x WHERE x.stream_id = a.stream_id)
+            WHERE s.hit{bounds}
+        )
+        SELECT window_id, CASE WHEN anchor_at >= origin AND bin >= 0{inside}
+               THEN json_extract(counts_json, '$[' || bin || ']') END AS active
+        FROM candidates
+        ORDER BY active DESC, posters DESC, anchor_at, window_id LIMIT 1
+    """, params)
+    return (row[0], row[1]) if row else None
 
 
 def first_anchor(ro: ReadOnly, sc: Scope) -> datetime | None:

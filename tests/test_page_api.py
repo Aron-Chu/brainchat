@@ -412,6 +412,10 @@ def test_api_ask_runs_gateway_step1_and_step2_caption_without_leaks(world):
         assert a["pending"] is None
         assert a["window_id"] == wid
         assert a["caption"] is not None and "[1]" in a["caption"]
+        from chatbrain import narrator
+        assert a["run"]["mode"] == "classic" and a["run"]["prompt_version"] == narrator.PROMPT_VERSION
+        assert a["run"]["status"] == "answered" and a["run"]["model"] == "gpt-6.1-terra"
+        assert a["answer_model"] == a["run"]["model"]
         assert any("caption" in s["label"].lower() for s in a["steps"])
         assert not (keys(a) & set(NEVER))
         said = {m.text for win in world.export.windows for m in win.messages if len(m.text) > 12}
@@ -559,13 +563,13 @@ def test_api_ask_resolves_stream_offsets_and_end_of_stream(tmp_path):
         r_bare = ask(c, {"q": "what happened at 1:42", "stream_id": "off-s1"}).json()
         assert r_bare["ids"] == ["off-w3"]
         assert r_bare["closest"] is False
-        assert "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in r_bare["line"]
+        assert "1:42 read as 1:42:00 because no Moment was near 0:01:42" in r_bare["line"]
 
         # Explicit "0:01:42" stays at 0:01:42 (does NOT jump to 1:42:00)
         r_explicit = ask(c, {"q": "what happened at 0:01:42", "stream_id": "off-s1"}).json()
         assert r_explicit["ids"] == ["off-w1"]
         assert r_explicit["closest"] is True
-        assert "Read 1:42 as" not in r_explicit["line"]
+        assert "read as" not in r_explicit["line"]
 
         # Bug 4: "what was chat doing at the end of the stream" hits off-w3 and never says "nothing sure"
         r_end = ask(c, {"q": "what was chat doing at the end of the stream", "stream_id": "off-s1"}).json()
@@ -668,10 +672,11 @@ def test_api_ask_caption_uses_stream_offset_not_wall_clock(tmp_path):
             assert r["caption"] is not None
             assert "1:42:15" in r["caption"]
 
-            # Bare "1:42" with ModelGateway also says "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in caption
+            # Keep the time correction next to the caption, without a second sentence.
             r_bare_cap = ask(c, {"q": "What happened at 1:42?", "stream_id": "cap-s1"}).json()
             assert r_bare_cap["ids"] == ["cap-w1"]
-            assert "Read 1:42 as 1:42:00 (no Moment near 0:01:42)." in (r_bare_cap["caption"] or "")
+            assert r_bare_cap["caption"].endswith(" (1:42 read as 1:42:00 because no Moment was near 0:01:42).")
+            assert r_bare_cap["caption"].count(".") == 1
         finally:
             nr.close()
     finally:
@@ -868,3 +873,36 @@ def test_world_index_says_when_accounts_are_on(world):
     c = pagekit.client(world)
     c.app.state.accounts = object()  # what create_app keeps when CHATBRAIN_ACCOUNTS=1 built the sign-ins
     assert c.get("/api/v1/world/index").json()["accounts"] is True
+
+
+def test_suggestions_tag_only_answers_that_use_them(tmp_path):
+    from chatbrain import ask as ask_mod
+    from chatbrain.page import api
+
+    world = pagekit.build_world(tmp_path)
+    try:
+        page = pagekit.client(world).app.state.page
+        page.show_suggestions = True
+        wid = "fake3-w0018"
+        with world.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO suggestions (window_id, teacher_model, prompt_version, labels_version,"
+                " answers_json, error, created_at) VALUES (?, 'fake-teacher', 'v1', ?, ?, NULL, ?)",
+                (wid, pagekit.SCHEME.version, json.dumps({"answers": {"doing": ["laughing"]}, "not_sure": {}}),
+                 pagekit.iso(pagekit.NOW)),
+            )
+
+        def reply(q, **kw):
+            return api.asked(page, *ask_mod.submit(page, q, stream_time=True, **kw))
+
+        assert reply("What was chat doing?", window_id=wid)["uses_suggestions"]
+        assert reply("How often did chat laugh?")["uses_suggestions"]
+        assert reply("Show laughing moments")["uses_suggestions"]
+        assert not reply("Show laughing moments", stream_id=world.old, span=(0, 7000))["uses_suggestions"]
+        assert not reply("What were the top emotes?")["uses_suggestions"]
+        assert not reply("What games did they play?")["uses_suggestions"]
+        assert not reply("How many times did chat say hype?")["uses_suggestions"]
+        pagekit.label(world.store, wid, {"doing": ["laughing"]}, at=9)
+        assert not reply("Show laughing moments")["uses_suggestions"]
+    finally:
+        world.store.close()

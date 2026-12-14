@@ -1,0 +1,74 @@
+{
+  "agent": [
+    {
+      "model": "deepseek-v4.1-flash",
+      "why": "254/270 including 42 local passes. Median 3.70 s and $0.267 estimated. Earlier builds scored 252 to 260. On a new game timeline, 67/72 before retuning."
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "why": "244/270 including 42 local passes. Median 6.53 s and $6.411 estimated. Comparisons reached 21/21 vs 18/21 on Flash."
+    },
+    {
+      "model": "gpt-6-luna",
+      "why": "91/270 with the initial shared Agent prompt, including 42 local passes. Returned before Qwen produced a usable answer. Check current availability."
+    },
+    {
+      "model": "qwen4-max",
+      "why": "Intermittent availability. Nine truncated replies in the first 100 Classic reads. No model reply in the first 20 Agent retries on either prompt."
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "why": "Only 69/270 with the shared Agent prompt, including 42 local passes. One 60 s probe timed out before the first text."
+    },
+    {
+      "model": "claude-sonnet-5-5",
+      "why": "The first original run had no live Agent pass and the catalog reported 100% errors on two routes."
+    },
+    {
+      "model": "claude-sonnet-5",
+      "why": "Two routes showed 100% errors at discovery. Only one of the first 50 Agent questions passed on either prompt."
+    }
+  ],
+  "classic": [
+    {
+      "model": "gpt-6.1-sol",
+      "why": "174/180 exact queries, 178/180 correct intents. Earlier comparison reached 178/180 exact and 63/72 on new questions."
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "read_tokens": 1200,
+      "caption_tokens": 600,
+      "why": "166/180 exact at 1.84 s median. Earlier comparison reached 168/180 and 60/72 on new questions. The 1200 token limit cut truncations from 9 to 1."
+    },
+    {
+      "model": "gpt-6-luna",
+      "why": "166/180 exact at 1.75 s median with clarified instructions after service returned, up from 154/180. Availability varied much more than Flash."
+    },
+    {
+      "model": "qwen4-max",
+      "why": "Intermittent availability. Nine truncated replies in the first 100 Classic reads. No model reply in the first 20 Agent retries on either prompt."
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "why": "Only 69/270 with the shared Agent prompt, including 42 local passes. One 60 s probe timed out before the first text."
+    },
+    {
+      "model": "claude-sonnet-5-5",
+      "why": "The first original run had no live Agent pass and the catalog reported 100% errors on two routes."
+    },
+    {
+      "model": "claude-sonnet-5",
+      "why": "Two routes showed 100% errors at discovery. Only one of the first 50 Agent questions passed on either prompt."
+    }
+  ],
+  "caption": [
+    {
+      "model": "deepseek-v4.1-flash",
+      "why": "22 of 24 selected Moments received usable captions at 600 tokens, up from zero at the original limit."
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "why": "Backup when Flash is unavailable. Just one of 24 original captions passed the format check."
+    }
+  ]
+}

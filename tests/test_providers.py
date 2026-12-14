@@ -227,3 +227,44 @@ def test_studio_gets_a_label_for_the_local_model_and_none_without_one(tmp_path):
         assert world_json["model_provider"] == "none" and world_json["model_provider_label"] is None
     finally:
         w.store.close()
+
+
+def test_discovery_respects_chat_protocols_and_keeps_unknown_prices_unknown():
+    """Fictional catalog with a mix of API shapes and an incomplete listing."""
+    rows = [
+        {"id": "chat-only", "protocols": ["chat"]},
+        {"id": "mixed", "protocols": ["responses", "chat"],
+         "pricing": {"prompt": "0.000002", "completion": 0.000010, "input_cache_read": 0.0000004}},
+        {"id": "responses-only", "protocols": ["responses"]},
+        {"id": "empty", "protocols": []},
+        {"id": "no-endpoints", "supported_endpoint_types": []},
+        {"id": "null-endpoints", "supported_endpoint_types": None},
+        {"id": "malformed", "supported_endpoint_types": False},
+        {"id": "inconsistent", "protocols": ["chat"], "supported_endpoint_types": []},
+        {"id": "invalid", "protocols": "chat"},
+        {"id": "contradictory", "protocols": ["messages"], "supported_endpoint_types": ["openai"]},
+        {"id": "messages", "protocols": ["chat"], "supported_endpoint_types": ["messages"]},
+        {"id": "legacy", "supported_endpoint_types": ["openai"]},
+        {"id": "unannotated"},
+    ]
+
+    def catalog(req: httpx.Request) -> httpx.Response:
+        assert req.url.host == "api.fakeprov.test" and req.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": rows})
+
+    with gateway.make_client(FAKE_KEY, provider=FAKE, transport=httpx.MockTransport(catalog)) as client:
+        models = gateway.fetch_catalog_details(client, provider=FAKE)
+    # null, [] or a value that isn't a list is no annotation: the row stays (only "protocols" can drop it)
+    assert set(models) == {
+        "chat-only", "mixed", "legacy", "unannotated", "no-endpoints", "null-endpoints", "malformed", "inconsistent",
+    }
+    assert models["chat-only"].pricing is None
+    assert models["mixed"].pricing == gateway.ModelPricing(2, 10, 0.4)
+    assert not models["mixed"].supports_low_effort
+
+
+def test_one_malformed_endpoint_list_does_not_prevent_discovery():
+    rows = [{"id": "bad", "supported_endpoint_types": [{}]}, {"id": "ok", "protocols": ["chat"]}]
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": rows}))
+    with gateway.make_client(FAKE_KEY, provider=FAKE, transport=transport) as client:
+        assert list(gateway.fetch_catalog_details(client, provider=FAKE)) == ["ok"]

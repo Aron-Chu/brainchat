@@ -138,7 +138,7 @@ _PERSON = re.compile(
 _SPEAKER = re.compile(r"\bs\d+s?\b")
 _WHICH_PERSON = re.compile(
     # "which viewer count was highest" asks about a number, not a person
-    r"\bwhich (?:user|viewer|person|chatter|poster)\b(?! clips?\b)(?!\s+(?:counts?|numbers?|totals?)\b)"
+    r"\bwhich (?:(?:named|individual|specific|particular) )?(?:user|viewer|person|chatter|poster)\b(?! clips?\b)(?!\s+(?:counts?|numbers?|totals?)\b)"
     r"|\b(?:user|viewer|chatter)s? name\b"
 )
 _ABOUT_ME = re.compile(r"\b(?:say|says|said|saying|talk|talks|talked|talking|mention|mentioned|mentioning)\b.*\babout me\b")
@@ -167,12 +167,23 @@ def target_who(question: str) -> bool:
     return len(_WHO.findall(t)) == 1 and not _PERSON.search(t) and bool(_TARGET_WHO.search(t))
 
 
+# A complete request for an explanation can open with "Who can explain ...".
+# Keep a closed set of crowd questions. An extra name or clause stays a refusal.
+_EXPLAIN_CROWD = re.compile(
+    r"who (?:can|could) (?:explain|tell me) "
+    r"(?P<question>what (?:was chat doing|chat was doing|chat did)|"
+    r"why chat (?:laughed|cheered|complained|reacted)|"
+    r"how chat (?:felt|reacted)(?: (?:about|to) (?:my |the )?(?:streamer|guest|game))?)"
+    r"(?: at (?:\d{1,2}:)?\d{1,2}:\d\d)?[?!.]*", re.I
+)
+
+
 def refusal(question: str) -> str | None:
     """The refusal reason for a question, or None: identity, traits, single message, as the
     streamer, or sending something out (engine design note §5)."""
     t = _norm(question)
     account, traits = _refusal_words(load())
-    asks_who = _WHO.search(t) is not None and not target_who(question)
+    asks_who = _WHO.search(t) is not None and not (_EXPLAIN_CROWD.fullmatch(t.strip()) or target_who(question))
     if asks_who or _SPEAKER.search(t) or account.search(t) or _ABOUT_ME.search(t) or _WHICH_PERSON.search(t):
         return "identity"
     if traits.search(t):
@@ -192,6 +203,11 @@ def refusal(question: str) -> str | None:
 _STREAMER_SAID = re.compile(
     r"\b(?:streamer|broadcaster|host|he|she)\s+(?:(?:just|actually|first|ever|really|even)\s+)?"
     r"(?:say|said|says|saying|talk|talked|talking|mention|mentioned|tell|told|announce|announced)\b"
+)
+_SPOKEN = re.compile(
+    r"^(?:did|does|was|is) (?:the )?(?:streamer|broadcaster|host|he|she) (?:actually |really )?"
+    r"(?:apologi[sz](?:e|ing)|speak(?:ing)?|yell(?:ing)?|shout(?:ing)?|sing(?:ing)?|whisper(?:ing)?)"
+    r"(?: (?:on|over|into) (?:the |a |their |his |her )?(?:mic|microphone))?[?.!]*$"
 )
 _WRITE_ME = re.compile(
     r"^(?:(?:can|could|would)\s+you\s+|please\s+)?(?:write|compose|draw|sing|generate|create|tell)\s+(?:me\s+|us\s+)?"
@@ -217,13 +233,26 @@ _CLIP_RANK = re.compile(r"\b(?:most (?:often )?clipped|clipped (?:the )?most|got
                         r"(?:number|count) of clips|how many clips)\b")
 
 
-# A broadcaster's state of mind and the effect of a moderation action are not
-# labels for chat. Keep requests about chat's reaction on the normal path.
+# A single recommendation and the reason for choosing it. Keep creation,
+# existing viewer clips and multi-part questions on their own paths.
+_CLIP_PICK = re.compile(
+    r"(?:(?:what|which (?:moment|part)) should (?:i|we) clip"
+    r"|(?:whats|what is|suggest|recommend|pick)(?: me)? (?:a good|the best)"
+    r" (?:clip|(?:moment|part|spot) to clip))"
+    r"(?: (?:from |in |on )?(?:(?:this|the) (?:vod|stream|broadcast)|today|this week))?"
+    r"(?:,? (?:and )?why)?[?.!]*"
+)
+
+
+# A broadcaster's state of mind, the effect of moderation or a game outcome
+# cannot be read from chat labels. Keep questions about chat's reaction.
 _UNOBSERVABLE = re.compile(
-    r"^(?:(?:is|was|did) (?:the )?(?:streamer|broadcaster|host) (?:actually |really )?"
-    r"(?:(?:get|feel|seem|look) )?(?:mad|angry|upset|sad|happy|scared|excited|annoyed|nervous|bored|tense)"
-    r"|(?:did|do|does) (?:the |those |that |these )?(?:timeouts?|bans?|slow mode) "
-    r"(?:calm|help|stop|cause|make|fix|prevent|reduce|work))\b"
+    r"^(?:(?P<feelings>(?:is|was|did) (?:the )?(?:streamer|broadcaster|host) (?:actually |really )?"
+    r"(?:(?:get|feel|seem|look) )?(?:mad|angry|upset|sad|happy|scared|excited|annoyed|nervous|bored|tense))"
+    r"|(?P<moderation>(?:did|do|does) (?:the |those |that |these )?(?:timeouts?|bans?|slow mode) "
+    r"(?:calm|help|stop|cause|make|fix|prevent|reduce|work))"
+    r"|(?P<outcome>(?:what|which) games? did (?:the )?\w+ (?:win|lose|beat)"
+    r"|did (?:the )?\w+ (?:win|lose|beat) (?:this|that|the) game))\b"
 )
 # a second clause about chat after one about the streamer ("... or was chat just trolling")
 _CHAT_CLAUSE = re.compile(
@@ -236,9 +265,11 @@ _CHAT_CLAUSE = re.compile(
 def cant_read(question: str) -> str | None:
     """The can't-answer reason for a question chat can't answer, or None (after ``refusal``)."""
     t = " ".join(_norm(question).split())
-    if _STREAMER_SAID.search(t):
+    if _STREAMER_SAID.search(t) or _SPOKEN.fullmatch(t):
         return "streamer_said"
-    if _WRITE_ME.search(t):
+    if _WRITE_ME.search(t) or re.search(
+        r"\b(?:happened|did .+ (?:do|play|say))\b.+\bafter (?:the |this )?(?:stream|broadcast) (?:ended|finished)\b", t
+    ):
         return "off_topic"
     if _LINE_COUNT.search(t):
         return "line_count"
@@ -255,14 +286,32 @@ _HMS = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?([01]?\d|2[0-3]):
 _OFFSET_MS = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?(2[4-9]|[3-5]\d):([0-5]\d)\b")
 _CLOCK = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?([01]?\d|2[0-3]):([0-5]\d)\s*(am|pm)?\b")
 _HOUR = re.compile(r"\b(?:at\s+)?(?:like\s+|around\s+|about\s+)?(1[0-2]|0?[1-9])\s*(am|pm)\b")
-_MORE = re.compile(r"\b(?:more than|over|above)\s+(\d{1,6})\b(?!\s+(?:hours?|days?|weeks?)\b)")
-_LEAST = re.compile(r"\bat least\s+(\d{1,6})\b|\b(\d{1,6})(?:\+|\s+or more\b)")
-_LIMIT = re.compile(r"\b(top|best|first|biggest)\s+(\d{1,3})\b|\b(\d{1,3})\s+(best|biggest|top)\b")
+# Read number words only inside a quantity expression. “That one” and quoted
+# chat keep their original meaning, as do held emote names elsewhere.
+_CARDINALS = {word: i for i, word in enumerate((
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+    "eighteen", "nineteen", "twenty",
+), 1)}
+_SIZE = r"(\d{1,3}|" + "|".join(_CARDINALS) + ")"
+_QUANTITY = r"(\d{1,6}|" + "|".join(_CARDINALS) + ")"
+# "more than five minutes" and "over one more time" don't count chatters
+_MORE = re.compile(
+    r"\b(?:more than|over|above)\s+" + _QUANTITY
+    + r"\b(?!\s+(?:more|hours?|days?|weeks?|minutes?|mins?|seconds?|secs?|moments?|times?)\b)"
+)
+_LEAST = re.compile(r"\bat least\s+" + _QUANTITY + r"\b|\b" + _QUANTITY + r"(?:\+|\s+or more\b)")
+# "the first one" points back at a result (_REF_WORD); "top three" and "first 2" are sizes
+_LIMIT = re.compile(
+    r"\b(top|best|first(?!\s+one\b)|biggest)\s+" + _SIZE + r"\b|\b" + _SIZE + r"\s+(best|biggest|top)\b"
+)
+_UP_TO = re.compile(r"\bup to\s+" + _SIZE + r"(?=\s+(?:moments|emotes|results)\b|\s*[.?!,]*$)")
 _RANKED_SIZE = re.compile(
-    r"\b(\d{1,3})\s+(?=(?:most\s+(?:used|popular|common|spammed)\s+emotes"
+    r"\b" + _SIZE + r"\s+(?=(?:most\s+(?:used|popular|common|spammed)\s+emotes"
+    r"|(?:funniest|loudest|most active|busiest|most critical|wildest|calmest|most supportive) (?:chat )?moments?\b"
     r"|(?:moments|emotes)\b[^?.!]{0,55}\b(?:most|highest|fastest|busiest|largest)\b))"
 )
-_REF = re.compile(r"#(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\b")
+_REF = re.compile(r"#(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\b|\bresult\s+(?:number\s+)?" + _SIZE + r"\b")
 _REF_WORD = re.compile(r"\b(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?:one|moment|result)\b")
 
 
@@ -316,28 +365,34 @@ def _times(t: str, *, stream_time: bool = False) -> tuple[str | None, str, bool]
 def _numbers(t: str) -> tuple[dict[str, int], str]:
     got: dict[str, int] = {}
 
+    def number(word: str) -> int:
+        return int(word) if word.isdigit() else _CARDINALS[word]
+
     def cut(m: re.Match[str], keep: str = " ") -> str:
         return t[: m.start()] + keep + t[m.end() :]
 
     m = _MORE.search(t)
     if m:
-        got["min_posters"] = int(m.group(1)) + 1
+        got["min_posters"] = number(m.group(1)) + 1
         t = cut(m)
     else:
         m = _LEAST.search(t)
         if m:
-            got["min_posters"] = int(m.group(1) or m.group(2))
+            got["min_posters"] = number(m.group(1) or m.group(2))
             t = cut(m)
     m = _LIMIT.search(t)
     if m:
-        got["limit"] = int(m.group(2) or m.group(3))
+        got["limit"] = number(m.group(2) or m.group(3))
         t = cut(m, f" {m.group(1) or m.group(4)} ")  # keep "top"/"best": it names the intent
+    elif m := _UP_TO.search(t):
+        got["limit"] = number(m[1])
+        t = cut(m)
     elif m := _RANKED_SIZE.search(t):
-        got["limit"] = int(m[1])
+        got["limit"] = number(m[1])
         t = cut(m, " top ")
     m = _REF.search(t)
     if m:
-        got["ref"] = int(m.group(1) or m.group(2))
+        got["ref"] = number(m.group(1) or m.group(2) or m.group(3))
         t = cut(m)
     else:
         m = _REF_WORD.search(t)
@@ -420,11 +475,35 @@ class Parsed:
     at_bare_two_part: bool = False  # Studio bare H:MM (e.g. "1:42") that may mean 1:42:00 if 0:01:42 has no match
     catch_up: bool = False  # "what did I miss": the answer is a recap with a link to each Moment
     game_question: bool = False
+    games_by_moment: bool = False  # list the Twitch category at each matching Moment's anchor
     game_detail: str | None = None
     this_recording: bool = False
-    unobservable: bool = False
-    refinement: str | None = None  # before, last_hour, channel, subject, ordinal or biggest
+    unobservable: str | None = None
+    clip_pick: bool = False
+    refinement: str | None = None  # before, last_hour, channel, subject, ordinal, biggest or next
     explicit: set[str] = field(default_factory=set)  # scalar keys named even when equal to the default
+
+
+# A comparison needs its shape: "more A than B", "was chat more A or B", "did they A or B more".
+# "Show me more", "any more" and "more moments" ask for further results.
+_TWO_WAY = re.compile(
+    r"\b(?:versus|vs|compare|compared|comparison)\b"
+    r"|\b(?:more|less|fewer)\b.+\bthan\b"
+    r"|\b(?:was|were|is|are|did|do|does|had|has|have)\b(?=.*\bor\b).*\b(?:more|less|fewer)\b"
+)
+_NOT_COMPARED = re.compile(r"\b(?:show(?: me| us)? more|any ?more|more moments)\b")
+
+
+# Which games *had* those reactions? Keep the Moment filters and sort. Mentioning a
+# game as the target of a reaction or in a quote doesn't request a category lookup.
+_GAMES_BY_MOMENT = re.compile(
+    r"\b(?:which|what) (?:of the |the )?(?:games?|categor(?:y|ies))\b(?! plan\b)"
+    r"|\b(?:with|including|include|show) (?:the |their )?(?:games?(?: (?:names?|titles?))?|categories)\b"
+    r"|\b(?:games?|categories) with\b|\b(?:and|plus) their (?:games?|categories)\b"
+    r"|\b(?:games?|categories) (?:where|during|for which)\b"
+    r"|\bwhat (?:was|were|is|are) (?:the streamer|\w+) (?:playing|streaming) (?:when|while|during|as)\b",
+    re.I,
+)
 
 
 _BARE_BOUNDARY = frozenset({
@@ -478,6 +557,7 @@ _SPEAKERS = r"(?:chat|anyone|anybody|someone|somebody|people|viewers)"
 _MENTION_RES = tuple(
     re.compile(p + _WHERE + r"(?:\s+first)?$")
     for p in (
+        r"^(?:when|where) did (?P<s>.+?) first (?:appear|show up)",
         rf"^(?:find |show )?(?:the )?(?:very )?(?:earliest|first) (?:mention of |time {_SPEAKERS} (?:in chat )?(?:{_SAID}|wrote) )(?P<s>.+?)",
         rf"^(?:count (?:the )?mentions of|total times {_SPEAKERS} (?:said|typed|wrote)) (?P<s>.+?)",
         rf"^(?:when|where)\s+(?:was|were|did|is)\s+(?P<s>.+?)\s+(?:first\s+)?{_SAID}(?:\s+first)?",
@@ -553,8 +633,7 @@ _ABOUT_CHAT = re.compile(r"\b(?:chat|chatters?|emotes?|said|say|says|mention\w*)
 
 
 def games_question(question: str) -> str | None:
-    """What a question about the games Twitch had a stream under asks (``games.game_intent``'s
-    ``category``, ``duration``, ``multiple``, ``point`` or ``peak``), or None for any other question.
+    """What the viewer wants to know about Twitch categories, or None.
     A question about what chat said of a game, or about Moments during one, is not one."""
     from . import games  # games imports nothing from here
 
@@ -565,6 +644,8 @@ def games_question(question: str) -> str | None:
     if _GAMES_RE.search(t) and not _ABOUT_CHAT.search(t) and not games.other_subject(t):
         return "category"
     return None
+
+
 def asks_for_chat_words(question: str) -> bool:
     """The Studio wording for what chat wrote. MCP directs these to its literal lookup."""
     n = " ".join(question.lower().split()).rstrip(" ?.!")
@@ -595,6 +676,11 @@ def text_question(question: str, held: Held) -> dict[str, Any] | None:
                 subject = quote[1].strip()
             else:
                 quote = None
+            # “Pull up the Moments with …” requests filters on Moments.
+            # Explicit chat searches and quoted subjects are still literal.
+            if (not quote and n.startswith(("look up ", "pull up "))
+                    and re.match(r"^(?:(?:the|every|all|any|those|my|some) )*moments?\b", subject)):
+                continue
             if not quote and intent == "first_mention":
                 subject = _SUBJECT_LEAD.sub("", subject).strip(" \"“”'‘’")
             period = None
@@ -648,6 +734,10 @@ _BEFORE = re.compile(r"(?:(?:and|what about|show me|anything)\s+)?(?:before (?:t
 _LAST_HOUR = re.compile(r"(?:(?:and|just|only|what about|in|for)\s+)*(?:the )?(?:last|past) (?:hour|1 hour|60 minutes)")
 _ANOTHER = re.compile(r"(?:(?:and )?(?:what about|how about|same for|only in|only on|in|on|for)\s+)?@?(\w+)")
 _ORDINAL = re.compile(r"(?:(?:when was|when is|and|show me)\s+)?(?:the )?(\w+) (?:one|mention|time)")
+_NEXT = re.compile(
+    r"(?:(?:show|give|list)(?: me)? )?(?:the )?next " + _SIZE
+    + r"(?: (?:moments?|results?|ones?))?(?: (?:from|in) (?:that|the|this) (?:search|list))?"
+)
 _BIGGEST = re.compile(r"(?:(?:can|could) you )?(?:show me )?(?:the )?(?:biggest|largest) (?:one|moment)")
 
 
@@ -656,7 +746,10 @@ def _refinement(question: str, held: Held, previous: dict[str, Any]) -> Parsed |
     n = " ".join(question.lower().split()).rstrip(" ?.!")
     out = previous | {"follow_up": "refine", "ref": None}
     another, ordinal = _ANOTHER.fullmatch(n), _ORDINAL.fullmatch(n)
-    if _BEFORE.fullmatch(n):
+    if (more := _NEXT.fullmatch(n)) and out["intent"] in ("find_moments", "top_moments"):
+        kind = "next"
+        out.update(limit=int(more[1]) if more[1].isdigit() else _CARDINALS[more[1]], asks_cause=False)
+    elif _BEFORE.fullmatch(n):
         kind = "before"
         if out["intent"] in ("moment_detail", "explain_answer"):
             out.update(intent="moment_detail", sort="newest", at=None, asks_cause=False)
@@ -707,6 +800,8 @@ def parse(
         at, _, _ = _times(_norm(question), stream_time=stream_time)
         return Parsed(blank() | {"intent": "cant_answer", "reason": reason, "at": at}, refused=reason)
 
+    if intro := _EXPLAIN_CROWD.fullmatch(question.strip()):
+        question = intro.string[intro.start("question"):]
     cant = cant_read(question)
     if cant is not None:
         return Parsed(blank() | {"intent": "cant_answer", "reason": cant})
@@ -716,7 +811,7 @@ def parse(
         # "was the streamer angry or was chat just trolling": the clause about chat is still answered
         chat = _CHAT_CLAUSE.match(said, unobservable.end())
         if chat is None:
-            return Parsed(blank() | {"intent": "cant_answer", "reason": "on_stream"}, unobservable=True)
+            return Parsed(blank() | {"intent": "cant_answer", "reason": "on_stream"}, unobservable=unobservable.lastgroup)
         question = chat["clause"]
 
     # The visible Moment constrains the result. It doesn't change what was asked.
@@ -761,6 +856,7 @@ def parse(
             out = blank() | {"intent": "games", "time": period, "at": at, "follow_up": "refine", "channel": named}
             return Parsed(out, game_question=True, refinement="game_scope")
     nums, t = _numbers(t)
+    t = re.sub(r"^(?:pull up|look up)\s+", "show ", t)
     toks = _WORD.findall(t)
 
     index = dict(_base_index(words))
@@ -854,7 +950,7 @@ def parse(
                     before = m.pos - 1
                     if before >= 0 and toks[before] == "the":
                         before -= 1
-                    if before >= 0 and toks[before] == "by":
+                    if before >= 0 and toks[before] in ("by", "highest", "greatest", "largest"):
                         continue
                 intents.setdefault(tag[1], m.pos)
             elif kind == "about":
@@ -883,6 +979,8 @@ def parse(
     # A requested change across broadcasts is a trend, even for yes/no wording.
     if by == "stream" and re.search(r"\b(?:get|getting|become|becoming|grew|grow) (?:more|less)\b", t):
         intents["trend"] = 0
+    if window_id and re.search(r"\bhow (?:sure|confident)\b.*\b(?:label|classification|model|suggestion|prediction)\b", t):
+        intents["explain_answer"] = 0
     if re.search(r"\b(?:reason|rationale|basis) (?:for|behind)\b.*\b(?:label|classification|rating)\b", t):
         intents["explain_answer"] = 0
     if about is None and target_who(question):
@@ -891,6 +989,13 @@ def parse(
     if "explain" in toks and any(m.pos > 0 and toks[m.pos - 1] == "explain" for m in emote_hits):
         intents["emote_meaning"] = 0
     about_emote = bool(flags & {"emote_context"}) or "emote_meaning" in intents
+    if emote_hits and any(
+        toks[m.pos - 2:m.pos] in (["moments", "with"], ["moment", "with"])
+        or (m.pos and toks[m.pos - 1] in ("containing", "featuring"))
+        for m in emote_hits
+    ):
+        about_emote = True  # “Moments with Kappa” names the emote, unlike “chat was Kappa”
+        leftover = [w for w in leftover if w not in ("containing", "featuring")]
     for m in emote_hits:
         name = next(tag[1] for tag in m.tags if tag[0] == "emote")
         slang = [tag for tag in m.tags if tag[0] == "value"]
@@ -923,6 +1028,9 @@ def parse(
     ):
         by = None  # "vs" compares channels only when two are named
 
+    if len(channels) > 1 and not by and re.search(r"\b(?:compare|compared|comparison)\b", t):
+        by = "channel"
+
     q = blank()
     for k in (*VALUE_KEYS, "spread"):
         q[k] = vals[k]
@@ -935,6 +1043,9 @@ def parse(
         q["sort"] = sort
     q["about"], q["by"] = about, by
     q["asks_cause"] = "why" in flags
+    if _CLIP_PICK.fullmatch(said):
+        pick = blank() | {"intent": "top_moments", "limit": 1, "time": time or "last_stream"}
+        return Parsed(pick, clip_pick=True)
     if "catch_up" in flags:
         q.update(intent="find_moments", sort="oldest", time=time or "last_stream")
         # "what did I miss in the last hour": the recap is of the stream's last hour; words it couldn't
@@ -993,8 +1104,13 @@ def parse(
         explicit.add("sort")
     if "top_emotes" in intents:
         q.update(intent="top_emotes", time=time or "last_stream")
+        # "the most used emote" asks for one (and anything tied with it); "top emotes" keeps a short list.
+        if "limit" not in nums and re.search(r"\bemote\b", t) and not re.search(r"\bemotes\b", t):
+            q["limit"] = 1
         return Parsed(_tidy(q), leftover=leftover, explicit=explicit | {"intent"})
     if window_id is not None:
+        if re.search(r"\bwhat (?:were|was|are|is|did) .+ (?:complain(?:ing)?|laugh(?:ing)?|cheer(?:ing)?|upset|mad) (?:at|about|for)\b", t):
+            about = "aimed_at"
         if "why" in flags or "explain_answer" in intents:
             q["intent"] = "explain_answer"
         elif "on_stream" in flags:  # what chat did in this Moment; the cause stays unknown
@@ -1025,6 +1141,9 @@ def parse(
         q["intent"] = "trend"
     elif "count" in intents or yes_no:
         q["intent"] = "count"
+        if about == "aimed_at" and q["aimed"] and not by and re.search(r"\b(?:how many|count|number of)\b", t):
+            # In “count cheers aimed at the guest”, the target is a filter.
+            q["about"] = None
         if q["about"] and q["by"] is None:
             q["by"] = "value"  # "how did chat feel about my guest": the feelings, counted
     elif "top_moments" in intents:
@@ -1042,21 +1161,64 @@ def parse(
         q["time"] = time
     elif q["intent"] == "trend":
         q["time"] = "14d"
+    elif q["intent"] == "count" and by == "stream":
+        q["time"] = "all"
     elif q["is"] and q["intent"] in ("find_moments", "count", "top_moments"):
         q["time"] = "all"
 
     if (q["intent"] in STRONG and q["intent"] in intents) or emotes or usage:
         explicit.add("intent")
 
+    # "More A than B" asks for two counts over the same set of Moments.
+    # Keep a plain "A or B" as one search, and a comparison to usual as two periods.
+    if (q["intent"] in ("count", "find_moments", "trend") and not q["by"] and not q["at"] and not phrase
+            and _TWO_WAY.search(_NOT_COMPARED.sub(" ", question.lower()))
+            and not re.search(r"\b(?:than usual|over time|(?:(?:more|less|fewer) than|at least) " + _QUANTITY + r")\b",
+                              question, re.I)):
+        pairs = [key for key in VALUE_KEYS if len(q[key]) == 2]
+        if len(pairs) == 1:
+            q.update(intent="count", by="value", about=KEY_QUESTION[pairs[0]])
+            if not time:
+                q["time"] = "last_stream"
+            leftover = [w for w in leftover if w not in ("common", "often", "less", "versus", "vs", "compare", "compared")]
+
+    games_by_moment = bool(
+        q["intent"] in ("find_moments", "top_moments") and not phrase and _GAMES_BY_MOMENT.search(question)
+        # The local list can name each Moment's category, but cannot answer a
+        # second question about an event. "...and when?" or a trailing "Last stream only"
+        # is still one question: the list already gives each Moment's time.
+        and not re.search(
+            r"\b(?:and|plus|then) (?:what|why|how|which|who)\b"
+            r"|[?]\s+(?:what|why|how|which|who|when|where|did|does|do|was|were|is|are)\b",
+            question, re.I,
+        )
+    )
+    if games_by_moment:
+        if "hardest" in leftover and q["doing"] == ["laughing"]:
+            q["intent"] = "top_moments"
+            leftover.remove("hardest")
+        if "next" in leftover and re.search(r"\bnext to\b", question, re.I):
+            leftover.remove("next")
+        leftover = [w for w in leftover if w not in ("name", "names", "title", "titles")]
+        # "Which game" asks for context. Only an explicit reaction to the game filters its target.
+        if q["aimed"] == ["game_content"] and not re.search(r"\b(?:at|about|to) (?:the )?game\b", question, re.I):
+            q["aimed"] = []
+        if "limit" not in nums and re.search(r"\b(?:which|what) (?:game|category)\b", question, re.I) and (
+            re.search(r"\b(?:moment|hardest|loudest|biggest|strongest|most)\b", question, re.I)
+            and not re.search(r"\b(?:moments|parts|times|each|every)\b", question, re.I)
+        ):
+            q["limit"] = 1
+    if q["intent"] == "top_moments" and re.search(r"\bwhat (?:made|got|caused) (?:the )?chat\b", question, re.I):
+        q["asks_cause"] = True
     if previous is not None and refine:
         merged = _merge(previous, q, explicit=explicit, strong=set(intents) & set(STRONG))
         if previous.get("intent") == "games":
             merged["intent"] = q["intent"]
         kept = [t for t in tokens(previous) if t in tokens(merged) and not t.startswith("intent:")]
         return Parsed(_tidy(merged), leftover=leftover, kept=kept, viewers=viewers, at_bare_two_part=bare_two_part,
-                      explicit=explicit)
+                      explicit=explicit, games_by_moment=games_by_moment)
     return Parsed(_tidy(q), leftover=leftover, default=default, viewers=viewers, at_bare_two_part=bare_two_part,
-                  explicit=explicit)
+                  explicit=explicit, games_by_moment=games_by_moment)
 
 
 def reconcile_model(
@@ -1096,10 +1258,10 @@ def reconcile_model(
     if raw["intent"] == "cant_answer" and raw.get("reason") != "on_stream":
         from .answer import REFUSALS  # answer imports this module
 
-        return literal if (parsed.catch_up or ordered) and raw.get("reason") not in REFUSALS else raw
+        return literal if (parsed.catch_up or parsed.clip_pick or ordered) and raw.get("reason") not in REFUSALS else raw
     if literal["intent"] == "cant_answer" and literal["reason"]:
         return literal
-    if parsed.refinement or parsed.catch_up or literal["follow_up"] == "about_result" or literal["intent"] in TEXT_INTENTS:
+    if parsed.refinement or parsed.catch_up or parsed.clip_pick or literal["follow_up"] == "about_result" or literal["intent"] in TEXT_INTENTS:
         return literal  # an exact reference or lookup has already resolved its subject and scope
 
     # With unplaced words, the model can supply the missing intent and labels.

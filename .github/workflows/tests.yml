@@ -1,0 +1,40 @@
+# The engine's whole test suite, on every push to main and every pull request.
+# Tests build made-up chat in their own temp folders: no data folder, no secrets, no model calls.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's newer push cancels its older run. Every other run gets a group of its own, so a
+# queued main run is never replaced by the next push (a group holds only one queued run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pytest:
+    # Windows, like the owner's PC: the keystore tests call the real Windows Credential Manager
+    # (under throwaway chatbrain-test/ names only).
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.5"
+          enable-cache: true
+
+      - name: Install from the lock, with the mcp extra so the MCP server tests run
+        run: uv sync --locked --extra mcp
+
+      - name: Run the suite
+        run: uv run --no-sync pytest -q
